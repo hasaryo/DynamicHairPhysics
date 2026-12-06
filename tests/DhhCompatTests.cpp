@@ -1,0 +1,503 @@
+// Offline tests for the pure half of the Dynamic Helmet Hair companion mode (src/DhhCompatCore.*).
+
+#include "DhhCompatCore.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace
+{
+	using namespace DynamicSmpHair::DhhCompat::Core;
+
+	void Require(bool a_cond, const char* a_msg)
+	{
+		if (!a_cond) {
+			throw std::runtime_error(a_msg);
+		}
+	}
+
+	bool Near(float a_a, float a_b, float a_eps) noexcept
+	{
+		return std::abs(a_a - a_b) <= a_eps;
+	}
+
+	float SmoothStep01(float a_x) noexcept
+	{
+		const float t = a_x < 0.0f ? 0.0f : (a_x > 1.0f ? 1.0f : a_x);
+		return t * t * (3.0f - 2.0f * t);
+	}
+
+	// Open-bottom helmet dome: sphere of radius 10 around the skull origin (0,0,0), from z = -3 up to the crown.
+	struct TestHelmet
+	{
+		TriangleBVH           bvh;
+		std::vector<Triangle> tris;
+		Aabb                  aabb;
+		RimProfile            rim;
+	};
+
+	TestHelmet MakeHelmetDome()
+	{
+		constexpr float       kRadius = 10.0f;
+		constexpr std::size_t kLon = 48;
+		constexpr float       kTwoPi = 6.28318530717958647692f;
+		const std::vector<float> ringZ{ -3.0f, -1.5f, 0.0f, 1.5f, 3.0f, 4.5f, 6.0f, 7.5f, 8.5f, 9.3f };
+
+		std::vector<std::vector<Vec3>> rings;
+		for (const float z : ringZ) {
+			const float          r = std::sqrt(kRadius * kRadius - z * z);
+			std::vector<Vec3>    ring;
+			for (std::size_t i = 0; i < kLon; ++i) {
+				const float a = static_cast<float>(i) * (kTwoPi / static_cast<float>(kLon));
+				ring.push_back({ r * std::cos(a), r * std::sin(a), z });
+			}
+			rings.push_back(std::move(ring));
+		}
+		const Vec3 pole{ 0.0f, 0.0f, kRadius };
+
+		TestHelmet h;
+		Triangle   t;
+		for (std::size_t k = 0; k + 1 < rings.size(); ++k) {
+			for (std::size_t i = 0; i < kLon; ++i) {
+				const std::size_t j = (i + 1) % kLon;
+				if (MakeTriangle(rings[k][i], rings[k][j], rings[k + 1][i], t)) {
+					h.tris.push_back(t);
+				}
+				if (MakeTriangle(rings[k][j], rings[k + 1][j], rings[k + 1][i], t)) {
+					h.tris.push_back(t);
+				}
+			}
+		}
+		for (std::size_t i = 0; i < kLon; ++i) {
+			if (MakeTriangle(rings.back()[i], rings.back()[(i + 1) % kLon], pole, t)) {
+				h.tris.push_back(t);
+			}
+		}
+		for (const auto& tri : h.tris) {
+			h.aabb.Expand(tri.bounds);
+		}
+		h.bvh.Build(h.tris);
+		h.rim = BuildRimProfile(h.bvh, Vec3{ 0.0f, 0.0f, 0.0f }, h.aabb);
+		return h;
+	}
+
+	// Independent brute-force reference for the BVH.
+	bool BruteForceClosest(const std::vector<Triangle>& a_tris, const Vec3& a_orig, const Vec3& a_dir, float a_tMin, float a_tMax, float& a_outT)
+	{
+		bool  hit = false;
+		float best = a_tMax;
+		for (const auto& tri : a_tris) {
+			const Vec3  e1 = tri.v1 - tri.v0;
+			const Vec3  e2 = tri.v2 - tri.v0;
+			const Vec3  p = a_dir.Cross(e2);
+			const float det = e1.Dot(p);
+			if (std::abs(det) < 1e-8f) {
+				continue;
+			}
+			const float inv = 1.0f / det;
+			const Vec3  s = a_orig - tri.v0;
+			const float u = s.Dot(p) * inv;
+			if (u < -1e-5f || u > 1.0f + 1e-5f) {
+				continue;
+			}
+			const Vec3  q = s.Cross(e1);
+			const float v = a_dir.Dot(q) * inv;
+			if (v < -1e-5f || u + v > 1.0f + 1e-5f) {
+				continue;
+			}
+			const float tt = e2.Dot(q) * inv;
+			if (tt > a_tMin && tt < best) {
+				best = tt;
+				hit = true;
+			}
+		}
+		if (hit) {
+			a_outT = best;
+		}
+		return hit;
+	}
+
+	PinParams OpenHelmetParams()
+	{
+		const DhhSettings defaults;
+		return MakePinParams(defaults, Vec3{ 0.0f, 0.0f, 0.0f }, false, false);  // margin 0.45, feather 1.8
+	}
+
+	// Off-axis direction into the helmet crown, and the distance to the shell along it.
+	Vec3 CrownDir()
+	{
+		return Vec3{ 0.3f, 0.2f, 1.0f }.Normalized();
+	}
+
+	float CrownHitT(const TestHelmet& a_h)
+	{
+		float t = 0.0f;
+		Require(a_h.bvh.IntersectClosest(Vec3{ 0.0f, 0.0f, 0.0f }, CrownDir(), kMinHitDist, 64.0f, t), "crown ray must hit the dome");
+		return t;
+	}
+
+	// ---------------------------------------------------------------------------------------------
+	// Settings
+	// ---------------------------------------------------------------------------------------------
+	void Test_Dhh_IniParsingMatchesDhhRules()
+	{
+		const std::string bom = "\xEF\xBB\xBF";
+		const std::string text = bom +
+			"[General]\r\n"
+			"; full-line comment\r\n"
+			"bEnabled = off\r\n"
+			"bEnableNPCs = 0\r\n"
+			"bFollowersOnly = YES\r\n"
+			"fMaxNPCDistance = 10\r\n"            // clamps to 256
+			"fPushMargin = 9.0\r\n"               // clamps to 5
+			"fSMPPushMargin = 1.5x\r\n"           // trailing junk: ignored
+			"fRimFeatherHeight = 2.5 ; inline\r\n"
+			"fRimSlopeFactor = abc\r\n"           // not a number: ignored
+			"iHoodHairMode = 7\r\n"               // clamps to 2
+			"fHoodDrapeThresholdZ = -14 # hash comment\r\n"
+			"fHoodCutFarBackOffsetY = 5\r\n"      // clamps to 0
+			"sForceHideHair =  Foo, BAR ,, baz \r\n"
+			"sWigKeywords = Hairpiece\r\n"
+			"[Other]\r\n"
+			"fHoodCutBottomOffsetZ = -1\r\n";     // wrong section: ignored
+
+		DhhSettings s;
+		ParseDhhIni(text, s);
+		Require(!s.enabled, "bEnabled=off must parse (BOM on line 1 stripped)");
+		Require(!s.enableNPCs, "bEnableNPCs=0 must parse");
+		Require(s.followersOnly, "bFollowersOnly=YES must parse");
+		Require(s.maxNPCDistance == 256.0f, "fMaxNPCDistance clamps to 256");
+		Require(s.pushMargin == 5.0f, "fPushMargin clamps to 5");
+		Require(s.smpPushMargin == 1.15f, "fSMPPushMargin with trailing junk keeps the default");
+		Require(s.rimFeatherHeight == 2.5f, "inline ';' comment is stripped");
+		Require(s.rimSlopeFactor == 1.8f, "non-numeric fRimSlopeFactor keeps the default");
+		Require(s.hoodHairMode == 2, "iHoodHairMode clamps to 2");
+		Require(s.hoodDrapeThresholdZ == -14.0f, "inline '#' comment is stripped");
+		Require(s.hoodCutFarBackOffsetY == 0.0f, "fHoodCutFarBackOffsetY clamps to 0");
+		Require(s.hoodCutBottomOffsetZ == -8.0f, "keys outside [General] are ignored");
+		Require(s.forceHideTokens == std::vector<std::string>{ "foo", "bar", "baz" }, "comma list is trimmed, lower-cased, empties dropped");
+		Require(s.wigKeywordTokens == std::vector<std::string>{ "hairpiece" }, "sWigKeywords parses");
+
+		DhhSettings m;
+		ParseDhhMcmIni(
+			"[General]\n"
+			"bEnabled = false\n"
+			"bEnableNPCs = on\n"
+			"fPushMargin = 0.1\n"
+			"sForceHideHair = x\n",
+			m);
+		Require(!m.enabled && m.enableNPCs, "MCM INI overrides the toggles");
+		Require(m.pushMargin == 0.45f && m.forceHideTokens.empty(), "MCM INI must not touch anything but the toggles");
+	}
+
+	void Test_Dhh_TextClassifiers()
+	{
+		DhhSettings s;
+		s.wigKeywordTokens = { "hairpiece" };
+		Require(MatchesWigText("Nord WIG (Blonde)", s), "'wig' matches case-insensitively");
+		Require(!MatchesWigText("Twig Circlet", s), "'twig' must not count as a wig");
+		Require(MatchesWigText("Elven Hairpiece", s), "custom sWigKeywords token matches");
+		Require(!MatchesWigText("", s), "empty text is not a wig");
+
+		Require(HasHoodKeyword("Dark Brotherhood Cowl"), "cowl is a hood");
+		Require(HasHoodKeyword("armor/mage/MageRobeHood.nif"), "hood in a model path");
+		Require(!HasHoodKeyword("Iron Helmet"), "a helmet is not a hood");
+		Require(HasHelmetOverrideKeyword("Iron Helmet"), "helmet override keyword");
+		Require(HasHelmetOverrideKeyword("Silver Circlet"), "circlet override keyword");
+
+		Require(IsPhysicsBoneName("HDT Hair 01"), "hdt bone is a physics bone");
+		Require(IsPhysicsBoneName("Hair_Bone_01"), "non-body bone is a physics bone");
+		Require(!IsPhysicsBoneName("NPC Head [Head]"), "head bone is not a physics bone");
+		Require(!IsPhysicsBoneName("NPC Neck [Neck]"), "neck bone is not a physics bone");
+	}
+
+	// ---------------------------------------------------------------------------------------------
+	// Helmet raycast
+	// ---------------------------------------------------------------------------------------------
+	void Test_Dhh_BvhMatchesBruteForce()
+	{
+		Triangle degenerate;
+		Require(!MakeTriangle(Vec3{ 0, 0, 0 }, Vec3{ 1, 0, 0 }, Vec3{ 2, 0, 0 }, degenerate), "collinear triangle is rejected");
+
+		const auto h = MakeHelmetDome();
+		Require(!h.bvh.Empty() && h.bvh.TriangleCount() == h.tris.size(), "BVH holds every triangle");
+
+		float t = 0.0f;
+		Require(h.bvh.IntersectClosest(Vec3{ 0, 0, 0 }, CrownDir(), kMinHitDist, 64.0f, t) && t > 9.7f && t < 10.001f,
+			"crown ray hits the shell near radius 10");
+		Require(!h.bvh.IntersectClosest(Vec3{ 0, 0, 0 }, CrownDir(), kMinHitDist, 5.0f, t), "tMax short of the shell misses");
+		Require(!h.bvh.IntersectClosest(Vec3{ 0, 0, 0 }, Vec3{ 0, 0, -1 }, kMinHitDist, 64.0f, t), "straight down leaves through the open bottom");
+
+		std::uint32_t seed = 12345u;
+		auto          rnd = [&seed]() {
+			seed = seed * 1664525u + 1013904223u;
+			return static_cast<float>(seed >> 8) / static_cast<float>(1u << 24) * 2.0f - 1.0f;
+		};
+		std::size_t hits = 0;
+		for (int i = 0; i < 400; ++i) {
+			const Vec3 orig{ rnd() * 3.0f, rnd() * 3.0f, rnd() * 4.0f };
+			Vec3       dir{ rnd(), rnd(), rnd() };
+			if (dir.LengthSq() < 1e-4f) {
+				continue;
+			}
+			dir = dir.Normalized();
+			float      tb = 0.0f;
+			float      tr = 0.0f;
+			const bool hb = h.bvh.IntersectClosest(orig, dir, kMinHitDist, 64.0f, tb);
+			const bool hr = BruteForceClosest(h.tris, orig, dir, kMinHitDist, 64.0f, tr);
+			Require(hb == hr, "BVH hit/miss must match brute force");
+			if (hb) {
+				++hits;
+				Require(Near(tb, tr, 1e-4f), "BVH closest hit must match brute force");
+			}
+		}
+		Require(hits > 200, "most random rays from inside the dome hit it");
+	}
+
+	void Test_Dhh_RimProfileAndOrigin()
+	{
+		const auto h = MakeHelmetDome();
+		Require(h.rim.valid, "open dome has a rim");
+		for (std::size_t b = 0; b < RimProfile::kBins; ++b) {
+			Require(h.rim.hasRim[b], "every azimuth bin finds the rim");
+			Require(h.rim.rimZ[b] >= -3.01f && h.rim.rimZ[b] <= -2.8f, "rim height is the dome's lower edge");
+			Require(h.rim.rimT[b] > 9.2f && h.rim.rimT[b] < 9.6f, "rim distance is the lower ring radius");
+		}
+
+		Require(!BuildRimProfile(h.bvh, Vec3{ 0, 0, -5 }, h.aabb).valid, "origin below the helmet has no rim");
+		Require(!BuildRimProfile(TriangleBVH{}, Vec3{ 0, 0, 0 }, h.aabb).valid, "empty helmet has no rim");
+
+		Require(AzimuthToBin(1.0f, 0.0f) == 0, "+x is bin 0");
+		Require(AzimuthToBin(0.0f, 1.0f) == 45, "+y is bin 45");
+		Require(AzimuthToBin(-1.0f, 0.0f) == 90, "-x is bin 90");
+		Require(AzimuthToBin(0.0f, -1.0f) == 135, "-y is bin 135");
+		Require(AzimuthToBin(1.0f, -1e-4f) == 179, "just below +x wraps to the last bin");
+
+		Aabb head;
+		head.Expand(Vec3{ -8, -10, -12 });
+		head.Expand(Vec3{ 8, 12, 8 });
+		const Vec3 o = SkullOriginFromHeadAabb(head);
+		Require(Near(o.x, 0.0f, 1e-5f) && Near(o.y, 1.0f, 1e-5f) && Near(o.z, -1.0f, 1e-5f), "skull origin is the head box centre at 55% height");
+	}
+
+	// ---------------------------------------------------------------------------------------------
+	// Pins
+	// ---------------------------------------------------------------------------------------------
+	void Test_Dhh_PinParamsFollowDhhSettings()
+	{
+		DhhSettings s;
+		s.pushMargin = 0.3f;
+		s.smpPushMargin = 1.4f;
+		s.rimFeatherHeight = 2.2f;
+		const Vec3 o{ 1.0f, 2.0f, 3.0f };
+
+		const auto open = MakePinParams(s, o, false, false);
+		Require(open.activeMargin == 0.3f && open.rimFeatherHeight == 2.2f && !open.hoodMode, "open helmet, regular hair");
+		Require(MakePinParams(s, o, false, true).activeMargin == 1.4f, "SMP hair uses fSMPPushMargin");
+
+		const auto hood = MakePinParams(s, o, true, false);
+		Require(hood.hoodMode && hood.rimFeatherHeight == 0.0f, "hood mode has no rim feather, like DHH");
+		Require(Near(hood.cutBottomZ, 3.0f - 8.0f, 1e-5f) && Near(hood.cutBackY, 2.0f - 1.5f, 1e-5f) &&
+		            Near(hood.cutBackZ, 3.0f - 1.5f, 1e-5f) && Near(hood.cutFarBackY, 2.0f - 6.0f, 1e-5f),
+			"hood cut planes are the origin plus DHH's offsets");
+	}
+
+	void Test_Dhh_PinsHoldDhhFitAndFreeTheRest()
+	{
+		const auto  h = MakeHelmetDome();
+		const auto  p = OpenHelmetParams();
+		const Vec3  dir = CrownDir();
+		const float tHit = CrownHitT(h);
+
+		const std::vector<Vec3> rest{
+			dir * (tHit + 1.0f),                 // 0: poked through the helmet
+			Vec3{ 1.0f, 1.0f, 4.375f },          // 1: DHH nudged it by 0.375
+			Vec3{ 1.0f, -1.0f, 3.0f },           // 2: untouched, well inside
+			Vec3{ 8.0f, 0.0f, -4.0f },           // 3: just below the rim
+			Vec3{ 8.0f, 0.0f, -20.0f },          // 4: far below the rim
+			Vec3{ -1.0f, 1.0f, 2.001f }          // 5: moved less than DHH's placement epsilon
+		};
+		const std::vector<Vec3> fitted{
+			dir * (tHit - p.activeMargin),       // DHH puts a pushed vertex exactly at (hit - margin)
+			Vec3{ 1.0f, 1.0f, 4.0f },
+			rest[2],
+			rest[3],
+			rest[4],
+			Vec3{ -1.0f, 1.0f, 2.0f }
+		};
+
+		const auto r = ComputeHeadgearPins(h.bvh, h.rim, h.aabb, p, rest, fitted);
+		Require(r.pins.size() == fitted.size(), "one pin per vertex");
+		Require(r.pins[0] == 1.0f, "hair at the helmet surface keeps DHH's position");
+		Require(Near(r.pins[1], 0.5f, 1e-3f), "half a full push holds half");
+		Require(r.pins[2] == 0.0f, "untouched hair inside the helmet simulates freely");
+		Require(r.pins[3] > 0.7f && r.pins[3] < 0.95f, "hair just below the rim leaves the helmet gradually");
+		Require(r.pins[4] == 0.0f, "hair far below the rim simulates freely");
+		Require(r.pins[5] == 0.0f, "sub-epsilon motion does not count as DHH placement");
+		Require(r.dhhPlacedVerts == 2, "two vertices were placed by DHH");
+		Require(r.fullyPinnedVerts == 1, "only the surface vertex is fully held");
+		Require(r.hasSentinel && r.sentinelIndex == 0, "the largest push is DHH's sentinel");
+		Require(r.rimMinZ >= -3.01f && r.rimMinZ <= -2.8f, "rim min height comes from the rim profile");
+	}
+
+	void Test_Dhh_SentinelAlwaysPinned()
+	{
+		const auto h = MakeHelmetDome();
+		const auto p = OpenHelmetParams();
+
+		const std::vector<Vec3> fitted{ Vec3{ 1.0f, 1.0f, 4.0f }, Vec3{ 1.0f, -1.0f, 3.0f } };
+		const std::vector<Vec3> rest{ fitted[0] + Vec3{ 0.0f, 0.0f, 0.3f }, fitted[1] + Vec3{ 0.0f, 0.0f, 0.1f } };
+
+		const auto r = ComputeHeadgearPins(h.bvh, h.rim, h.aabb, p, rest, fitted);
+		Require(r.hasSentinel && r.sentinelIndex == 0, "largest push is the sentinel");
+		Require(r.pins[0] == 1.0f, "the sentinel is held even when its push is small");
+		Require(Near(r.pins[1], SmoothStep01(0.1f / kFullPinDisplacement), 1e-4f), "smaller pushes hold proportionally");
+		Require(r.fullyPinnedVerts == 1, "only the sentinel is fully held");
+	}
+
+	void Test_Dhh_UnknownRestLocksFeatherBand()
+	{
+		const auto  h = MakeHelmetDome();
+		const auto  p = OpenHelmetParams();
+		const float tHit = CrownHitT(h);
+
+		const std::vector<Vec3> fitted{
+			CrownDir() * (tHit - p.activeMargin),
+			Vec3{ 8.0f, 0.0f, -4.0f },   // inside DHH's feather band (dz <= 1.8)
+			Vec3{ 8.0f, 0.0f, -20.0f },
+			Vec3{ 1.0f, 1.0f, 4.0f }
+		};
+		const auto r = ComputeHeadgearPins(h.bvh, h.rim, h.aabb, p, {}, fitted);
+		Require(r.pins[0] == 1.0f, "surface contact is found from the fitted pose alone");
+		Require(r.pins[1] == 1.0f, "without the rest pose DHH's feather band is locked");
+		Require(r.pins[2] == 0.0f, "hair far below the rim stays free");
+		Require(r.pins[3] == 0.0f, "hair well inside the helmet stays free");
+		Require(!r.hasSentinel && r.dhhPlacedVerts == 0, "no sentinel or placement without a rest pose");
+	}
+
+	void Test_Dhh_SurfaceSlackEscalation()
+	{
+		const auto  h = MakeHelmetDome();
+		auto        p = OpenHelmetParams();
+		const float tHit = CrownHitT(h);
+
+		// 0.3 units further inside than DHH's own placement.
+		const std::vector<Vec3> fitted{ CrownDir() * (tHit - p.activeMargin - 0.3f) };
+
+		p.surfaceSlack = 0.05f;
+		Require(ComputeHeadgearPins(h.bvh, h.rim, h.aabb, p, {}, fitted).pins[0] == 0.0f, "default slack leaves it free");
+		p.surfaceSlack = 0.6f;
+		Require(ComputeHeadgearPins(h.bvh, h.rim, h.aabb, p, {}, fitted).pins[0] == 1.0f, "escalated slack holds it");
+	}
+
+	void Test_Dhh_HoodModeTrimAndFalloff()
+	{
+		const auto        h = MakeHelmetDome();
+		const DhhSettings defaults;
+		const auto        p = MakePinParams(defaults, Vec3{ 0.0f, 0.0f, 0.0f }, true, true);
+
+		Require(IsHoodTrimmed(Vec3{ 0, 0, -10 }, p), "below the bottom cut is trimmed");
+		Require(IsHoodTrimmed(Vec3{ 0, -7, 0 }, p), "behind the far-back cut is trimmed");
+		Require(IsHoodTrimmed(Vec3{ 0, -2, -2 }, p), "low and behind the back cut is trimmed");
+		Require(!IsHoodTrimmed(Vec3{ 0, -2, 0 }, p), "behind the back cut but above it is visible");
+		Require(!IsHoodTrimmed(Vec3{ 0, 3, -7 }, p), "front hair above the bottom cut is visible");
+
+		const std::vector<Vec3> fitted{
+			Vec3{ 0, 0, -10 },
+			Vec3{ 0, -7, 0 },
+			Vec3{ 0, -2, -2 },
+			Vec3{ 0, 3, -7 },   // 1 unit above the bottom cut
+			Vec3{ 0, 3, -2 }    // far from every cut
+		};
+		const auto r = ComputeHeadgearPins(h.bvh, h.rim, h.aabb, p, {}, fitted);
+		Require(r.pins[0] == 1.0f && r.pins[1] == 1.0f && r.pins[2] == 1.0f, "trimmed hair is locked");
+		Require(Near(r.pins[3], 1.0f - SmoothStep01(1.0f / 2.5f), 1e-4f), "visible hair fades out over 2.5 units from the cut");
+		Require(r.pins[4] == 0.0f, "visible hair away from the cuts is free");
+		Require(Near(r.rimMinZ, h.aabb.min.z, 1e-5f), "hood mode ignores the rim profile");
+	}
+
+	// ---------------------------------------------------------------------------------------------
+	// Hand-off helpers
+	// ---------------------------------------------------------------------------------------------
+	void Test_Dhh_HashAndDelta()
+	{
+		std::vector<float> a{ 1.0f, 2.0f, 3.0f, 0.0f, 4.0f, 5.0f, 6.0f, 0.0f };
+		std::vector<float> b = a;
+		Require(HashPositions(a.data(), 2) == HashPositions(b.data(), 2), "equal buffers hash equal");
+		b[3] = 99.0f;
+		Require(HashPositions(a.data(), 2) == HashPositions(b.data(), 2), "the w lane is ignored");
+		b[6] = 6.5f;
+		Require(HashPositions(a.data(), 2) != HashPositions(b.data(), 2), "a position change changes the hash");
+
+		Require(Near(MaxPositionDelta(a.data(), b.data(), 2), 0.5f, 1e-6f), "max delta is the largest xyz distance");
+		Require(MaxPositionDelta(a.data(), a.data(), 2) == 0.0f, "identical buffers have no delta");
+		Require(MaxPositionDelta(nullptr, a.data(), 2) == (std::numeric_limits<float>::max)(), "null buffer is an infinite delta");
+		b[0] = std::numeric_limits<float>::quiet_NaN();
+		Require(MaxPositionDelta(a.data(), b.data(), 2) == (std::numeric_limits<float>::max)(), "NaN is an infinite delta");
+	}
+
+	void Test_Dhh_SettleTracker()
+	{
+		SettleTracker s;
+		Require(!s.Active() && !s.Ready(10.0, 0.0, 0.0), "idle tracker is never ready");
+		s.Observe(0.0, 1);
+		Require(!s.Active(), "observing while idle does nothing");
+
+		s.Begin(0.0);
+		Require(s.Active() && !s.Ready(5.0, 0.6, 0.25), "not ready before any hash was observed");
+		s.Observe(0.1, 111);
+		Require(!s.Ready(0.4, 0.6, 0.25), "minimum wait not reached");
+		s.Observe(0.7, 111);
+		Require(s.Ready(0.7, 0.6, 0.25), "ready once the hash held for the settle time after the minimum wait");
+		s.Observe(0.8, 222);
+		Require(!s.Ready(0.9, 0.6, 0.25), "a new write restarts the settle timer");
+		Require(s.Ready(1.05, 0.6, 0.25), "ready again once the new content settles");
+		Require(Near(static_cast<float>(s.Elapsed(1.5)), 1.5f, 1e-6f), "elapsed counts from Begin");
+
+		s.Reset();
+		Require(!s.Active() && !s.Ready(2.0, 0.0, 0.0) && s.Elapsed(2.0) == 0.0, "reset tracker is idle");
+	}
+}
+
+int RunDhhCompatTests()
+{
+	struct TestCase
+	{
+		const char* name;
+		void (*fn)();
+	};
+
+	const std::vector<TestCase> tests{
+		{ "Dhh_IniParsingMatchesDhhRules", Test_Dhh_IniParsingMatchesDhhRules },
+		{ "Dhh_TextClassifiers", Test_Dhh_TextClassifiers },
+		{ "Dhh_BvhMatchesBruteForce", Test_Dhh_BvhMatchesBruteForce },
+		{ "Dhh_RimProfileAndOrigin", Test_Dhh_RimProfileAndOrigin },
+		{ "Dhh_PinParamsFollowDhhSettings", Test_Dhh_PinParamsFollowDhhSettings },
+		{ "Dhh_PinsHoldDhhFitAndFreeTheRest", Test_Dhh_PinsHoldDhhFitAndFreeTheRest },
+		{ "Dhh_SentinelAlwaysPinned", Test_Dhh_SentinelAlwaysPinned },
+		{ "Dhh_UnknownRestLocksFeatherBand", Test_Dhh_UnknownRestLocksFeatherBand },
+		{ "Dhh_SurfaceSlackEscalation", Test_Dhh_SurfaceSlackEscalation },
+		{ "Dhh_HoodModeTrimAndFalloff", Test_Dhh_HoodModeTrimAndFalloff },
+		{ "Dhh_HashAndDelta", Test_Dhh_HashAndDelta },
+		{ "Dhh_SettleTracker", Test_Dhh_SettleTracker }
+	};
+
+	int failed = 0;
+	for (const auto& t : tests) {
+		try {
+			t.fn();
+			std::printf("[PASS] %s\n", t.name);
+		} catch (const std::exception& ex) {
+			std::printf("[FAIL] %s: %s\n", t.name, ex.what());
+			++failed;
+		}
+	}
+
+	std::printf("\nDhhCompat Summary: %zu/%zu passed\n", tests.size() - static_cast<std::size_t>(failed), tests.size());
+	return failed;
+}

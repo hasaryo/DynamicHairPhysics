@@ -1,0 +1,218 @@
+#pragma once
+
+#include "HairAnalyzer.h"
+#include "MathTypes.h"
+#include "PhysicsSolver.h"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace DynamicSmpHair::MeshUpdater
+{
+	struct VertexSkinWeights
+	{
+		std::array<std::uint16_t, 4> boneIdx{};
+		std::array<float, 4>         weight{};
+		std::uint8_t                 count{ 0 };
+		bool                         hasNonHead{ false };
+	};
+
+	struct DynamicHairBackup
+	{
+		std::string                          shapeName;
+		RE::NiPointer<RE::BSDynamicTriShape> shapeRef;
+		const void*                          dynamicDataPtr{ nullptr };
+		std::uint32_t                        vertexCount{ 0 };
+		std::vector<Math::Vec3>              originalPositions;
+		std::vector<float>                   originalW;
+		RE::NiTransform                      skinToHeadBone{};
+		Math::Transform                      skinToHead{};
+		Math::Transform                      headToSkin{};
+		std::vector<Math::Vec3>              restHeadPositions;
+
+		std::uint32_t                  headBoneIndex{ 0 };
+		std::vector<RE::NiTransform>   boneSkinToBone;
+		std::vector<VertexSkinWeights> skinWeights;
+		bool                           hasMultiBoneWeights{ false };
+
+		// Per-vertex skull ellipsoid clearance calibration (head space)
+		bool               hasSkullCache{ false };
+		Math::Vec3         cachedHeadCenter{};
+		Math::Vec3         cachedHeadRadii{};
+		std::vector<float> restSkullSignedDist;
+
+		// Per-vertex neutral-rest body capsule clearance + smooth torso side classification
+		bool                                                                      hasBodyCache{ false };
+		std::vector<std::array<std::int16_t, Physics::ColliderSet::kMaxCapsules>> restBodySDCenti;
+		std::vector<float>                                                        restVertSideStrength; // smooth [-1 back .. +1 front]
+		std::vector<float>                                                        restVertTorsoFwd;
+
+		// Phase 4 DynamicHelmetHair interop fitted pose + interior pin mask
+		bool                    interopActive{ false };
+		bool                    interopIsHoodMode{ false };
+		std::vector<Math::Vec3> fittedHeadPositions;
+		std::vector<Math::Vec3> fittedSkinPositions;
+		std::vector<float>      headgearPinWeights;
+		std::vector<float>      fittedSkullSignedDist;
+		std::uint32_t           interopPinnedVerts{ 0 };
+		std::uint32_t           interopSimulatedVerts{ 0 };
+
+		float        originalBoundRadius{ 0.0f };
+		bool         hasOriginalVRBound{ false };
+		RE::NiPoint3 originalVRHalfExtents{};
+		bool         boundPadded{ false };
+
+		std::vector<std::array<float, 4>> latestVec4;
+		std::uint32_t                     sentinelIndex{ 0 };
+		bool                              isModified{ false };
+		bool                              hasActiveSimulation{ false };
+
+		// Dynamic Helmet Hair companion mode
+		bool                              pristineTrusted{ true };  // originalPositions are the hair's own rest pose, not a DHH fit
+		bool                              everWritten{ false };     // DHP has written this shape since it was captured
+		std::vector<std::array<float, 4>> baselineVec4;             // dynamicData as DHP last left it (write, restore, adoption)
+	};
+
+	struct CompanionShapeData
+	{
+		std::uint32_t           vertexCount{ 0 };
+		std::vector<Math::Vec3> fittedSkin;    // DHH's fitted pose (skin space)
+		std::vector<Math::Vec3> fittedHead;    // the same in head-bone space
+		std::vector<Math::Vec3> pristineHead;  // DHP's captured rest pose (head-bone space)
+		bool                    pristineTrusted{ true };
+		bool                    fromStoredFit{ false };
+		bool                    everWritten{ false };
+	};
+
+	struct CompanionResolveStats
+	{
+		std::uint32_t shapes{ 0 };
+		std::uint32_t recaptured{ 0 };
+		std::uint32_t upgraded{ 0 };
+		std::uint32_t untrusted{ 0 };
+	};
+
+	struct FaceNodeStats
+	{
+		std::size_t   trackedActors{ 0 };
+		std::size_t   trackedShapes{ 0 };
+		std::uint64_t totalVisibleCallbacks{ 0 };
+		std::uint64_t totalOverwriteGuards{ 0 };
+	};
+
+	struct ApplyResult
+	{
+		bool          wrote{ false };
+		bool          pointerMismatch{ false };
+		bool          usedMultiBoneComp{ false };
+		std::uint32_t activeVertsWritten{ 0 };
+		std::uint32_t interopPinnedVerts{ 0 };
+		std::uint32_t interopSimulatedVerts{ 0 };
+		float         maxVertexDisp{ 0.0f };
+		bool          suspended{ false };     // companion mode: writes are paused while DHH works
+		bool          foreignWrite{ false };  // companion mode: someone else rewrote the hair; nothing written
+		bool          dhhReapplied{ false };  // companion mode: DHH re-applied its fit over the last frame
+	};
+
+	// a_trustAsPristine: false when the hair may already carry a DHH fit (only used for a newly created backup).
+	// a_outCreated: set to true when a new backup was captured (false when an existing one was reused).
+	bool CaptureBackup(
+		RE::FormID             a_actorID,
+		RE::BSFaceGenNiNode*   a_faceNode,
+		RE::BSDynamicTriShape* a_shape,
+		const RE::NiTransform& a_skinToHeadBone,
+		bool                   a_trustAsPristine = true,
+		bool*                  a_outCreated = nullptr);
+
+	[[nodiscard]] bool TryGetOriginalPositions(
+		RE::FormID                   a_actorID,
+		const RE::BSDynamicTriShape* a_shape,
+		const void*                  a_expectedDynamicDataPtr,
+		std::vector<Math::Vec3>&     a_outPositions);
+
+	[[nodiscard]] bool TryGetRestHeadPositions(
+		RE::FormID                   a_actorID,
+		const RE::BSDynamicTriShape* a_shape,
+		std::vector<Math::Vec3>&     a_outHeadPositions);
+
+	bool SetInteropOverride(
+		RE::FormID                     a_actorID,
+		const RE::BSDynamicTriShape*   a_shape,
+		const std::vector<Math::Vec3>& a_fittedHeadPositions,
+		const std::vector<Math::Vec3>& a_fittedSkinPositions,
+		const std::vector<float>&      a_headgearPinWeights,
+		bool                           a_isHoodMode);
+
+	void ClearInteropOverride(RE::FormID a_actorID);
+
+	void CalibrateActorBodyRest(
+		RE::FormID                  a_actorID,
+		const Physics::ColliderSet& a_neutralRestColliders,
+		bool                        a_forceRecalibrate = false);
+
+	ApplyResult ApplySimulatedPose(
+		RE::FormID                                    a_actorID,
+		RE::BSDynamicTriShape*                        a_shape,
+		const Analysis::AnalyzedHairAsset&            a_asset,
+		const std::vector<Physics::SegmentTransform>& a_segTransforms,
+		const std::vector<std::uint32_t>&             a_chainSegOffsets,
+		const RE::NiTransform&                        a_invHeadWorld,
+		const Physics::ColliderSet&                   a_colliders,
+		bool                                          a_enableCollisions,
+		bool                                          a_enableMultiBoneComp,
+		float                                         a_collisionMargin = 0.40f);
+
+	void PruneActorShapes(
+		RE::FormID                                 a_actorID,
+		const std::vector<RE::BSDynamicTriShape*>& a_liveShapes);
+
+	void RestoreActorHair(RE::FormID a_actorID);
+
+	// Shapes captured while Dynamic Helmet Hair held them fitted (pristineTrusted == false): their "original"
+	// positions are that fit. Drop forgets them without writing anything back, so the next capture re-reads them.
+	[[nodiscard]] bool  HasUnconfirmedCaptures(RE::FormID a_actorID);
+	std::size_t         DropUnconfirmedCaptures(RE::FormID a_actorID);
+
+	void CleanupActor(RE::FormID a_actorID);
+	void CleanupAllNPCs(RE::FormID a_playerFormID);
+	void ClearAllBackups();
+
+	void                        OnFaceNodeVisible(const RE::BSFaceGenNiNode* a_faceNode, std::uint64_t a_frame);
+	[[nodiscard]] FaceNodeStats GetTrackedFaceNodeStats();
+
+	// ---------------------------------------------------------------------------------------------
+	// Dynamic Helmet Hair companion mode
+	// ---------------------------------------------------------------------------------------------
+
+	// Companion mode: never fight another writer. A frame that finds dynamicData changed by someone else is
+	// not written (unless the change is DHH re-applying the adopted fit) and is reported instead.
+	void SetCompanionMode(RE::FormID a_actorID, bool a_enabled);
+
+	// Pauses every DHP write to the actor's hair (simulation upload and the OnVisible guard).
+	void               SetWriteSuspended(RE::FormID a_actorID, bool a_suspended);
+	[[nodiscard]] bool ConsumeForeignWrite(RE::FormID a_actorID);
+	// A writer that is not DHH keeps rewriting the hair: overwrite it (like outside companion mode) instead of
+	// handing over. DHH re-applying the adopted fit is still recognised.
+	void SetForeignWritesTolerated(RE::FormID a_actorID, bool a_tolerated);
+	[[nodiscard]] std::uint32_t ConsumeDhhReapplies(RE::FormID a_actorID);
+
+	// Combined content hash of every tracked hair shape of the actor.
+	[[nodiscard]] std::uint64_t HashActorShapes(RE::FormID a_actorID);
+
+	// After a hand-off: decides, per shape, whether the captured rest pose can be trusted. With DHH fitting,
+	// an untouched capture that DHH then rewrote was pristine. Without a DHH fit, whatever DHH restored is the
+	// rest pose and is recaptured.
+	CompanionResolveStats ResolvePristineAfterYield(RE::FormID a_actorID, bool a_dhhFitted);
+
+	// The baseline becomes the current dynamicData of every shape (DHP takes over from here).
+	void ResetBaselines(RE::FormID a_actorID);
+
+	// a_preferStoredFit: use the fitted pose stored by SetInteropOverride when present, else the current data.
+	[[nodiscard]] bool GetCompanionShapeData(
+		RE::FormID                   a_actorID,
+		const RE::BSDynamicTriShape* a_shape,
+		bool                         a_preferStoredFit,
+		CompanionShapeData&          a_out);
+}

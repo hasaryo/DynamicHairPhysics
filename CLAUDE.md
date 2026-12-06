@@ -1,0 +1,5 @@
+- For everyday release rebuilds, run only `xmake -y` (incremental, a few seconds).
+- Run `xmake f -m release -o build/ng --skyrim_se=y --skyrim_ae=y --skyrim_vr=y && xmake -y` only on a clean checkout or when build options change; reconfiguring triggers a full rebuild including CommonLibSSE-NG (several minutes).
+- `xmake.lua`'s `after_build` hook automatically stages `DynamicSmpHair.dll` and `DynamicSmpHair.ini` into `final/SKSE/Plugins/` and copies the DLL/PDB (and INI if missing) to `F:\Facti\mods\DynamicSmpHair_Dev\SKSE\Plugins` when present.
+- To build and run offline tests: `xmake build -y DynamicSmpHairTests && xmake run DynamicSmpHairTests`.
+- Package release archives in `final/` as `.7z`; if built from uncommitted/test changes, append a `_Test` suffix before the extension (e.g. `DynamicSmpHair_Test.7z`). Only builds from committed/release code keep plain names.

@@ -1,0 +1,1861 @@
+#include "PhysicsSolver.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace DynamicSmpHair::Physics
+{
+	namespace
+	{
+		constexpr float kFixedDt = 1.0f / 120.0f;
+		constexpr float kRadToDeg = 57.29577951308232f;
+		constexpr float kLockPinThreshold = 0.90f;
+
+		[[nodiscard]] Math::Mat3 BuildSegmentFrame(
+			const Math::Vec3& a_tangent,
+			const Math::Vec3& a_refNormal) noexcept
+		{
+			Math::Vec3 t = a_tangent.Normalized();
+			if (t.LengthSq() < 1e-10f) {
+				t = { 0.0f, 0.0f, -1.0f };
+			}
+			Math::Vec3 n = a_refNormal - t * a_refNormal.Dot(t);
+			if (n.LengthSq() < 1e-8f) {
+				const Math::Vec3 fallback = (std::abs(t.y) < 0.8f) ? Math::Vec3{ 0.0f, 1.0f, 0.0f } : Math::Vec3{ 1.0f, 0.0f, 0.0f };
+				n = fallback - t * fallback.Dot(t);
+			}
+			n = n.Normalized();
+			const Math::Vec3 b = t.Cross(n).Normalized();
+			return Math::Mat3::FromColumns(t, n, b);
+		}
+
+		[[nodiscard]] Math::Mat3 TransportSegmentFrame(
+			const Math::Mat3& a_prevFrame,
+			const Math::Vec3& a_prevTangent,
+			const Math::Vec3& a_currTangent) noexcept
+		{
+			const Math::Vec3 tCurr = a_currTangent.Normalized();
+			if (tCurr.LengthSq() < 1e-10f) {
+				return a_prevFrame;
+			}
+			const Math::Mat3 rot = Math::MinimalRotation(a_prevTangent, tCurr);
+			const Math::Vec3 prevN{ a_prevFrame.m[0][1], a_prevFrame.m[1][1], a_prevFrame.m[2][1] };
+			return BuildSegmentFrame(tCurr, rot.MulVec(prevN));
+		}
+
+		[[nodiscard]] float SmoothStep(float a_edge0, float a_edge1, float a_x) noexcept
+		{
+			if (a_edge1 <= a_edge0) {
+				return (a_x >= a_edge1) ? 1.0f : 0.0f;
+			}
+			const float t = std::clamp((a_x - a_edge0) / (a_edge1 - a_edge0), 0.0f, 1.0f);
+			return t * t * (3.0f - 2.0f * t);
+		}
+
+		[[nodiscard]] Math::Vec3 SoftDeadzone(const Math::Vec3& a_v, float a_deadzone) noexcept
+		{
+			const float lenSq = a_v.LengthSq();
+			if (lenSq <= a_deadzone * a_deadzone) {
+				return {};
+			}
+			const float len = std::sqrt(lenSq);
+			return a_v * ((len - a_deadzone) / len);
+		}
+
+		[[nodiscard]] Math::Vec3 ClosestPointOnSegment(
+			const Math::Vec3& a_p,
+			const Math::Vec3& a_a,
+			const Math::Vec3& a_b) noexcept
+		{
+			const Math::Vec3 ab = a_b - a_a;
+			const float      abSq = ab.LengthSq();
+			if (abSq < 1e-8f) {
+				return a_a;
+			}
+			const float t = std::clamp((a_p - a_a).Dot(ab) / abSq, 0.0f, 1.0f);
+			return a_a + ab * t;
+		}
+
+		[[nodiscard]] float ComputeColliderMaxShift(
+			const ColliderSet& a_a,
+			const ColliderSet& a_b) noexcept
+		{
+			float maxSq = 0.0f;
+			for (std::size_t i = 0; i < ColliderSet::kMaxCapsules; ++i) {
+				if (a_a.capsules[i].valid && a_b.capsules[i].valid) {
+					maxSq = (std::max)(maxSq, (a_a.capsules[i].a - a_b.capsules[i].a).LengthSq());
+					maxSq = (std::max)(maxSq, (a_a.capsules[i].b - a_b.capsules[i].b).LengthSq());
+					const float dr = a_a.capsules[i].radius - a_b.capsules[i].radius;
+					maxSq = (std::max)(maxSq, dr * dr);
+				} else if (a_a.capsules[i].valid != a_b.capsules[i].valid) {
+					return 10.0f;
+				}
+			}
+			if (a_a.torsoValid != a_b.torsoValid || a_a.torsoSurface.valid != a_b.torsoSurface.valid) {
+				return 10.0f;
+			}
+			if (a_a.torsoValid) {
+				maxSq = (std::max)(maxSq, (a_a.torsoOrigin - a_b.torsoOrigin).LengthSq());
+				const float fwdShift = (a_a.torsoFwd - a_b.torsoFwd).Length() * 25.0f;
+				const float upShift = (a_a.torsoUp - a_b.torsoUp).Length() * 25.0f;
+				maxSq = (std::max)(maxSq, fwdShift * fwdShift);
+				maxSq = (std::max)(maxSq, upShift * upShift);
+			}
+			if (a_a.torsoSurface.valid) {
+				const float dmr = a_a.torsoSurface.maxRadius - a_b.torsoSurface.maxRadius;
+				maxSq = (std::max)(maxSq, dmr * dmr);
+				for (std::size_t r = 0; r < TorsoSurfaceGrid::kZRows; r += 4) {
+					const float dx = a_a.torsoSurface.centerX[r] - a_b.torsoSurface.centerX[r];
+					const float dy = a_a.torsoSurface.centerY[r] - a_b.torsoSurface.centerY[r];
+					maxSq = (std::max)(maxSq, dx * dx + dy * dy);
+				}
+			}
+			return std::sqrt(maxSq);
+		}
+
+		[[nodiscard]] std::uint32_t CountActiveColliders(const ColliderSet& a_c) noexcept
+		{
+			std::uint32_t cnt = a_c.head.valid ? 1u : 0u;
+			if (a_c.torsoSurface.valid) {
+				++cnt;
+			}
+			for (const auto& cap : a_c.capsules) {
+				if (cap.valid) {
+					++cnt;
+				}
+			}
+			return cnt;
+		}
+
+		[[nodiscard]] float BodyZoneMask(float a_torsoZ) noexcept
+		{
+			// Torso-local height z_t relative to Neck: 0.0 above nape/jaw (z_t >= +1.5, z_head >= -5.8),
+			// smoothly ramping to 1.0 by collarbones / upper back (z_t <= -1.5, z_head <= -8.8)
+			return 1.0f - SmoothStep(-1.5f, 1.5f, a_torsoZ);
+		}
+
+		void SampleTorsoGridBilinear(
+			const TorsoSurfaceGrid& a_grid,
+			float                   a_ztClamped,
+			float                   a_theta,
+			float&                  a_outR,
+			float&                  a_outCX,
+			float&                  a_outCY) noexcept
+		{
+			constexpr float kPi = 3.14159265358979323846f;
+			constexpr float kTwoPi = 6.28318530717958647692f;
+			constexpr std::size_t kRows = TorsoSurfaceGrid::kZRows;
+			constexpr std::size_t kCols = TorsoSurfaceGrid::kThetaCols;
+
+			const float fz = std::clamp((a_ztClamped - TorsoSurfaceGrid::kZMin) / TorsoSurfaceGrid::kZStep, 0.0f, static_cast<float>(kRows - 1));
+			const auto  r0 = (std::min)(static_cast<std::size_t>(fz), kRows - 1);
+			const auto  r1 = (std::min)(r0 + 1, kRows - 1);
+			const float tz = fz - static_cast<float>(r0);
+
+			a_outCX = a_grid.centerX[r0] + (a_grid.centerX[r1] - a_grid.centerX[r0]) * tz;
+			a_outCY = a_grid.centerY[r0] + (a_grid.centerY[r1] - a_grid.centerY[r0]) * tz;
+
+			float u = (a_theta + kPi) * (static_cast<float>(kCols) / kTwoPi);
+			u = u - std::floor(u / static_cast<float>(kCols)) * static_cast<float>(kCols);
+			const auto  c0 = static_cast<std::size_t>(u) % kCols;
+			const auto  c1 = (c0 + 1) % kCols;
+			const float tt = u - std::floor(u);
+
+			const float r00 = a_grid.radii[r0 * kCols + c0];
+			const float r01 = a_grid.radii[r0 * kCols + c1];
+			const float r10 = a_grid.radii[r1 * kCols + c0];
+			const float r11 = a_grid.radii[r1 * kCols + c1];
+
+			const float rTop = r00 + (r01 - r00) * tt;
+			const float rBot = r10 + (r11 - r10) * tt;
+			a_outR = rTop + (rBot - rTop) * tz;
+		}
+
+		void BuildChainFrames(
+			const std::vector<Math::Vec3>& a_nodes,
+			std::vector<Math::Mat3>&       a_outFrames)
+		{
+			const std::size_t n = a_nodes.size();
+			if (n < 2) {
+				a_outFrames.clear();
+				return;
+			}
+			a_outFrames.resize(n - 1);
+			const Math::Vec3 t0 = (a_nodes[1] - a_nodes[0]).Normalized();
+			const Math::Vec3 ref0 = (std::abs(t0.y) < 0.8f) ? Math::Vec3{ 0.0f, 1.0f, 0.0f } : Math::Vec3{ 1.0f, 0.0f, 0.0f };
+			a_outFrames[0] = BuildSegmentFrame(t0, ref0);
+			Math::Vec3 prevT = t0;
+			for (std::size_t s = 1; s + 1 < n; ++s) {
+				const Math::Vec3 ts = (a_nodes[s + 1] - a_nodes[s]).Normalized();
+				a_outFrames[s] = TransportSegmentFrame(a_outFrames[s - 1], prevT, ts);
+				prevT = ts;
+			}
+		}
+	}
+
+	void EvalEllipsoidSignedDist(
+		const Math::Vec3&        a_p,
+		const EllipsoidCollider& a_e,
+		float&                   a_outDist,
+		Math::Vec3&              a_outNormal) noexcept
+	{
+		const float      rx = (std::max)(a_e.radii.x, 1.0f);
+		const float      ry = (std::max)(a_e.radii.y, 1.0f);
+		const float      rz = (std::max)(a_e.radii.z, 1.0f);
+		const Math::Vec3 d = a_p - a_e.center;
+		const Math::Vec3 q{ d.x / rx, d.y / ry, d.z / rz };
+		const float      k0 = q.Length();
+		if (k0 < 1e-6f) {
+			a_outDist = -(std::min)({ rx, ry, rz });
+			a_outNormal = { 0.0f, -1.0f, 0.0f };
+			return;
+		}
+		const Math::Vec3 grad{ q.x / rx, q.y / ry, q.z / rz };
+		const float      k1 = (std::max)(grad.Length(), 1e-5f);
+		a_outDist = (k0 * (k0 - 1.0f)) / k1;
+		a_outNormal = grad * (1.0f / k1);
+	}
+
+	void EvalCapsuleSignedDist(
+		const Math::Vec3&      a_p,
+		const CapsuleCollider& a_c,
+		float&                 a_outDist,
+		Math::Vec3&            a_outNormal) noexcept
+	{
+		const Math::Vec3 closest = ClosestPointOnSegment(a_p, a_c.a, a_c.b);
+		const Math::Vec3 diff = a_p - closest;
+		const float      len = diff.Length();
+		a_outDist = len - a_c.radius;
+		if (len > 1e-5f) {
+			a_outNormal = diff * (1.0f / len);
+		} else {
+			const Math::Vec3 axis = (a_c.b - a_c.a).Normalized();
+			const Math::Vec3 ref = (std::abs(axis.y) < 0.8f) ? Math::Vec3{ 0.0f, 1.0f, 0.0f } : Math::Vec3{ 1.0f, 0.0f, 0.0f };
+			a_outNormal = axis.Cross(ref).Normalized();
+		}
+	}
+
+	bool EvalTorsoSurfaceSignedDist(
+		const Math::Vec3&  a_p,
+		const ColliderSet& a_colliders,
+		float&             a_outDist,
+		Math::Vec3&        a_outNormal) noexcept
+	{
+		const auto& grid = a_colliders.torsoSurface;
+		if (!grid.valid || !a_colliders.torsoValid || grid.maxRadius < 0.5f) {
+			return false;
+		}
+
+		const Math::Vec3 rel = a_p - a_colliders.torsoOrigin;
+		const float      zt = rel.Dot(a_colliders.torsoUp);
+		const float      xt = rel.Dot(a_colliders.torsoRight);
+		const float      yt = rel.Dot(a_colliders.torsoFwd);
+
+		const float zClamped = std::clamp(zt, grid.activeZMin, grid.activeZMax);
+		const float dzTop = (zt > grid.activeZMax) ? (zt - grid.activeZMax) : 0.0f;
+		const float dzBot = (zt < grid.activeZMin) ? (grid.activeZMin - zt) : 0.0f;
+
+		const float fz = std::clamp((zClamped - TorsoSurfaceGrid::kZMin) / TorsoSurfaceGrid::kZStep, 0.0f, static_cast<float>(TorsoSurfaceGrid::kZRows - 1));
+		const auto  r0 = (std::min)(static_cast<std::size_t>(fz), TorsoSurfaceGrid::kZRows - 1);
+		const auto  r1 = (std::min)(r0 + 1, TorsoSurfaceGrid::kZRows - 1);
+		const float tz = fz - static_cast<float>(r0);
+		const float cx = grid.centerX[r0] + (grid.centerX[r1] - grid.centerX[r0]) * tz;
+		const float cy = grid.centerY[r0] + (grid.centerY[r1] - grid.centerY[r0]) * tz;
+
+		const float dx = xt - cx;
+		const float dy = yt - cy;
+		const float rSq = dx * dx + dy * dy;
+		const float r = std::sqrt(rSq);
+
+		const float theta = (r > 1e-4f) ? std::atan2(dy, dx) : 0.0f;
+		float       R = 0.0f, dummyCX = 0.0f, dummyCY = 0.0f;
+		SampleTorsoGridBilinear(grid, zClamped, theta, R, dummyCX, dummyCY);
+		if (R < 0.5f) {
+			return false;
+		}
+
+		constexpr float kDTheta = 6.28318530717958647692f / static_cast<float>(TorsoSurfaceGrid::kThetaCols);
+		float           rPlusT = R, rMinusT = R, rPlusZ = R, rMinusZ = R;
+		SampleTorsoGridBilinear(grid, zClamped, theta + kDTheta, rPlusT, dummyCX, dummyCY);
+		SampleTorsoGridBilinear(grid, zClamped, theta - kDTheta, rMinusT, dummyCX, dummyCY);
+		const float zUp = (std::min)(grid.activeZMax, zClamped + TorsoSurfaceGrid::kZStep);
+		const float zDn = (std::max)(grid.activeZMin, zClamped - TorsoSurfaceGrid::kZStep);
+		SampleTorsoGridBilinear(grid, zUp, theta, rPlusZ, dummyCX, dummyCY);
+		SampleTorsoGridBilinear(grid, zDn, theta, rMinusZ, dummyCX, dummyCY);
+
+		const float dRdTheta = (rPlusT - rMinusT) / (2.0f * kDTheta);
+		const float dZSpan = zUp - zDn;
+		const float dRdZ = (dZSpan > 0.25f) ? ((rPlusZ - rMinusZ) / dZSpan) : 0.0f;
+
+		const float erX = (r > 1e-4f) ? (dx / r) : 0.0f;
+		const float erY = (r > 1e-4f) ? (dy / r) : -1.0f;
+		const float etX = -erY;
+		const float etY = erX;
+
+		const float gradT = -std::clamp(dRdTheta / (std::max)(r, 2.5f), -0.80f, 0.80f);
+		const float gradZ = -std::clamp(dRdZ, -0.75f, 0.75f);
+		const float gradLen = std::sqrt(1.0f + gradT * gradT + gradZ * gradZ);
+		const float invGradLen = 1.0f / gradLen;
+
+		const float ntX = (erX + etX * gradT) * invGradLen;
+		const float ntY = (erY + etY * gradT) * invGradLen;
+		const float ntZ = gradZ * invGradLen;
+
+		const float sdRad = (r - R) * invGradLen;
+		if (dzTop > 0.0f) {
+			if (sdRad <= 0.0f) {
+				a_outDist = dzTop;
+				a_outNormal = a_colliders.torsoUp;
+			} else {
+				const float d = std::hypot(sdRad, dzTop);
+				const float invD = 1.0f / (std::max)(d, 1e-5f);
+				const float wRad = sdRad * invD;
+				const float wTop = dzTop * invD;
+				a_outDist = d;
+				a_outNormal = (a_colliders.torsoRight * (ntX * wRad) +
+				               a_colliders.torsoFwd * (ntY * wRad) +
+				               a_colliders.torsoUp * (ntZ * wRad + wTop))
+				                  .Normalized();
+			}
+			return true;
+		}
+		if (dzBot > 0.0f) {
+			if (sdRad <= 0.0f) {
+				a_outDist = dzBot;
+				a_outNormal = -a_colliders.torsoUp;
+			} else {
+				const float d = std::hypot(sdRad, dzBot);
+				const float invD = 1.0f / (std::max)(d, 1e-5f);
+				const float wRad = sdRad * invD;
+				const float wBot = dzBot * invD;
+				a_outDist = d;
+				a_outNormal = (a_colliders.torsoRight * (ntX * wRad) +
+				               a_colliders.torsoFwd * (ntY * wRad) +
+				               a_colliders.torsoUp * (ntZ * wRad - wBot))
+				                  .Normalized();
+			}
+			return true;
+		}
+
+		a_outDist = sdRad;
+		a_outNormal = (a_colliders.torsoRight * ntX +
+		               a_colliders.torsoFwd * ntY +
+		               a_colliders.torsoUp * ntZ)
+		                  .Normalized();
+		return true;
+	}
+
+	bool ProjectPointOutsideTorsoSurfaceDirectional(
+		Math::Vec3&        a_ioPoint,
+		const ColliderSet& a_colliders,
+		float              a_effectiveOffset,
+		std::int8_t        a_sideHint,
+		bool               a_useTorsoGuard,
+		Math::Vec3*        a_outPushNormal) noexcept
+	{
+		const auto& grid = a_colliders.torsoSurface;
+		if (!grid.valid || !a_colliders.torsoValid || grid.maxRadius < 0.5f) {
+			return false;
+		}
+
+		const Math::Vec3 rel = a_ioPoint - a_colliders.torsoOrigin;
+		const float      zt = rel.Dot(a_colliders.torsoUp);
+		const float      pad = (std::max)(a_effectiveOffset, 0.0f) + 0.10f;
+		if (zt > grid.activeZMax + pad || zt < grid.activeZMin - pad) {
+			return false;
+		}
+
+		const float xt = rel.Dot(a_colliders.torsoRight);
+		const float yt = rel.Dot(a_colliders.torsoFwd);
+		const float zClamped = std::clamp(zt, grid.activeZMin, grid.activeZMax);
+		const float dzTop = (zt > grid.activeZMax) ? (zt - grid.activeZMax) : 0.0f;
+		const float dzBot = (zt < grid.activeZMin) ? (grid.activeZMin - zt) : 0.0f;
+
+		const float fz = std::clamp((zClamped - TorsoSurfaceGrid::kZMin) / TorsoSurfaceGrid::kZStep, 0.0f, static_cast<float>(TorsoSurfaceGrid::kZRows - 1));
+		const auto  r0 = (std::min)(static_cast<std::size_t>(fz), TorsoSurfaceGrid::kZRows - 1);
+		const auto  r1 = (std::min)(r0 + 1, TorsoSurfaceGrid::kZRows - 1);
+		const float tz = fz - static_cast<float>(r0);
+		const float cx = grid.centerX[r0] + (grid.centerX[r1] - grid.centerX[r0]) * tz;
+		const float cy = grid.centerY[r0] + (grid.centerY[r1] - grid.centerY[r0]) * tz;
+
+		const float dx = xt - cx;
+		const float dy = yt - cy;
+		const float maxBound = grid.maxRadius + pad;
+		if (dx * dx + dy * dy > maxBound * maxBound) {
+			return false;
+		}
+
+		// Outside top/bottom Z cap: use exact 3D cap distance
+		if (dzTop > 0.0f || dzBot > 0.0f) {
+			float      sd = 0.0f;
+			Math::Vec3 nrm{};
+			if (!EvalTorsoSurfaceSignedDist(a_ioPoint, a_colliders, sd, nrm)) {
+				return false;
+			}
+			const float pen = a_effectiveOffset - sd;
+			if (pen <= 0.0f) {
+				return false;
+			}
+			a_ioPoint += nrm * pen;
+			if (a_outPushNormal) {
+				*a_outPushNormal = nrm;
+			}
+			return true;
+		}
+
+		// Inside active Z band [activeZMin..activeZMax]: exact horizontal radial projection
+		// (guarantees full clearance on steep backs/shoulder blades/chests with zero Z-drift or upward bunching)
+		const float r = std::hypot(dx, dy);
+		const float theta = (r > 1e-4f) ? std::atan2(dy, dx) : ((a_sideHint > 0) ? 1.5707963f : -1.5707963f);
+		float       R = 0.0f, dummyCX = 0.0f, dummyCY = 0.0f;
+		SampleTorsoGridBilinear(grid, zClamped, theta, R, dummyCX, dummyCY);
+		if (R < 0.5f) {
+			return false;
+		}
+
+		constexpr float kDTheta = 6.28318530717958647692f / static_cast<float>(TorsoSurfaceGrid::kThetaCols);
+		float           rPlusT = R, rMinusT = R;
+		SampleTorsoGridBilinear(grid, zClamped, theta + kDTheta, rPlusT, dummyCX, dummyCY);
+		SampleTorsoGridBilinear(grid, zClamped, theta - kDTheta, rMinusT, dummyCX, dummyCY);
+		const float dRdTheta = (rPlusT - rMinusT) / (2.0f * kDTheta);
+
+		const float erX = (r > 1e-4f) ? (dx / r) : 0.0f;
+		const float erY = (r > 1e-4f) ? (dy / r) : ((a_sideHint > 0) ? 1.0f : -1.0f);
+		const float etX = -erY;
+		const float etY = erX;
+
+		const float gradT = -std::clamp(dRdTheta / (std::max)(R, 2.5f), -0.75f, 0.75f);
+		const float gradLen2D = std::sqrt(1.0f + gradT * gradT);
+		const float invGrad2D = 1.0f / gradLen2D;
+
+		const float sd2D = (r - R) * invGrad2D;
+		const float pen2D = a_effectiveOffset - sd2D;
+		const float radPen = (R + a_effectiveOffset) - r;
+		if (pen2D <= 0.0f && radPen <= 0.0f) {
+			return false;
+		}
+
+		const float hX = (erX + etX * gradT) * invGrad2D;
+		const float hY = (erY + etY * gradT) * invGrad2D;
+		const Math::Vec3 hNrm = (a_colliders.torsoRight * hX + a_colliders.torsoFwd * hY).Normalized();
+
+		if (a_useTorsoGuard && a_sideHint != 0) {
+			const float nDotF = hY;
+			const float wrongComp = (a_sideHint < 0) ? nDotF : -nDotF;
+			if (wrongComp > 0.0f) {
+				const Math::Vec3 preferDir = (a_sideHint < 0) ? -a_colliders.torsoFwd : a_colliders.torsoFwd;
+				if (wrongComp <= 0.60f || a_effectiveOffset < 0.0f) {
+					const float      latSign = (hX >= 0.0f) ? 1.0f : -1.0f;
+					const Math::Vec3 slideDir = (std::abs(hX) > 1e-3f) ? (a_colliders.torsoRight * latSign) : preferDir;
+					const float      proj = (std::max)(0.50f, std::abs(hX));
+					const float      pushNeed = (std::max)(pen2D, radPen * (std::min)(gradLen2D, 1.25f));
+					a_ioPoint += slideDir * (pushNeed / proj);
+					if (a_outPushNormal) {
+						*a_outPushNormal = slideDir;
+					}
+					return true;
+				}
+
+				// Deep cross-over onto wrong side of torso shell: exit cleanly to the allowed side
+				const float exitYSign = (a_sideHint < 0) ? -1.0f : 1.0f;
+				const float dirX = dx * 0.35f;
+				const float dirY = exitYSign * (std::max)(std::abs(dy), 3.0f);
+				const float dLen = std::hypot(dirX, dirY);
+				const float ux = dirX / (std::max)(dLen, 1e-4f);
+				const float uy = dirY / (std::max)(dLen, 1e-4f);
+				float       rExit = 0.0f, dCX = 0.0f, dCY = 0.0f;
+				SampleTorsoGridBilinear(grid, zClamped, std::atan2(uy, ux), rExit, dCX, dCY);
+				const float targetR = (std::max)(rExit, 1.5f) + (std::max)(a_effectiveOffset, 0.1f);
+				const float newXT = cx + ux * targetR;
+				const float newYT = cy + uy * targetR;
+				a_ioPoint = a_colliders.torsoOrigin +
+				            a_colliders.torsoRight * newXT +
+				            a_colliders.torsoFwd * newYT +
+				            a_colliders.torsoUp * zt;
+				if (a_outPushNormal) {
+					*a_outPushNormal = (a_colliders.torsoRight * ux + a_colliders.torsoFwd * uy).Normalized();
+				}
+				return true;
+			}
+		}
+
+		// Step guarantees both perpendicular clearance >= effectiveOffset AND r_new >= R + effectiveOffset in 1 pass
+		const float step = (r < R)
+		                       ? (std::max)(pen2D, radPen * (std::min)(gradLen2D, 1.25f))
+		                       : (std::max)(pen2D, radPen);
+		a_ioPoint += hNrm * step;
+		if (a_outPushNormal) {
+			*a_outPushNormal = hNrm;
+		}
+		return true;
+	}
+
+	bool ProjectPointOutsideCapsuleDirectional(
+		Math::Vec3&            a_ioPoint,
+		const CapsuleCollider& a_cap,
+		float                  a_effectiveOffset,
+		std::int8_t            a_sideHint,
+		bool                   a_useTorsoGuard,
+		const Math::Vec3&      a_torsoFwd,
+		Math::Vec3*            a_outPushNormal) noexcept
+	{
+		const Math::Vec3 closest = ClosestPointOnSegment(a_ioPoint, a_cap.a, a_cap.b);
+		const Math::Vec3 diff = a_ioPoint - closest;
+		const float      len = diff.Length();
+		const float      sd = len - a_cap.radius;
+		const float      pen = a_effectiveOffset - sd;
+		if (pen <= 0.0f) {
+			return false;
+		}
+
+		Math::Vec3 nrm{};
+		if (len > 1e-5f) {
+			nrm = diff * (1.0f / len);
+		} else if (a_useTorsoGuard && a_sideHint != 0) {
+			nrm = (a_sideHint < 0) ? -a_torsoFwd : a_torsoFwd;
+		} else {
+			const Math::Vec3 axis = (a_cap.b - a_cap.a).Normalized();
+			const Math::Vec3 ref = (std::abs(axis.y) < 0.8f) ? Math::Vec3{ 0.0f, 1.0f, 0.0f } : Math::Vec3{ 1.0f, 0.0f, 0.0f };
+			nrm = axis.Cross(ref).Normalized();
+		}
+
+		if (a_useTorsoGuard && a_sideHint != 0) {
+			const float nDotF = nrm.Dot(a_torsoFwd);
+			const float wrongComp = (a_sideHint < 0) ? nDotF : -nDotF;
+			if (wrongComp > 0.0f) {
+				const Math::Vec3 preferDir = (a_sideHint < 0) ? -a_torsoFwd : a_torsoFwd;
+				if (wrongComp <= 0.60f || a_effectiveOffset < 0.0f) {
+					// Continuous lateral/vertical slide (never pushes toward wrong side, no pop if rest started inside)
+					const Math::Vec3 slide = nrm - a_torsoFwd * nDotF;
+					const float      slideLen = slide.Length();
+					const Math::Vec3 slideDir = (slideLen > 1e-4f) ? (slide * (1.0f / slideLen)) : preferDir;
+					const float      proj = (std::max)(0.50f, nrm.Dot(slideDir));
+					a_ioPoint += slideDir * (pen / proj);
+					if (a_outPushNormal) {
+						*a_outPushNormal = slideDir;
+					}
+					return true;
+				}
+
+				// Deep cross-over past capsule centerline onto the wrong side: exact ray-sphere exit to allowed side
+				const Math::Vec3 lat = diff - a_torsoFwd * diff.Dot(a_torsoFwd);
+				const Math::Vec3 latDir = (lat.LengthSq() > 1e-4f) ? lat.Normalized() : Math::Vec3{};
+				const Math::Vec3 exitDir = (preferDir * 0.85f + latDir * 0.35f).Normalized();
+
+				const float R = (std::max)(a_cap.radius + a_effectiveOffset, 0.1f);
+				const float b = diff.Dot(exitDir);
+				const float c = diff.LengthSq() - R * R;
+				const float disc = (std::max)(0.0f, b * b - c);
+				const float t = (std::max)(0.0f, -b + std::sqrt(disc));
+
+				a_ioPoint += exitDir * t;
+				if (a_outPushNormal) {
+					*a_outPushNormal = exitDir;
+				}
+				return true;
+			}
+		}
+
+		a_ioPoint += nrm * pen;
+		if (a_outPushNormal) {
+			*a_outPushNormal = nrm;
+		}
+		return true;
+	}
+
+	bool ProjectPointToTorsoCoronalSide(
+		Math::Vec3&       a_ioPoint,
+		std::int8_t       a_sideHint,
+		float             a_restTorsoFwd,
+		float             a_maxForwardSwing,
+		const Math::Vec3& a_torsoOrigin,
+		const Math::Vec3& a_torsoFwd,
+		Math::Vec3*       a_outPushNormal) noexcept
+	{
+		if (a_sideHint == 0) {
+			return false;
+		}
+		const float fwdCoord = (a_ioPoint - a_torsoOrigin).Dot(a_torsoFwd);
+		if (a_sideHint < 0) {
+			const float maxAllowed = (std::min)(0.25f, a_restTorsoFwd + a_maxForwardSwing);
+			if (fwdCoord > maxAllowed) {
+				a_ioPoint -= a_torsoFwd * (fwdCoord - maxAllowed);
+				if (a_outPushNormal) {
+					*a_outPushNormal = -a_torsoFwd;
+				}
+				return true;
+			}
+		} else {
+			const float minAllowed = (std::max)(-0.25f, a_restTorsoFwd - a_maxForwardSwing);
+			if (fwdCoord < minAllowed) {
+				a_ioPoint += a_torsoFwd * (minAllowed - fwdCoord);
+				if (a_outPushNormal) {
+					*a_outPushNormal = a_torsoFwd;
+				}
+				return true;
+			}
+		}
+		return false;
+	}
+
+	HeadgearOverride BuildHeadgearOverrideFromPose(
+		const Analysis::AnalyzedHairAsset& a_asset,
+		const std::vector<Math::Vec3>&     a_origHeadVerts,
+		const std::vector<Math::Vec3>&     a_fittedHeadVerts,
+		const std::vector<float>&          a_vertexHeadgearPins,
+		bool                               a_isHoodMode,
+		bool                               a_hasHelmetShell,
+		const EllipsoidCollider&           a_helmetShell,
+		float                              a_helmetRimMinZ)
+	{
+		HeadgearOverride ov;
+		ov.active = !a_asset.chains.empty();
+		ov.isHoodMode = a_isHoodMode;
+		ov.hasHelmetShell = a_hasHelmetShell && a_helmetShell.valid;
+		ov.helmetShell = a_helmetShell;
+		ov.helmetRimMinZ = a_helmetRimMinZ;
+
+		const std::size_t chainCount = a_asset.chains.size();
+		ov.chainNodePins.resize(chainCount);
+		ov.chainFittedRestNodes.resize(chainCount);
+
+		std::vector<std::vector<float>>      wSums(chainCount);
+		std::vector<std::vector<float>>      pinAccums(chainCount);
+		std::vector<std::vector<Math::Vec3>> deltaAccums(chainCount);
+
+		for (std::size_t c = 0; c < chainCount; ++c) {
+			const std::size_t n = a_asset.chains[c].restNodes.size();
+			ov.chainNodePins[c].assign(n, 0.0f);
+			ov.chainFittedRestNodes[c] = a_asset.chains[c].restNodes;
+			wSums[c].assign(n, 0.0f);
+			pinAccums[c].assign(n, 0.0f);
+			deltaAccums[c].assign(n, Math::Vec3{});
+		}
+
+		const std::size_t vertCount = a_asset.bindings.size();
+		const bool        hasDeltas = (a_origHeadVerts.size() == vertCount && a_fittedHeadVerts.size() == vertCount);
+		const bool        hasPins = (a_vertexHeadgearPins.size() == vertCount);
+
+		if (hasPins || hasDeltas) {
+			for (std::size_t v = 0; v < vertCount; ++v) {
+				const auto& b = a_asset.bindings[v];
+				if (b.influenceCount == 0) {
+					continue;
+				}
+				const float      vPin = hasPins ? std::clamp(a_vertexHeadgearPins[v], 0.0f, 1.0f) : 0.0f;
+				const Math::Vec3 vDelta = hasDeltas ? (a_fittedHeadVerts[v] - a_origHeadVerts[v]) : Math::Vec3{};
+
+				for (std::uint8_t k = 0; k < b.influenceCount; ++k) {
+					const std::uint16_t cid = b.chainIdx[k];
+					const float         bw = b.weight[k];
+					if (cid >= chainCount || bw <= 1e-5f) {
+						continue;
+					}
+					const std::size_t nNodes = a_asset.chains[cid].restNodes.size();
+					if (nNodes == 0) {
+						continue;
+					}
+					const std::size_t n0 = (std::min)(static_cast<std::size_t>(b.segIdx[k]), nNodes - 1);
+					const std::size_t n1 = (std::min)(n0 + 1, nNodes - 1);
+					float             tSeg = 0.5f;
+					if (n1 != n0 && hasDeltas) {
+						const Math::Vec3 p0 = a_asset.chains[cid].restNodes[n0];
+						const Math::Vec3 p1 = a_asset.chains[cid].restNodes[n1];
+						const Math::Vec3 seg = p1 - p0;
+						const float      segSq = seg.LengthSq();
+						if (segSq > 1e-6f) {
+							tSeg = std::clamp((a_origHeadVerts[v] - p0).Dot(seg) / segSq, 0.0f, 1.0f);
+						}
+					}
+					const float hw0 = bw * (1.0f - tSeg);
+					const float hw1 = bw * tSeg;
+
+					if (hw0 > 1e-6f) {
+						wSums[cid][n0] += hw0;
+						pinAccums[cid][n0] += vPin * hw0;
+						deltaAccums[cid][n0] += vDelta * hw0;
+					}
+					if (hw1 > 1e-6f) {
+						wSums[cid][n1] += hw1;
+						pinAccums[cid][n1] += vPin * hw1;
+						deltaAccums[cid][n1] += vDelta * hw1;
+					}
+				}
+			}
+
+			for (std::size_t c = 0; c < chainCount; ++c) {
+				const std::size_t n = a_asset.chains[c].restNodes.size();
+				for (std::size_t j = 0; j < n; ++j) {
+					if (wSums[c][j] > 1e-5f) {
+						const float inv = 1.0f / wSums[c][j];
+						ov.chainNodePins[c][j] = std::clamp(pinAccums[c][j] * inv, 0.0f, 1.0f);
+						ov.chainFittedRestNodes[c][j] = a_asset.chains[c].restNodes[j] + (deltaAccums[c][j] * inv);
+					}
+				}
+				// Ensure the root node is locked when any upper nodes are pinned
+				if (n >= 2 && ov.chainNodePins[c][1] > ov.chainNodePins[c][0]) {
+					ov.chainNodePins[c][0] = ov.chainNodePins[c][1];
+				}
+			}
+		}
+
+		return ov;
+	}
+
+	void HairPhysicsInstance::RebuildChainRestGeometry(SimChain& a_sc)
+	{
+		const std::size_t n = a_sc.restNodes.size();
+		if (n < 2) {
+			return;
+		}
+		a_sc.segmentLengths.resize(n - 1);
+		a_sc.restSegDirs.resize(n - 1);
+		a_sc.arcFromRoot.resize(n, 0.0f);
+		for (std::size_t s = 0; s + 1 < n; ++s) {
+			const Math::Vec3 seg = a_sc.restNodes[s + 1] - a_sc.restNodes[s];
+			const float      len = seg.Length();
+			a_sc.segmentLengths[s] = (std::max)(len, 1e-4f);
+			a_sc.restSegDirs[s] = (len > 1e-6f) ? (seg * (1.0f / len)) : Math::Vec3{ 0.0f, 0.0f, -1.0f };
+			a_sc.arcFromRoot[s + 1] = a_sc.arcFromRoot[s] + a_sc.segmentLengths[s];
+		}
+		float sumY = 0.0f;
+		a_sc.nodeRestSide.assign(n, 0);
+		for (std::size_t j = 0; j < n; ++j) {
+			if (j >= 1) {
+				sumY += a_sc.restNodes[j].y;
+			}
+			if (a_sc.restNodes[j].y > 2.0f) {
+				a_sc.nodeRestSide[j] = 1;
+			} else if (a_sc.restNodes[j].y < -1.5f) {
+				a_sc.nodeRestSide[j] = -1;
+			}
+		}
+		const float meanY = sumY / static_cast<float>(n - 1);
+		a_sc.isFrontChain = (meanY > 2.0f);
+		a_sc.isBackChain = (meanY < -1.0f);
+		if (n >= 3) {
+			a_sc.skip2RestLengths.resize(n - 2);
+			for (std::size_t s = 0; s + 2 < n; ++s) {
+				a_sc.skip2RestLengths[s] = (a_sc.restNodes[s + 2] - a_sc.restNodes[s]).Length();
+			}
+		}
+		BuildChainFrames(a_sc.restNodes, a_sc.restFrames);
+		if (a_sc.bindRestNodes.size() == n) {
+			BuildChainFrames(a_sc.bindRestNodes, a_sc.bindRestFrames);
+		} else {
+			a_sc.bindRestNodes = a_sc.restNodes;
+			a_sc.bindRestFrames = a_sc.restFrames;
+		}
+	}
+
+	void HairPhysicsInstance::ApplyBodyRestDrape(
+		const ColliderSet& a_restColliders,
+		float              a_collisionMargin)
+	{
+		if (!_chains.empty()) {
+			// Always start from un-draped bindRestNodes (origRestNodes or headgear-fitted rest nodes)
+			for (auto& sc : _chains) {
+				if (sc.bindRestNodes.size() != sc.origRestNodes.size()) {
+					sc.bindRestNodes = sc.origRestNodes;
+				}
+				sc.restNodes = sc.bindRestNodes;
+				RebuildChainRestGeometry(sc);
+			}
+		}
+
+		// Only deform rest equilibrium when we have a real mesh-extracted body/armor surface
+		if (!a_restColliders.torsoSurface.valid || !a_restColliders.torsoValid) {
+			return;
+		}
+
+		const Math::Vec3 torsoFwd = a_restColliders.torsoFwd;
+		const Math::Vec3 torsoUp = a_restColliders.torsoUp;
+		const Math::Vec3 torsoOrigin = a_restColliders.torsoOrigin;
+
+		for (auto& sc : _chains) {
+			const std::size_t n = sc.restNodes.size();
+			if (n < 2) {
+				continue;
+			}
+
+			// Lock node 1 on upper-head chains so Segment 0 (crown -> ear/neck) never tilts and distorts the top of the head
+			const bool lockNode1Upper =
+				(n >= 3) && ((sc.bindRestNodes[1] - torsoOrigin).Dot(torsoUp) > -1.5f);
+			const float maxDrapeDist = sc.isShortShapeHold ? 5.0f : 8.5f;
+			const float baseSurfOff = sc.isShortShapeHold
+			                              ? std::clamp(a_collisionMargin * 0.85f, 0.25f, 0.60f)
+			                              : std::clamp(a_collisionMargin * 1.15f, 0.35f, 0.80f);
+			const float baseCapOff = sc.isShortShapeHold
+			                             ? std::clamp(a_collisionMargin * 0.45f, 0.14f, 0.40f)
+			                             : std::clamp(a_collisionMargin * 0.55f, 0.16f, 0.45f);
+
+			// Preserve original segment lengths during draping so hair never stretches over armor
+			std::vector<float> origSegLens(n - 1, 1.0f);
+			for (std::size_t s = 0; s + 1 < n; ++s) {
+				origSegLens[s] = (std::max)((sc.bindRestNodes[s + 1] - sc.bindRestNodes[s]).Length(), 1e-4f);
+			}
+
+			const Math::Vec3 seg0BindDir = (sc.bindRestNodes[1] - sc.bindRestNodes[0]).Normalized();
+			constexpr float  kMaxSeg0DrapeCos = 0.990268f;  // cos(8 deg): keeps top-of-head silhouette faithful
+			constexpr float  kMaxSeg0DrapeSin = 0.139173f;
+
+			for (int iter = 0; iter < 6; ++iter) {
+				const int subSweeps = (iter == 5) ? 2 : 1;
+				for (int sw = 0; sw < subSweeps; ++sw) {
+					for (std::size_t j = 1; j < n; ++j) {
+						const float hPin = (j < sc.nodeHeadgearPin.size()) ? sc.nodeHeadgearPin[j] : 0.0f;
+						if (hPin >= kLockPinThreshold || (j == 1 && lockNode1Upper)) {
+							sc.restNodes[j] = sc.bindRestNodes[j];
+							continue;
+						}
+						const std::int8_t side = (j < sc.nodeRestSide.size()) ? sc.nodeRestSide[j] : 0;
+						const float       zt = (sc.restNodes[j] - torsoOrigin).Dot(torsoUp);
+						const float       bodyMask =
+							BodyZoneMask(zt - CollarMaskLift(a_restColliders.torsoSurface, side)) * (1.0f - hPin);
+						if (bodyMask <= 1e-3f) {
+							continue;
+						}
+
+						const bool        inBodyZone = ((sc.bindRestNodes[j] - torsoOrigin).Dot(torsoUp) < 1.5f);
+						const float       surfOffset = baseSurfOff * bodyMask;
+						const float       capOffset = baseCapOff * bodyMask;
+
+						ProjectPointOutsideTorsoSurfaceDirectional(
+							sc.restNodes[j],
+							a_restColliders,
+							surfOffset,
+							side,
+							inBodyZone);
+
+						for (std::size_t c = 0; c < ColliderSet::kMaxCapsules; ++c) {
+							const auto& cap = a_restColliders.capsules[c];
+							if (!cap.valid || !cap.isFitted) {
+								continue;
+							}
+							ProjectPointOutsideCapsuleDirectional(
+								sc.restNodes[j],
+								cap,
+								capOffset,
+								side,
+								inBodyZone,
+								torsoFwd);
+						}
+
+						// Cap Segment 0 rest tilt even on low-starting chains so top of head never balloons
+						if (j == 1 && seg0BindDir.LengthSq() > 1e-6f) {
+							const Math::Vec3 seg = sc.restNodes[1] - sc.restNodes[0];
+							const float      segLen = seg.Length();
+							if (segLen > 1e-4f) {
+								const Math::Vec3 dir = seg * (1.0f / segLen);
+								const float      cosA = std::clamp(dir.Dot(seg0BindDir), -1.0f, 1.0f);
+								if (cosA < kMaxSeg0DrapeCos) {
+									const Math::Vec3 perp = (dir - seg0BindDir * cosA).Normalized();
+									if (perp.LengthSq() > 1e-6f) {
+										const Math::Vec3 clampedDir = (seg0BindDir * kMaxSeg0DrapeCos + perp * kMaxSeg0DrapeSin).Normalized();
+										sc.restNodes[1] = sc.restNodes[0] + clampedDir * origSegLens[0];
+									}
+								}
+							}
+						}
+
+						// Bound max drape offset so extreme modded armor spikes cannot distort silhouette
+						sc.restNodes[j] = sc.bindRestNodes[j] + Math::ClampLength(sc.restNodes[j] - sc.bindRestNodes[j], maxDrapeDist);
+					}
+				}
+
+				// Restore segment lengths root-to-tip on intermediate passes
+				if (iter < 5) {
+					for (std::size_t j = 1; j < n; ++j) {
+						const float hPin = (j < sc.nodeHeadgearPin.size()) ? sc.nodeHeadgearPin[j] : 0.0f;
+						if (hPin >= kLockPinThreshold || (j == 1 && lockNode1Upper)) {
+							continue;
+						}
+						const Math::Vec3 diff = sc.restNodes[j] - sc.restNodes[j - 1];
+						const float      len = diff.Length();
+						if (len > 1e-5f) {
+							sc.restNodes[j] = sc.restNodes[j - 1] + diff * (origSegLens[j - 1] / len);
+						}
+					}
+				}
+			}
+
+			RebuildChainRestGeometry(sc);
+		}
+	}
+
+	void HairPhysicsInstance::CalibrateRestDistances(const ColliderSet& a_restColliders)
+	{
+		_restSignedDist.resize(_totalNodes);
+		_restHelmetShellSD.assign(_totalNodes, 100.0f);
+
+		const Math::Vec3 restTorsoOrigin = a_restColliders.torsoValid
+		                                       ? a_restColliders.torsoOrigin
+		                                       : (a_restColliders.capsules[0].valid
+		                                              ? ((a_restColliders.capsules[0].a + a_restColliders.capsules[0].b) * 0.5f)
+		                                              : Math::Vec3{ 0.0f, -1.1f, -7.3f });
+		const Math::Vec3 restTorsoFwd = a_restColliders.torsoValid
+		                                    ? a_restColliders.torsoFwd
+		                                    : Math::Vec3{ 0.0f, 1.0f, 0.0f };
+
+		for (auto& sc : _chains) {
+			const std::size_t n = sc.restNodes.size();
+			sc.nodeRestTorsoFwd.resize(n, 0.0f);
+			sc.nodeScalpPin.assign(n, 0.0f);
+			if (n > 0) {
+				sc.nodeScalpPin[0] = 1.0f;
+			}
+			std::size_t freeNodes = 0;
+			for (std::size_t j = 0; j < n; ++j) {
+				auto&             sd = _restSignedDist[sc.flatNodeOffset + j];
+				const Math::Vec3& p = sc.restNodes[j];
+				sc.nodeRestTorsoFwd[j] = (p - restTorsoOrigin).Dot(restTorsoFwd);
+				Math::Vec3 dummyN{};
+				if (a_restColliders.head.valid) {
+					EvalEllipsoidSignedDist(p, a_restColliders.head, sd[0], dummyN);
+				} else {
+					sd[0] = 100.0f;
+				}
+				for (std::size_t c = 0; c < ColliderSet::kMaxCapsules; ++c) {
+					if (a_restColliders.capsules[c].valid) {
+						EvalCapsuleSignedDist(p, a_restColliders.capsules[c], sd[1 + c], dummyN);
+					} else {
+						sd[1 + c] = 100.0f;
+					}
+				}
+				if (_hasHelmetShell && _helmetShell.valid) {
+					EvalEllipsoidSignedDist(p, _helmetShell, _restHelmetShellSD[sc.flatNodeOffset + j], dummyN);
+				}
+				if (j >= 1 && sc.isShortShapeHold && p.z > 0.5f) {
+					const float zRamp = SmoothStep(0.5f, 3.0f, p.z);
+					const float skullNear = a_restColliders.head.valid
+					                            ? (1.0f - SmoothStep(6.0f, 9.0f, std::abs(sd[0])))
+					                            : 1.0f;
+					sc.nodeScalpPin[j] = zRamp * skullNear;
+				}
+				if (j >= 1 && sc.nodeScalpPin[j] < kLockPinThreshold) {
+					++freeNodes;
+				}
+			}
+			// Never lock the entire chain if all nodes sit high on the crown (e.g. high updo loops)
+			if (n >= 2 && freeNodes == 0) {
+				sc.nodeScalpPin[n - 1] = (std::min)(sc.nodeScalpPin[n - 1], 0.50f);
+			}
+		}
+	}
+
+	void HairPhysicsInstance::Initialize(
+		const Analysis::AnalyzedHairAsset& a_asset,
+		const ColliderSet&                 a_restColliders,
+		const Math::Transform&             a_initialHeadWorld,
+		float                              a_collisionMargin)
+	{
+		_chains.clear();
+		_bundleLinks = a_asset.bundleLinks;
+		_restSignedDist.clear();
+		_restHelmetShellSD.clear();
+		_assetCacheKey = a_asset.cacheKey;
+		_lastCollisionMargin = a_collisionMargin;
+		_totalNodes = 0;
+		_totalSegments = 0;
+		_hasHeadgearOverride = false;
+		_overrideIsHoodMode = false;
+		_hasHelmetShell = false;
+		_helmetShell = {};
+		_helmetRimMinZ = -100.0f;
+
+		_chains.reserve(a_asset.chains.size());
+		for (const auto& src : a_asset.chains) {
+			SimChain sc;
+			sc.isRope = src.isRope;
+			sc.isShortShapeHold = src.isShortShapeHold;
+			sc.isCurled = src.isCurled;
+			sc.parentChain = src.parentChain;
+			sc.parentNodeIndex = src.parentNodeIndex;
+			sc.origRestNodes = src.restNodes;
+			sc.bindRestNodes = src.restNodes;
+			sc.restNodes = src.restNodes;
+			sc.currNodes = src.restNodes;
+			sc.prevNodes = src.restNodes;
+			sc.renderNodes = src.restNodes;
+			sc.vel.assign(src.restNodes.size(), Math::Vec3{});
+			sc.prevVel.assign(src.restNodes.size(), Math::Vec3{});
+			sc.nodeStiffness = src.nodeStiffness;
+			sc.nodeRadius = src.nodeRadius;
+			sc.nodeHeadgearPin.assign(src.restNodes.size(), 0.0f);
+			sc.flatNodeOffset = _totalNodes;
+			sc.segOffset = _totalSegments;
+
+			const std::size_t n = sc.restNodes.size();
+			if (n >= 2) {
+				RebuildChainRestGeometry(sc);
+				_totalSegments += static_cast<std::uint32_t>(n - 1);
+			}
+			_totalNodes += static_cast<std::uint32_t>(n);
+			_chains.push_back(std::move(sc));
+		}
+
+		ApplyBodyRestDrape(a_restColliders, a_collisionMargin);
+		for (auto& sc : _chains) {
+			sc.currNodes = sc.restNodes;
+			sc.prevNodes = sc.restNodes;
+			sc.renderNodes = sc.restNodes;
+		}
+		CalibrateRestDistances(a_restColliders);
+
+		// Build topological update order so parent chains always precede child chains
+		_chainUpdateOrder.clear();
+		_chainUpdateOrder.reserve(_chains.size());
+		std::vector<std::uint8_t> visited(_chains.size(), 0);
+		auto                      visitChain = [&](auto& self, std::size_t idx) -> void {
+            if (idx >= _chains.size() || visited[idx] != 0) {
+                return;
+            }
+            visited[idx] = 1;
+            const std::int32_t pc = _chains[idx].parentChain;
+            if (pc >= 0 && static_cast<std::size_t>(pc) < _chains.size() && visited[static_cast<std::size_t>(pc)] == 0) {
+                self(self, static_cast<std::size_t>(pc));
+            }
+            visited[idx] = 2;
+            _chainUpdateOrder.push_back(static_cast<std::uint32_t>(idx));
+		};
+		for (std::size_t c = 0; c < _chains.size(); ++c) {
+			visitChain(visitChain, c);
+		}
+		_contactNormalSum.assign(_totalNodes, Math::Vec3{});
+		_hadContact.assign(_totalNodes, 0);
+
+		_prevHeadWorld = a_initialHeadWorld;
+		_prevHeadLinVel = {};
+		_prevHeadAngVel = {};
+		_prevColliders = a_restColliders;
+		_accumulator = 0.0f;
+		_stillTimer = 0.0f;
+		_isSleeping = false;
+		_forceDirty = true;
+		_initialized = !_chains.empty();
+	}
+
+	void HairPhysicsInstance::UpdateBodyColliders(
+		const ColliderSet& a_restColliders,
+		float              a_collisionMargin)
+	{
+		if (!_initialized) {
+			return;
+		}
+		_lastCollisionMargin = a_collisionMargin;
+		ApplyBodyRestDrape(a_restColliders, a_collisionMargin);
+		CalibrateRestDistances(a_restColliders);
+		Wake();
+	}
+
+	void HairPhysicsInstance::SetHeadgearOverride(const HeadgearOverride& a_override, const ColliderSet& a_currColliders)
+	{
+		if (!_initialized) {
+			return;
+		}
+		if (!a_override.active) {
+			ClearHeadgearOverride(a_currColliders);
+			return;
+		}
+
+		_hasHeadgearOverride = true;
+		_overrideIsHoodMode = a_override.isHoodMode;
+		_hasHelmetShell = a_override.hasHelmetShell && a_override.helmetShell.valid;
+		_helmetShell = a_override.helmetShell;
+		_helmetRimMinZ = a_override.helmetRimMinZ;
+
+		for (std::size_t c = 0; c < _chains.size(); ++c) {
+			auto& sc = _chains[c];
+			const std::size_t n = sc.origRestNodes.size();
+
+			if (c < a_override.chainFittedRestNodes.size() &&
+			    a_override.chainFittedRestNodes[c].size() == n) {
+				sc.bindRestNodes = a_override.chainFittedRestNodes[c];
+			} else {
+				sc.bindRestNodes = sc.origRestNodes;
+			}
+			sc.restNodes = sc.bindRestNodes;
+
+			if (c < a_override.chainNodePins.size() &&
+			    a_override.chainNodePins[c].size() == n) {
+				sc.nodeHeadgearPin = a_override.chainNodePins[c];
+			} else {
+				sc.nodeHeadgearPin.assign(n, 0.0f);
+			}
+
+			RebuildChainRestGeometry(sc);
+
+			for (std::size_t j = 0; j < n; ++j) {
+				if (sc.nodeHeadgearPin[j] >= kLockPinThreshold) {
+					sc.currNodes[j] = sc.restNodes[j];
+					sc.prevNodes[j] = sc.restNodes[j];
+					sc.renderNodes[j] = sc.restNodes[j];
+					sc.vel[j] = {};
+					sc.prevVel[j] = {};
+				} else {
+					const float pin = std::clamp(sc.nodeHeadgearPin[j], 0.0f, 1.0f);
+					if (pin > 0.0f) {
+						sc.currNodes[j] = sc.currNodes[j] * (1.0f - pin) + sc.restNodes[j] * pin;
+						sc.prevNodes[j] = sc.currNodes[j];
+						sc.renderNodes[j] = sc.currNodes[j];
+					}
+				}
+			}
+		}
+
+		ApplyBodyRestDrape(a_currColliders, _lastCollisionMargin);
+		CalibrateRestDistances(a_currColliders);
+		Wake();
+	}
+
+	void HairPhysicsInstance::ClearHeadgearOverride(const ColliderSet& a_currColliders)
+	{
+		if (!_initialized || !_hasHeadgearOverride) {
+			return;
+		}
+		_hasHeadgearOverride = false;
+		_overrideIsHoodMode = false;
+		_hasHelmetShell = false;
+		_helmetShell = {};
+		_helmetRimMinZ = -100.0f;
+
+		for (auto& sc : _chains) {
+			sc.bindRestNodes = sc.origRestNodes;
+			sc.restNodes = sc.origRestNodes;
+			sc.nodeHeadgearPin.assign(sc.restNodes.size(), 0.0f);
+			RebuildChainRestGeometry(sc);
+		}
+		ApplyBodyRestDrape(a_currColliders, _lastCollisionMargin);
+		CalibrateRestDistances(a_currColliders);
+		Wake();
+	}
+
+	void HairPhysicsInstance::ResetToRestPose(const Math::Transform& a_headWorld)
+	{
+		for (auto& sc : _chains) {
+			sc.currNodes = sc.restNodes;
+			sc.prevNodes = sc.restNodes;
+			sc.renderNodes = sc.restNodes;
+			std::fill(sc.vel.begin(), sc.vel.end(), Math::Vec3{});
+			std::fill(sc.prevVel.begin(), sc.prevVel.end(), Math::Vec3{});
+		}
+		_prevHeadWorld = a_headWorld;
+		_prevHeadLinVel = {};
+		_prevHeadAngVel = {};
+		_accumulator = 0.0f;
+		_stillTimer = 0.0f;
+		_isSleeping = false;
+		_forceDirty = true;
+	}
+
+	void HairPhysicsInstance::Wake() noexcept
+	{
+		_isSleeping = false;
+		_stillTimer = 0.0f;
+		_forceDirty = true;
+	}
+
+	StepTelemetry HairPhysicsInstance::Step(
+		float                  a_dt,
+		const Math::Transform& a_currHeadWorld,
+		const ColliderSet&     a_colliders,
+		const SolverConfig&    a_cfg)
+	{
+		StepTelemetry tel;
+		if (!_initialized || _chains.empty()) {
+			return tel;
+		}
+
+		tel.activeChains = static_cast<std::uint32_t>(_chains.size());
+		tel.activeNodes = _totalNodes;
+		tel.activeColliders = CountActiveColliders(a_colliders);
+
+		const float           safeDt = (std::max)(a_dt, 1e-4f);
+		const Math::Vec3      prevHeadPos = _prevHeadWorld.pos;
+		const Math::Transform T_rel = a_currHeadWorld.Inverse().Compose(_prevHeadWorld);
+		const float           transJump = (a_currHeadWorld.pos - prevHeadPos).Length();
+		const float           trace = T_rel.rot.m[0][0] + T_rel.rot.m[1][1] + T_rel.rot.m[2][2];
+		const float           rotJumpRad = std::acos(std::clamp((trace - 1.0f) * 0.5f, -1.0f, 1.0f));
+		const float           maxColliderShift = ComputeColliderMaxShift(a_colliders, _prevColliders);
+
+		tel.headLinearSpeed = transJump / safeDt;
+		tel.headAngularSpeedDeg = (rotJumpRad * kRadToDeg) / safeDt;
+
+		// Teleport / NaN safety snap
+		if (transJump > a_cfg.teleportDistance || !a_currHeadWorld.pos.IsFinite()) {
+			_prevColliders = a_colliders;
+			ResetToRestPose(a_currHeadWorld);
+			tel.teleportSnapped = true;
+			return tel;
+		}
+
+		// Sleep wake check (keep _prevHeadWorld / _prevColliders anchored while asleep so slow drift wakes cleanly)
+		if (a_cfg.sleepThreshold > 0.0f && _isSleeping) {
+			if (transJump >= 0.015f || rotJumpRad >= 0.0015f || maxColliderShift >= 0.05f || _forceDirty) {
+				_isSleeping = false;
+				_stillTimer = 0.0f;
+			} else {
+				tel.isSleeping = true;
+				return tel;
+			}
+		}
+
+		_prevHeadWorld = a_currHeadWorld;
+		_prevColliders = a_colliders;
+
+		const bool wasForceDirty = _forceDirty;
+		_forceDirty = false;
+
+		// Real head-frame linear + angular acceleration impulses (zero impulse during steady running)
+		const Math::Vec3 rawLinVelWorld = (a_currHeadWorld.pos - prevHeadPos) * (1.0f / safeDt);
+		const Math::Mat3 M = T_rel.rot.Transpose();
+		const Math::Vec3 skewAxis{
+			(M.m[2][1] - M.m[1][2]) * 0.5f,
+			(M.m[0][2] - M.m[2][0]) * 0.5f,
+			(M.m[1][0] - M.m[0][1]) * 0.5f
+		};
+		const float sinA = skewAxis.Length();
+		Math::Vec3  rawAngVelLoc{};
+		if (sinA > 1e-6f && rotJumpRad > 1e-6f) {
+			const float clampedRot = (std::min)(rotJumpRad, 0.45f);
+			rawAngVelLoc = skewAxis * (clampedRot / (sinA * safeDt));
+		}
+
+		const float      velAlpha = 1.0f - std::exp(-safeDt / 0.018f);
+		const Math::Vec3 prevAngInCurr = T_rel.rot.MulVec(_prevHeadAngVel);
+		const Math::Vec3 smoothLinWorld = _prevHeadLinVel + (rawLinVelWorld - _prevHeadLinVel) * velAlpha;
+		const Math::Vec3 smoothAngLoc = prevAngInCurr + (rawAngVelLoc - prevAngInCurr) * velAlpha;
+
+		const Math::Vec3 dLinWorld = SoftDeadzone(smoothLinWorld - _prevHeadLinVel, 1.2f);
+		const Math::Vec3 dAngLoc = SoftDeadzone(smoothAngLoc - prevAngInCurr, 0.05f);
+
+		_prevHeadLinVel = smoothLinWorld;
+		_prevHeadAngVel = smoothAngLoc;
+
+		const Math::Mat3 invCurrRot = a_currHeadWorld.rot.Transpose();
+		const Math::Vec3 headLinVelLoc = invCurrRot.MulVec(smoothLinWorld);
+		const Math::Vec3 headAngVelLoc = Math::ClampLength(smoothAngLoc, 10.0f);
+
+		const Math::Vec3 linInertiaDv = Math::ClampLength(
+			invCurrRot.MulVec(dLinWorld) * (-a_cfg.inertiaScale),
+			a_cfg.maxNodeSpeed * 0.75f);
+		const Math::Vec3 angInertiaDw = Math::ClampLength(
+			dAngLoc * (-a_cfg.inertiaScale),
+			12.0f);
+
+		auto nodePin = [](const SimChain& a_sc, std::size_t a_j) noexcept -> float {
+			const float hp = (a_j < a_sc.nodeHeadgearPin.size()) ? a_sc.nodeHeadgearPin[a_j] : 0.0f;
+			const float sp = (a_j < a_sc.nodeScalpPin.size()) ? a_sc.nodeScalpPin[a_j] : 0.0f;
+			return (std::max)(hp, sp);
+		};
+
+		for (auto& sc : _chains) {
+			const float chainInertiaScale = sc.isShortShapeHold ? 0.90f : 1.0f;
+			for (std::size_t j = 1; j < sc.currNodes.size(); ++j) {
+				const float pin = nodePin(sc, j);
+				if (pin >= kLockPinThreshold) {
+					sc.currNodes[j] = sc.restNodes[j];
+					sc.prevNodes[j] = sc.restNodes[j];
+					sc.vel[j] = {};
+					continue;
+				}
+				const float       mobility = 1.0f - pin;
+				const std::int8_t side = (j < sc.nodeRestSide.size()) ? sc.nodeRestSide[j] : 0;
+				sc.vel[j] = T_rel.rot.MulVec(sc.vel[j]) * mobility;
+
+				const float nodeInertiaRamp = (j == 1) ? (sc.isShortShapeHold ? 0.65f : 0.78f) : 1.0f;
+				Math::Vec3  dvNode = (linInertiaDv + angInertiaDw.Cross(sc.currNodes[j])) * (chainInertiaScale * nodeInertiaRamp);
+				const float zScale = (j == 1) ? 0.22f : 0.42f;
+				dvNode.z = std::clamp(dvNode.z * zScale, -55.0f, 55.0f);
+				if ((sc.isFrontChain || side > 0) && dvNode.y < 0.0f) {
+					// Face/neck/chest blocks backward surge on frontal hair
+					dvNode.y *= (j == 1) ? 0.25f : 0.40f;
+				} else if ((sc.isBackChain || side < 0) && dvNode.y > 0.0f) {
+					// Back/shoulders/neck block forward surge on back hair (e.g. sudden stop from sprint)
+					dvNode.y *= (j == 1) ? 0.18f : 0.30f;
+				}
+				sc.vel[j] = Math::ClampLength(sc.vel[j] + dvNode * mobility, a_cfg.maxNodeSpeed);
+			}
+		}
+
+		// Accumulate fixed substeps
+		const std::uint32_t maxSubs = (std::max)(1u, a_cfg.maxSubsteps);
+		const std::uint32_t numIters = (std::max)(1u, a_cfg.solverIterations);
+		_accumulator = (std::min)(_accumulator + (std::max)(a_dt, 0.0f), kFixedDt * static_cast<float>(maxSubs));
+
+		// Head-space gravity vector
+		const Math::Vec3 gWorld{ 0.0f, 0.0f, -a_cfg.gravity };
+		const Math::Vec3 gHead = a_currHeadWorld.rot.Transpose().MulVec(gWorld);
+		const float      uprightFactor = (a_cfg.gravity > 1e-4f)
+		                                     ? std::clamp(-gHead.z / a_cfg.gravity, 0.0f, 1.0f)
+		                                     : 0.0f;
+		const float      baseDampRate = 1.0f + std::clamp(a_cfg.damping, 0.0f, 1.0f) * 14.0f;
+		const float      normalDamp = std::exp(-baseDampRate * kFixedDt);
+		const float      curledDamp = std::exp(-(baseDampRate * 1.30f) * kFixedDt);
+		const float      shortDamp = std::exp(-(baseDampRate * 1.55f) * kFixedDt);
+		const float      shortCurledDamp = std::exp(-(baseDampRate * 1.85f) * kFixedDt);
+
+		// Resolve live torso frame (use explicit torso basis when present, else head-space fallback if torso capsules exist)
+		const bool hasTorsoFrame = a_colliders.torsoValid || a_colliders.capsules[0].valid || a_colliders.capsules[1].valid;
+		const Math::Vec3 liveTorsoOrigin = a_colliders.torsoValid
+		                                       ? a_colliders.torsoOrigin
+		                                       : (a_colliders.capsules[0].valid
+		                                              ? ((a_colliders.capsules[0].a + a_colliders.capsules[0].b) * 0.5f)
+		                                              : Math::Vec3{ 0.0f, -1.1f, -7.3f });
+		const Math::Vec3 liveTorsoFwd = a_colliders.torsoValid
+		                                    ? a_colliders.torsoFwd
+		                                    : Math::Vec3{ 0.0f, 1.0f, 0.0f };
+		const Math::Vec3 liveTorsoUp = a_colliders.torsoValid
+		                                   ? a_colliders.torsoUp
+		                                   : Math::Vec3{ 0.0f, 0.0f, 1.0f };
+
+		auto isUpperHeadNode1 = [&](const SimChain& a_sc) noexcept -> bool {
+			return hasTorsoFrame && a_sc.bindRestNodes.size() >= 3 &&
+			       ((a_sc.bindRestNodes[1] - liveTorsoOrigin).Dot(liveTorsoUp) > -1.5f);
+		};
+
+		const bool headNearlyStill = (transJump < 0.04f && rotJumpRad < 0.004f && maxColliderShift < 0.08f);
+
+		auto syncChildRoot = [&](SimChain& a_sc) {
+			if (a_sc.currNodes.empty()) {
+				return;
+			}
+			const float rootPin = !a_sc.nodeHeadgearPin.empty() ? a_sc.nodeHeadgearPin[0] : 0.0f;
+			if (rootPin >= kLockPinThreshold || a_sc.parentChain < 0 || static_cast<std::size_t>(a_sc.parentChain) >= _chains.size()) {
+				a_sc.currNodes[0] = a_sc.restNodes[0];
+			} else {
+				const auto&       pc = _chains[static_cast<std::size_t>(a_sc.parentChain)];
+				const std::size_t pIdx = (std::min)(static_cast<std::size_t>(a_sc.parentNodeIndex), pc.currNodes.size() - 1);
+				a_sc.currNodes[0] = pc.currNodes[pIdx] + (a_sc.restNodes[0] - pc.restNodes[pIdx]);
+			}
+		};
+
+		while (_accumulator >= kFixedDt) {
+			_accumulator -= kFixedDt;
+			++tel.substepsRun;
+
+			// 1. Root attachment (topological order) + prediction
+			for (const std::uint32_t ci : _chainUpdateOrder) {
+				auto& sc = _chains[ci];
+				if (sc.currNodes.empty()) {
+					continue;
+				}
+				syncChildRoot(sc);
+				sc.prevNodes[0] = sc.currNodes[0];
+
+				const float      gravScale = sc.isShortShapeHold ? 0.25f : (sc.isRope ? 0.80f : 0.55f);
+				const Math::Vec3 gEff = gHead * gravScale;
+				const float      dampFactor = sc.isShortShapeHold
+				                                  ? (sc.isCurled ? shortCurledDamp : shortDamp)
+				                                  : (sc.isCurled ? curledDamp : normalDamp);
+
+				for (std::size_t j = 1; j < sc.currNodes.size(); ++j) {
+					const float pin = nodePin(sc, j);
+					if (pin >= kLockPinThreshold) {
+						sc.currNodes[j] = sc.restNodes[j];
+						sc.prevNodes[j] = sc.restNodes[j];
+						sc.vel[j] = {};
+						continue;
+					}
+					sc.prevNodes[j] = sc.currNodes[j];
+					const float       mobility = 1.0f - pin;
+					const std::int8_t side = (j < sc.nodeRestSide.size()) ? sc.nodeRestSide[j] : 0;
+
+					const Math::Vec3 centAccel = Math::ClampLength(
+						-(headAngVelLoc.Cross(headAngVelLoc.Cross(sc.currNodes[j]))),
+						220.0f) * (a_cfg.inertiaScale * (sc.isShortShapeHold ? 0.35f : 0.75f));
+
+					const Math::Vec3 vAir = headLinVelLoc + headAngVelLoc.Cross(sc.currNodes[j]);
+					const Math::Vec3 vAirHoriz{ vAir.x, vAir.y, 0.0f };
+					const float      horizSpeed = vAirHoriz.Length();
+					const float      dragScale = std::clamp(a_cfg.inertiaScale, 0.0f, 1.5f) * (sc.isShortShapeHold ? 0.45f : 1.0f);
+					Math::Vec3       dragAccel{};
+					if (horizSpeed > 1e-4f) {
+						const float dragMag = (std::min)(0.18f * horizSpeed + 0.00050f * horizSpeed * horizSpeed, 240.0f) * dragScale;
+						dragAccel = vAirHoriz * (-dragMag / horizSpeed);
+					}
+					dragAccel.z = std::clamp(-vAir.z * 0.08f * dragScale, -45.0f, 45.0f);
+					if ((sc.isFrontChain || side > 0) && dragAccel.y < 0.0f) {
+						dragAccel.y *= (j == 1) ? 0.15f : 0.22f;
+					} else if ((sc.isBackChain || side < 0) && dragAccel.y > 0.0f) {
+						dragAccel.y *= (j == 1) ? 0.15f : 0.22f;
+					}
+
+					// Exact upright gravitational equilibrium (zero residual force at rest; restores downward when lifted)
+					const Math::Vec3 gRestEff{ 0.0f, 0.0f, -a_cfg.gravity * gravScale };
+					Math::Vec3       gNet = gEff - gRestEff * uprightFactor;
+					if (uprightFactor > 1e-4f) {
+						const float lift = sc.currNodes[j].z - sc.restNodes[j].z;
+						if (lift > 0.0f) {
+							const float segL = ((j - 1) < sc.segmentLengths.size()) ? (std::max)(sc.segmentLengths[j - 1], 1.0f) : 6.0f;
+							const float liftFrac = std::clamp(lift / segL, 0.0f, 1.0f);
+							gNet.z -= a_cfg.gravity * gravScale * uprightFactor * liftFrac;
+						}
+					}
+					if ((sc.isBackChain || side < 0) && gNet.y > 0.0f) {
+						// Looking down should not plunge back hair forward through the torso
+						gNet.y *= 0.20f;
+					}
+
+					sc.vel[j] += (gNet + centAccel + dragAccel) * (kFixedDt * mobility);
+					sc.vel[j] *= dampFactor;
+					sc.currNodes[j] += sc.vel[j] * kFixedDt;
+
+					// Leash prevents runaway
+					const float maxExcursion = (sc.arcFromRoot[j] * 1.15f + 2.0f) * mobility + 0.5f;
+					sc.currNodes[j] = sc.restNodes[j] + Math::ClampLength(sc.currNodes[j] - sc.restNodes[j], maxExcursion);
+				}
+			}
+
+			// 2. Constraint & collision iterations
+			// Ordered so springs/bending/bundling/cone run BEFORE hard stretch & directional collision projection
+			std::fill(_contactNormalSum.begin(), _contactNormalSum.end(), Math::Vec3{});
+			std::fill(_hadContact.begin(), _hadContact.end(), static_cast<std::uint8_t>(0));
+
+			const float invIters = 1.0f / static_cast<float>(numIters);
+			for (std::uint32_t iter = 0; iter < numIters; ++iter) {
+				for (const std::uint32_t ci : _chainUpdateOrder) {
+					auto&             sc = _chains[ci];
+					const std::size_t n = sc.currNodes.size();
+					if (n < 2) {
+						continue;
+					}
+					syncChildRoot(sc);
+					const Math::Vec3 rootOffset = sc.currNodes[0] - sc.restNodes[0];
+
+					// 2a. Rest-pose shape-holding + headgear rim pinning springs
+					const float S = std::clamp(sc.isShortShapeHold ? a_cfg.shortHairStiffness : a_cfg.stiffness, 0.0f, 1.0f);
+					const float rawBaseK = sc.isShortShapeHold
+					                           ? (0.006f + 0.085f * S * S)
+					                           : (0.0025f + 0.045f * S * S);
+					const float baseK = (S > 1e-4f) ? (rawBaseK * invIters) : 0.0f;
+					const float invDen = 1.0f / static_cast<float>((std::max<std::size_t>)(1, n - 1));
+					for (std::size_t j = 1; j < n; ++j) {
+						const float hPin = nodePin(sc, j);
+						if (hPin >= kLockPinThreshold) {
+							sc.currNodes[j] = sc.restNodes[j];
+							continue;
+						}
+						const float frac = static_cast<float>(j) * invDen;
+						const float taper = sc.isShortShapeHold
+						                        ? (1.0f - 0.50f * frac)
+						                        : (1.0f - 0.85f * frac);
+						const float nodeFactor = (j < sc.nodeStiffness.size()) ? sc.nodeStiffness[j] : 1.0f;
+						const float restK = baseK * taper * (0.5f + 0.5f * nodeFactor) * (1.0f - hPin);
+						const float hgK = hPin * 0.65f * invIters;
+						const float k = std::clamp(restK + hgK, 0.0f, 0.95f);
+						if (k > 1e-5f) {
+							const Math::Vec3 target = (sc.parentChain >= 0 && hPin < 0.5f)
+							                              ? (sc.restNodes[j] + rootOffset)
+							                              : sc.restNodes[j];
+							sc.currNodes[j] += (target - sc.currNodes[j]) * k;
+						}
+					}
+
+					// 2b. Skip-1 bending constraints (moderated on short/curled chains to avoid stiffness fighting)
+					const float bendAlpha = (sc.isShortShapeHold ? 0.35f : 0.25f) *
+					                        (sc.isCurled ? 0.50f : 1.0f) * invIters;
+					for (std::size_t j = 2; j < n; ++j) {
+						const float pinB = nodePin(sc, j);
+						if (pinB >= kLockPinThreshold) {
+							continue;
+						}
+						const float pinA = nodePin(sc, j - 2);
+						const Math::Vec3 diff = sc.currNodes[j] - sc.currNodes[j - 2];
+						const float      len = diff.Length();
+						if (len < 1e-6f) {
+							continue;
+						}
+						const float      err = len - sc.skip2RestLengths[j - 2];
+						const Math::Vec3 corr = diff * ((err / len) * bendAlpha);
+						const float      invA = (j == 2 || pinA >= kLockPinThreshold) ? 0.0f : (1.0f - pinA) * 0.35f;
+						const float      invB = (1.0f - pinB) * 0.65f;
+						const float      invSum = invA + invB;
+						if (invSum > 1e-5f) {
+							if (invA > 0.0f) {
+								sc.currNodes[j - 2] += corr * (invA / invSum);
+							}
+							sc.currNodes[j] -= corr * (invB / invSum);
+						}
+					}
+				}
+
+				// 2c. Lateral bundle links
+				if (a_cfg.bundleStiffness > 1e-4f) {
+					const float bK = std::clamp(0.40f * a_cfg.bundleStiffness * invIters, 0.0f, 0.8f);
+					for (const auto& bl : _bundleLinks) {
+						if (bl.restDist < 0.25f || bl.chainA >= _chains.size() || bl.chainB >= _chains.size()) {
+							continue;
+						}
+						auto& cA = _chains[bl.chainA];
+						auto& cB = _chains[bl.chainB];
+						if (bl.nodeA == 0 || bl.nodeB == 0 ||
+						    bl.nodeA >= cA.currNodes.size() || bl.nodeB >= cB.currNodes.size()) {
+							continue;
+						}
+						const float pinA = nodePin(cA, bl.nodeA);
+						const float pinB = nodePin(cB, bl.nodeB);
+						const float invA = (pinA >= kLockPinThreshold) ? 0.0f : (1.0f - pinA);
+						const float invB = (pinB >= kLockPinThreshold) ? 0.0f : (1.0f - pinB);
+						const float invSum = invA + invB;
+						if (invSum <= 1e-5f) {
+							continue;
+						}
+						const Math::Vec3 diff = cB.currNodes[bl.nodeB] - cA.currNodes[bl.nodeA];
+						const float      len = diff.Length();
+						if (len < 1e-5f) {
+							continue;
+						}
+						const Math::Vec3 corr = diff * (bK * (len - bl.restDist) / len);
+						if (invA > 0.0f) {
+							cA.currNodes[bl.nodeA] += corr * (invA / invSum);
+						}
+						if (invB > 0.0f) {
+							cB.currNodes[bl.nodeB] -= corr * (invB / invSum);
+						}
+					}
+				}
+
+				// 2d. Per-segment angular cone limit relative to rest bend (scaled by invIters, tighter forward on back chains)
+				for (const std::uint32_t ci : _chainUpdateOrder) {
+					auto&             sc = _chains[ci];
+					const std::size_t n = sc.currNodes.size();
+					if (n < 2 || sc.restSegDirs.size() + 1 < n) {
+						continue;
+					}
+					const float baseMaxAng = sc.isShortShapeHold
+					                             ? 0.28f
+					                             : (sc.isRope ? 0.55f : (sc.isFrontChain ? 0.35f : 0.48f));
+					for (std::size_t s = 0; s + 1 < n; ++s) {
+						const std::size_t j = s + 1;
+						const float       pin = nodePin(sc, j);
+						if (pin >= kLockPinThreshold) {
+							continue;
+						}
+						Math::Vec3 refDir = sc.restSegDirs[0];
+						if (s > 0) {
+							const Math::Vec3 prevCurrDir = (sc.currNodes[s] - sc.currNodes[s - 1]).Normalized();
+							if (prevCurrDir.LengthSq() > 1e-8f) {
+								refDir = Math::MinimalRotation(sc.restSegDirs[s - 1], prevCurrDir).MulVec(sc.restSegDirs[s]).Normalized();
+							} else {
+								refDir = sc.restSegDirs[s];
+							}
+						}
+						const Math::Vec3 seg = sc.currNodes[j] - sc.currNodes[s];
+						const float      segLen = seg.Length();
+						if (segLen < 1e-5f) {
+							continue;
+						}
+						const Math::Vec3  currDir = seg * (1.0f / segLen);
+						const std::int8_t side = (j < sc.nodeRestSide.size()) ? sc.nodeRestSide[j] : 0;
+						float             maxAng = (sc.isFrontChain && s == 0) ? 0.26f : baseMaxAng;
+						if ((sc.isBackChain || side < 0) && currDir.y > refDir.y + 0.04f) {
+							// Prevent back hair from folding forward into/over the torso while allowing backward trail
+							maxAng = (std::min)(maxAng, (s == 0) ? 0.22f : 0.28f);
+						}
+						const float cosMax = std::cos(maxAng);
+						const float cosAng = std::clamp(currDir.Dot(refDir), -1.0f, 1.0f);
+						if (cosAng < cosMax) {
+							Math::Vec3 perp = currDir - refDir * cosAng;
+							if (perp.LengthSq() < 1e-8f) {
+								const Math::Vec3 fb = (std::abs(refDir.y) < 0.8f) ? Math::Vec3{ 0.0f, 1.0f, 0.0f } : Math::Vec3{ 1.0f, 0.0f, 0.0f };
+								perp = fb - refDir * fb.Dot(refDir);
+							}
+							perp = perp.Normalized();
+							const Math::Vec3 clampedDir = (refDir * cosMax + perp * std::sin(maxAng)).Normalized();
+							const Math::Vec3 targetPos = sc.currNodes[s] + clampedDir * sc.segmentLengths[s];
+							const float      coneAlpha = (sc.isShortShapeHold ? 0.55f : 0.70f) * invIters * (1.0f - pin);
+							sc.currNodes[j] += (targetPos - sc.currNodes[j]) * coneAlpha;
+						}
+					}
+				}
+
+				// 2e. Inextensible root-to-tip distance (stretch) constraints
+				for (const std::uint32_t ci : _chainUpdateOrder) {
+					auto&             sc = _chains[ci];
+					const std::size_t n = sc.currNodes.size();
+					syncChildRoot(sc);
+					for (std::size_t j = 1; j < n; ++j) {
+						const float pin1 = nodePin(sc, j);
+						if (pin1 >= kLockPinThreshold) {
+							sc.currNodes[j] = sc.restNodes[j];
+							continue;
+						}
+						const float      pin0 = nodePin(sc, j - 1);
+						const Math::Vec3 diff = sc.currNodes[j] - sc.currNodes[j - 1];
+						const float      len = diff.Length();
+						if (len < 1e-6f) {
+							continue;
+						}
+						const float      err = len - sc.segmentLengths[j - 1];
+						const Math::Vec3 corr = diff * (err / len);
+						const float      w0 = (j == 1 || pin0 >= kLockPinThreshold) ? 0.0f : 0.25f * (1.0f - pin0);
+						const float      w1 = 1.0f - pin1;
+						const float      wSum = w0 + w1;
+						if (wSum > 1e-5f) {
+							if (w0 > 0.0f) {
+								sc.currNodes[j - 1] += corr * (w0 / wSum);
+							}
+							sc.currNodes[j] -= corr * (w1 / wSum);
+						}
+					}
+				}
+
+				// 2f. Directional collision projection + torso coronal side barrier
+				if (a_cfg.enableCollisions) {
+					for (const std::uint32_t ci : _chainUpdateOrder) {
+						auto& sc = _chains[ci];
+						for (std::size_t j = 1; j < sc.currNodes.size(); ++j) {
+							if (nodePin(sc, j) >= kLockPinThreshold) {
+								sc.currNodes[j] = sc.restNodes[j];
+								continue;
+							}
+							const std::uint32_t flatIdx = sc.flatNodeOffset + static_cast<std::uint32_t>(j);
+							const float         nodeRad = (j < sc.nodeRadius.size()) ? sc.nodeRadius[j] : 0.75f;
+							const float         desiredOffset = nodeRad + a_cfg.collisionMargin;
+							const auto&         restSD = _restSignedDist[flatIdx];
+							const std::int8_t   side = (j < sc.nodeRestSide.size()) ? sc.nodeRestSide[j] : 0;
+							const Math::Vec3&   bindRef = (j < sc.bindRestNodes.size()) ? sc.bindRestNodes[j] : sc.restNodes[j];
+							const bool          inBodyZone = hasTorsoFrame && ((bindRef - liveTorsoOrigin).Dot(liveTorsoUp) < 1.5f);
+							const bool          skipBodyOnNode1 = (j == 1) && isUpperHeadNode1(sc);
+
+							auto recordContact = [&](const Math::Vec3& a_pushN) {
+								_contactNormalSum[flatIdx] += a_pushN;
+								_hadContact[flatIdx] = 1;
+								++tel.collisionHits;
+							};
+
+							if (a_colliders.head.valid) {
+								float      sd = 0.0f;
+								Math::Vec3 nrm{};
+								EvalEllipsoidSignedDist(sc.currNodes[j], a_colliders.head, sd, nrm);
+								const float effectiveOffset = (restSD[0] >= 0.0f)
+								                                  ? std::clamp(restSD[0] - 0.05f, 0.0f, desiredOffset)
+								                                  : (restSD[0] - 0.05f);
+								const float pen = effectiveOffset - sd;
+								if (pen > 0.0f) {
+									sc.currNodes[j] += nrm * pen;
+									recordContact(nrm);
+								}
+							}
+							const float pin = nodePin(sc, j);
+							const float ztCurr = hasTorsoFrame
+							                         ? (sc.currNodes[j] - liveTorsoOrigin).Dot(liveTorsoUp)
+							                         : (sc.currNodes[j].z + 7.3f);
+							const float bodyMask = skipBodyOnNode1
+							                           ? 0.0f
+							                           : (BodyZoneMask(ztCurr - CollarMaskLift(a_colliders.torsoSurface, side)) * (1.0f - pin));
+
+							if (a_colliders.torsoSurface.valid && bodyMask > 1e-3f) {
+								const float baseSurfOff = sc.isShortShapeHold
+								                              ? std::clamp(a_cfg.collisionMargin * 0.85f, 0.25f, 0.65f)
+								                              : std::clamp(a_cfg.collisionMargin * 1.15f, 0.35f, 0.85f);
+								const float surfOffset = baseSurfOff * bodyMask;
+								Math::Vec3  pushN{};
+								if (ProjectPointOutsideTorsoSurfaceDirectional(
+										sc.currNodes[j],
+										a_colliders,
+										surfOffset,
+										side,
+										inBodyZone,
+										&pushN)) {
+									recordContact(pushN);
+								}
+							}
+
+							if (!skipBodyOnNode1) {
+								for (std::size_t c = 0; c < ColliderSet::kMaxCapsules; ++c) {
+									const auto& cap = a_colliders.capsules[c];
+									if (!cap.valid) {
+										continue;
+									}
+									const float rsd = restSD[1 + c];
+									float       effectiveOffset = 0.0f;
+									if (cap.isFitted) {
+										const float fittedTarget = std::clamp(a_cfg.collisionMargin * 0.55f, 0.16f, 0.55f);
+										const float baseOff = (rsd >= 0.0f)
+										                          ? std::clamp(rsd - 0.05f, 0.0f, fittedTarget)
+										                          : (rsd - 0.05f);
+										effectiveOffset = baseOff + (fittedTarget - baseOff) * bodyMask;
+									} else {
+										effectiveOffset = (rsd >= 0.0f)
+										                      ? std::clamp(rsd - 0.05f, 0.0f, desiredOffset)
+										                      : (rsd - 0.05f);
+									}
+									Math::Vec3 pushN{};
+									if (ProjectPointOutsideCapsuleDirectional(
+											sc.currNodes[j],
+											cap,
+											effectiveOffset,
+											side,
+											inBodyZone,
+											liveTorsoFwd,
+											&pushN)) {
+										recordContact(pushN);
+									}
+								}
+							}
+
+							if (inBodyZone && side != 0 && j < sc.nodeRestTorsoFwd.size()) {
+								Math::Vec3 pushN{};
+								if (ProjectPointToTorsoCoronalSide(
+										sc.currNodes[j],
+										side,
+										sc.nodeRestTorsoFwd[j],
+										5.0f,
+										liveTorsoOrigin,
+										liveTorsoFwd,
+										&pushN)) {
+									recordContact(pushN);
+								}
+							}
+
+							if (_hasHelmetShell && _helmetShell.valid &&
+							    sc.currNodes[j].z > _helmetRimMinZ - 0.5f) {
+								float      sd = 0.0f;
+								Math::Vec3 nrm{};
+								EvalEllipsoidSignedDist(sc.currNodes[j], _helmetShell, sd, nrm);
+								const float hRest = _restHelmetShellSD[flatIdx];
+								const float safeOff = (std::min)(nodeRad + 0.15f, hRest - 0.10f);
+								if (sd < safeOff) {
+									sc.currNodes[j] += nrm * (safeOff - sd);
+									recordContact(nrm);
+								}
+							}
+						}
+					}
+				}
+			}
+
+			// 3. Inelastic contact velocity update + buzz & stationary micro-jitter suppression
+			const float invH = 1.0f / kFixedDt;
+			for (auto& sc : _chains) {
+				for (std::size_t j = 1; j < sc.currNodes.size(); ++j) {
+					if (nodePin(sc, j) >= kLockPinThreshold) {
+						sc.vel[j] = {};
+						sc.prevVel[j] = {};
+						continue;
+					}
+					const std::uint32_t flatIdx = sc.flatNodeOffset + static_cast<std::uint32_t>(j);
+					Math::Vec3          newVel = Math::ClampLength((sc.currNodes[j] - sc.prevNodes[j]) * invH, a_cfg.maxNodeSpeed);
+
+					if (_hadContact[flatIdx]) {
+						const Math::Vec3 cn = _contactNormalSum[flatIdx].Normalized();
+						if (cn.LengthSq() > 1e-6f) {
+							// Kill elastic rebound off colliders (stops contact-vs-spring limit-cycle jiggle)
+							const float vn = newVel.Dot(cn);
+							if (vn > 0.0f) {
+								newVel -= cn * (vn * 0.85f);
+							}
+							// Apply clean single-pass contact friction along tangent
+							const Math::Vec3 vTan = newVel - cn * newVel.Dot(cn);
+							newVel -= vTan * 0.35f;
+						}
+					}
+
+					if (newVel.Dot(sc.prevVel[j]) < 0.0f) {
+						newVel *= (sc.isCurled || sc.isShortShapeHold) ? 0.35f : 0.55f;
+					}
+
+					if (headNearlyStill && newVel.LengthSq() < 2.25f) {
+						newVel *= (sc.isShortShapeHold || sc.isCurled) ? 0.78f : 0.88f;
+					}
+
+					sc.prevVel[j] = sc.vel[j];
+					sc.vel[j] = newVel;
+				}
+			}
+		}
+
+		// Exponentially smooth rendered positions (stronger on short/curled chains to prevent TAA shimmer)
+		const float renderAlphaShortCurled = 1.0f - std::exp(-safeDt * 50.0f);
+		const float renderAlphaNormal = 1.0f - std::exp(-safeDt * 85.0f);
+
+		float maxSpeedSq = 0.0f;
+		float maxDispSq = 0.0f;
+		for (auto& sc : _chains) {
+			const float alpha = (sc.isCurled || sc.isShortShapeHold) ? renderAlphaShortCurled : renderAlphaNormal;
+			for (std::size_t j = 0; j < sc.currNodes.size(); ++j) {
+				if (j >= 1 && nodePin(sc, j) >= kLockPinThreshold) {
+					sc.renderNodes[j] = sc.restNodes[j];
+				} else {
+					sc.renderNodes[j] += (sc.currNodes[j] - sc.renderNodes[j]) * alpha;
+				}
+				if (j >= 1) {
+					maxSpeedSq = (std::max)(maxSpeedSq, sc.vel[j].LengthSq());
+					maxDispSq = (std::max)(maxDispSq, (sc.renderNodes[j] - sc.restNodes[j]).LengthSq());
+				}
+			}
+		}
+		tel.maxNodeSpeed = std::sqrt(maxSpeedSq);
+		tel.maxTipDisplacement = std::sqrt(maxDispSq);
+
+		if (a_cfg.sleepThreshold > 0.0f &&
+		    !wasForceDirty &&
+		    transJump < 0.015f &&
+		    rotJumpRad < 0.0015f &&
+		    maxColliderShift < 0.05f &&
+		    tel.maxNodeSpeed < a_cfg.sleepThreshold) {
+			_stillTimer += a_dt;
+			if (_stillTimer >= 0.40f) {
+				_isSleeping = true;
+				_prevHeadLinVel = {};
+				_prevHeadAngVel = {};
+			}
+		} else {
+			_stillTimer = 0.0f;
+		}
+		tel.isSleeping = _isSleeping;
+		return tel;
+	}
+
+	void HairPhysicsInstance::ComputeSegmentTransforms(
+		std::vector<SegmentTransform>& a_outTransforms,
+		std::vector<std::uint32_t>&    a_outChainSegOffsets) const
+	{
+		a_outTransforms.resize(_totalSegments);
+		a_outChainSegOffsets.resize(_chains.size());
+
+		for (std::size_t c = 0; c < _chains.size(); ++c) {
+			const auto& sc = _chains[c];
+			a_outChainSegOffsets[c] = sc.segOffset;
+			const auto&       nodes = (sc.renderNodes.size() == sc.currNodes.size()) ? sc.renderNodes : sc.currNodes;
+			const std::size_t n = nodes.size();
+			if (n < 2) {
+				continue;
+			}
+
+			const auto& bindNodes = (sc.bindRestNodes.size() == n) ? sc.bindRestNodes : sc.restNodes;
+			const auto& bindFrames = (sc.bindRestFrames.size() + 1 == n) ? sc.bindRestFrames : sc.restFrames;
+
+			const Math::Vec3 t0Rest = (bindNodes[1] - bindNodes[0]).Normalized();
+			const Math::Vec3 t0Curr = (nodes[1] - nodes[0]).Normalized();
+			const Math::Mat3 r0 = Math::MinimalRotation(t0Rest, t0Curr);
+			const Math::Vec3 restN0{ bindFrames[0].m[0][1], bindFrames[0].m[1][1], bindFrames[0].m[2][1] };
+			Math::Mat3       prevFrame = BuildSegmentFrame(t0Curr, r0.MulVec(restN0));
+			Math::Vec3       prevT = t0Curr;
+
+			for (std::size_t s = 0; s + 1 < n; ++s) {
+				Math::Mat3 currFrame = prevFrame;
+				if (s > 0) {
+					const Math::Vec3 tsCurr = (nodes[s + 1] - nodes[s]).Normalized();
+					if (sc.isCurled || prevT.Dot(tsCurr) < -0.80f) {
+						// Direct rest-to-current minimal rotation avoids threshold pops and twist accumulation on curls
+						const Math::Vec3 tsRest = (bindNodes[s + 1] - bindNodes[s]).Normalized();
+						const Math::Mat3 rs = Math::MinimalRotation(tsRest, tsCurr);
+						const Math::Vec3 restNs{ bindFrames[s].m[0][1], bindFrames[s].m[1][1], bindFrames[s].m[2][1] };
+						currFrame = BuildSegmentFrame(tsCurr, rs.MulVec(restNs));
+					} else {
+						currFrame = TransportSegmentFrame(prevFrame, prevT, tsCurr);
+					}
+					prevFrame = currFrame;
+					prevT = tsCurr;
+				}
+				const Math::Mat3 R = currFrame.MulMat(bindFrames[s].Transpose());
+				const Math::Vec3 t = nodes[s] - R.MulVec(bindNodes[s]);
+				a_outTransforms[sc.segOffset + s] = { R, t };
+			}
+		}
+	}
+}

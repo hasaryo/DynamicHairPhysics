@@ -1,0 +1,122 @@
+[center][b][size=5]Dynamic Hair Physics[/size][/b][/center]
+[center][b][size=3][color=#ff9900]EXPERIMENTAL / TEST BUILD[/color][/size][/b][/center]
+[center][/center]
+[i]Real-time physics for static hair, added at runtime. No offline patcher, no generated NIF/XML files and no HDT-SMP dependency.[/i]
+
+[line]
+
+[center][size=4][b][color=#ff9900]⚠ Please read before downloading ⚠[/color][/b][/size][/center]
+[b]Dynamic Hair Physics is an experimental mod.[/b] It is [b]not[/b] an official, widely tested release. It is an early public build shared so people can try it out, give feedback and report bugs while development goes on.
+[list]
+[*]It has only been tested on a [b]small set of hairstyles, setups and game versions[/b]. Many combinations have [b]never[/b] been tested.[/*]
+[*]Expect [b]visual glitches[/b]: stretched or jittery strands, hair clipping into the body, odd motion on some styles, or hair that gets no physics at all.[/*]
+[*]Settings, defaults and behavior [b]can change a lot[/b] between builds. Your INI may need to be reset after an update.[/*]
+[*]Detailed debug logging is [b]on by default[/b] in this build so problems can be diagnosed.[/*]
+[*]If you want a set-and-forget load order, you may want to wait for a stable release.[/*]
+[/list]
+The core plugin uses no ESP and writes nothing to your save, so [b]you can install or remove it at any time[/b] if something goes wrong.
+
+[line]
+
+[size=4][b]What It Does[/b][/size]
+Most hairstyles in Skyrim are static. They sit on the head like a helmet and never move. HDT-SMP hairs fix this, but they need special meshes, XML physics files and an external physics engine.
+
+[b]Dynamic Hair Physics[/b] is a native SKSE plugin that finds the regular, static hair meshes your characters already wear, analyzes their shape on the fly, and drives them with its own lightweight physics solver. Your existing hairstyles can swing, sway and react to movement without anyone editing the mesh.
+
+[line]
+
+[size=4][b]Features (Current Build)[/b][/size]
+[list]
+[*][b]Runtime Hair Discovery:[/b] Finds hair meshes on FaceGen heads, equipped hair parts and wig armors when they load. It skips meshes that already use HDT-SMP, collision proxies and parts that aren't hair.[/*]
+[*][b]Automatic Strand Analysis:[/b] Reads each hair mesh, works out how long it hangs, and builds guide chains for the parts that should move. Buzzcuts and very short styles are left static. Short and medium hair gets gentle motion that keeps its shape. Long hair and ponytails get full swing.[/*]
+[*][b]Built-in XPBD Physics Solver:[/b] Fixed-timestep (120 Hz) solver with gravity, head-motion inertia, damping, rest-shape stiffness and cohesion between strand bundles. Hair at rest goes to sleep to save CPU.[/*]
+[*][b]Head & Body Collisions:[/b] Fits a head shape to the live face mesh and tracks body colliders on the head, neck, spine, clavicles and arms, so hair rests on the shoulders instead of passing through them.[/*]
+[*][b]Multi-Bone Compensation:[/b] Handles hairs weighted to the spine or clavicles as well as the head, so long styles that follow the shoulders don't double-transform.[/*]
+[*][b]NPC & Follower Support:[/b] Optional physics for nearby NPCs or followers only. It uses distance culling and a limit on how many actors are simulated at the same time.[/*]
+[*][b]Live In-Game Tuning:[/b] With [b]SKSE Menu Framework[/b] installed you can change every setting live, and see an inspection panel that shows detected hair shapes, chain counts and solver timings.[/*]
+[*][b]No ESP:[/b] It's just an SKSE DLL and an INI.[/*]
+[/list]
+[line]
+
+[size=4][b]Compatibility[/b][/size]
+[list]
+[*][b]Dynamic Helmet Hair:[/b] Detects [url=https://www.nexusmods.com/skyrimspecialedition/mods/201462]Dynamic Helmet Hair[/url] and coordinates with it. With an interop-capable DHH build, hair fitted under helmets and hoods keeps its physics for the parts outside the headgear, while the parts inside stay pinned. With older DHH builds, physics steps aside while headgear is worn.[/*]
+[*][b]Headgear without DHH:[/b] Physics pauses by default on hair hidden or covered by headgear, to avoid clipping.[/*]
+[*][b]HDT-SMP / FSMP Hairs:[/b] Hairs that already use SMP physics are detected and left alone. The two can run side by side.[/*]
+[*][b]RaceMenu / High Poly Head:[/b] The head collider is fitted to the live face mesh at runtime.[/*]
+[*][b]Wigs:[/b] Wig armors are discovered and can be simulated like regular hair.[/*]
+[*][b]Untested:[/b] Most modded hair packs, unusual skeletons, custom races and creature-like races. Reports are very welcome.[/*]
+[/list]
+[line]
+
+[size=4][b]Requirements[/b][/size]
+[list]
+[*][b]Skyrim Special Edition / Anniversary Edition / VR:[/b] One universal NG build targets [b]SE 1.5.97[/b], [b]AE 1.6.640[/b], [b]AE 1.6.1170[/b], [b]AE 1.7.104.0[/b] and [b]Skyrim VR 1.4.15[/b]. Not every version has been tested in game yet.[/*]
+[*][b]SKSE64 / SKSEVR[/b] (matching your Skyrim version)[/*]
+[*][b]Address Library for SKSE Plugins[/b] (or [b]VR Address Library[/b] for Skyrim VR)[/*]
+[*][b]Optional:[/b] [b]SKSE Menu Framework[/b] for the live settings and inspection menu.[/*]
+[*][b]Optional:[/b] [b]Dynamic Helmet Hair[/b] for hair physics under open helmets and hoods.[/*]
+[/list]
+[line]
+
+[size=4][b]Installation & Uninstallation[/b][/size]
+[list=1]
+[*]Download the archive and install with Mod Organizer 2 or Vortex.[/*]
+[*]Make sure [font=Courier New]Data\SKSE\Plugins\DynamicSmpHair.dll[/font] and [font=Courier New]DynamicSmpHair.ini[/font] are deployed.[/*]
+[*]Load a save and move around. Static hair with enough length should start moving.[/*]
+[/list]
+[b]Mid-Save Safe:[/b] Safe to install, update or remove at any point. The plugin uses no ESP and writes nothing to your save. To uninstall, just remove it.
+
+[line]
+
+[size=4][b]Configuration[/b][/size]
+All settings are in [font=Courier New]Data\SKSE\Plugins\DynamicSmpHair.ini[/font], and can be changed live in the SKSE Menu Framework UI:
+[list]
+[*][font=Courier New]bEnabled[/font]: Master on/off switch.[/*]
+[*][font=Courier New]bEnableNPCs[/font] / [font=Courier New]bFollowersOnly[/font]: Simulate nearby NPCs, or only active followers.[/*]
+[*][font=Courier New]fMaxNPCDistance[/font] / [font=Courier New]iMaxSimulatedActors[/font]: Distance cutoff (default [font=Courier New]2048.0[/font]) and how many actors can be simulated at once (default [font=Courier New]12[/font]).[/*]
+[*][font=Courier New]fMinHangLength[/font] / [font=Courier New]bEnableShortHair[/font] / [font=Courier New]fShortHairThreshold[/font]: Which hairs get physics, and when hair counts as short or medium.[/*]
+[*][font=Courier New]sExcludeHairTokens[/font]: Comma-separated name filters for hairs that should stay static.[/*]
+[*][font=Courier New]fGravity[/font] / [font=Courier New]fInertiaScale[/font] / [font=Courier New]fDamping[/font]: How heavy and lively hair feels.[/*]
+[*][font=Courier New]fStiffness[/font] / [font=Courier New]fShortHairStiffness[/font] / [font=Courier New]fBundleStiffness[/font]: How strongly hair keeps its original shape and how strands stay together.[/*]
+[*][font=Courier New]bEnableCollisions[/font] / [font=Courier New]fCollisionMargin[/font]: Head and body collisions and how much clearance they leave.[/*]
+[*][font=Courier New]iSolverSubsteps[/font] / [font=Courier New]iSolverIterations[/font] / [font=Courier New]fSleepThreshold[/font]: Trade quality for performance.[/*]
+[*][font=Courier New]bRespectDynamicHelmetHair[/font] / [font=Courier New]bPauseUnderUnhandledHeadgear[/font]: Headgear coordination.[/*]
+[*][font=Courier New]bDebugLogging[/font]: Detailed diagnostics in [font=Courier New]DynamicSmpHair.log[/font] ([b]on by default[/b] in this test build).[/*]
+[/list]
+[line]
+
+[size=4][b]Reporting Bugs[/b][/size]
+Because this is an experimental build, your feedback matters a lot. When reporting a problem, please include:
+[list]
+[*]The hairstyle / hair mod and the character (player, follower or NPC)[/*]
+[*]Your Skyrim version (SE / AE / VR) and whether Dynamic Helmet Hair or HDT-SMP is installed[/*]
+[*]Your [font=Courier New]DynamicSmpHair.log[/font] (found in [font=Courier New]Documents\My Games\Skyrim Special Edition\SKSE\[/font])[/*]
+[*]A screenshot or short clip if the issue is visual[/*]
+[/list]
+[line]
+
+[size=4][b]FAQ[/b][/size]
+[list]
+[*][b]Is this a replacement for HDT-SMP hair?[/b]
+No. Real SMP hairs have hand-authored physics and will usually look better. This mod is for the static hairs that have no physics at all.[/*]
+[*][b]Why doesn't my hair move?[/b]
+Very short styles are left static on purpose ([font=Courier New]fMinHangLength[/font]), and hairs that already use SMP are skipped. Hair also pauses under headgear unless Dynamic Helmet Hair is coordinating. Check the SKSE Menu Framework inspection panel or the log to see why a shape was skipped.[/*]
+[*][b]Will this hurt my FPS?[/b]
+It's designed to be light: hair at rest goes to sleep, NPCs are distance-culled, and there is a limit on how many actors are simulated. But it hasn't been profiled on many systems yet. If you see stutter, lower [font=Courier New]iMaxSimulatedActors[/font] or turn off NPC support.[/*]
+[*][b]Is it safe to use on my main save?[/b]
+It writes nothing to your save and can be removed at any time. Still, since it's experimental, try it on a test save first if you're cautious.[/*]
+[/list]
+[line]
+
+[b][size=4]License, Credits & Source Code[/size][/b]
+Dynamic Hair Physics statically links [url=https://github.com/alandtse/CommonLibSSE-NG]CommonLibSSE-NG[/url] and is licensed under the [url=https://www.gnu.org/licenses/gpl-3.0.en.html]GNU General Public License v3.0 (GPL-3.0-or-later)[/url] with the CommonLibSSE-NG Modding Exception.
+[list]
+[*][b]SMP Hair Auto:[/b] The hair segmentation and rigging logic includes code ported from and informed by [url=https://github.com/traugdor/SMP-Hair-Auto]SMP Hair Auto[/url], Copyright (C) 2026 traugdor, licensed under the [url=https://www.gnu.org/licenses/gpl-3.0.en.html]GNU GPL v3 or later[/url]. Dynamic Hair Physics is a separate runtime SKSE plugin, not a version of that tool. It does not include any of SMP Hair Auto's BodySlide collision assets.[/*]
+[*][b]Special Thanks:[/b] [url=https://github.com/alandtse]alandtse[/url] for CommonLibSSE-NG and the Skyrim VR groundwork.[/*]
+[*][b]Official License Text:[/b] [url=https://www.gnu.org/licenses/gpl-3.0.en.html]GNU General Public License v3.0[/url][/*]
+[/list]
+[line]
+
+[center][b][size=4]Thanks for testing an experimental build! Bug reports, clips and comments help shape the stable release. If you enjoy it, consider endorsing or [url=https://ko-fi.com/hasaryoaaron]buying me a coffee![/url][/size][/b][/center]
+[center][/center]

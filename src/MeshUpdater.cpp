@@ -1,0 +1,1559 @@
+#include "MeshUpdater.h"
+#include "DhhCompatCore.h"
+#include "REMathBridge.h"
+#include "Settings.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace DynamicSmpHair::MeshUpdater
+{
+	namespace
+	{
+		struct ActorMeshState
+		{
+			RE::BSFaceGenNiNode*                                                faceNode{ nullptr };
+			std::uint64_t                                                       lastVisibleFrame{ 0 };
+			std::unordered_map<const RE::BSDynamicTriShape*, DynamicHairBackup> backups;
+		};
+
+		// Companion-mode flags, kept apart from ActorMeshState so ClearAllBackups / CleanupActor do not reset them.
+		struct ActorSignals
+		{
+			std::atomic<bool>          companionMode{ false };
+			std::atomic<bool>          writeSuspended{ false };
+			std::atomic<bool>          foreignPending{ false };
+			std::atomic<bool>          foreignTolerated{ false };  // writes that are not DHH's are overwritten
+			std::atomic<std::uint32_t> dhhReapplies{ 0 };
+		};
+
+		std::shared_mutex                                          g_meshMutex;
+		std::unordered_map<RE::FormID, ActorMeshState>             g_actorStates;
+		std::unordered_map<const RE::BSFaceGenNiNode*, RE::FormID> g_faceNodeToActor;
+		std::unordered_map<RE::FormID, std::shared_ptr<ActorSignals>> g_actorSignals;  // guarded by g_meshMutex
+		std::atomic<std::uint64_t>                                 g_totalVisibleCallbacks{ 0 };
+		std::atomic<std::uint64_t>                                 g_totalOverwriteGuards{ 0 };
+
+		const char* SafeStr(const char* a_str)
+		{
+			return (a_str && a_str[0] != '\0') ? a_str : "<unnamed>";
+		}
+
+		ActorSignals* FindSignalsLocked(RE::FormID a_actorID)
+		{
+			const auto it = g_actorSignals.find(a_actorID);
+			return it != g_actorSignals.end() ? it->second.get() : nullptr;
+		}
+
+		ActorSignals& GetSignalsLocked(RE::FormID a_actorID)
+		{
+			auto& ptr = g_actorSignals[a_actorID];
+			if (!ptr) {
+				ptr = std::make_shared<ActorSignals>();
+			}
+			return *ptr;
+		}
+
+		bool HasLiveData(RE::BSDynamicTriShape* a_shape, const DynamicHairBackup& a_backup)
+		{
+			if (!a_shape || a_shape->GetTrishapeRuntimeData().vertexCount != a_backup.vertexCount) {
+				return false;
+			}
+			const auto& dynData = a_shape->GetDynamicTrishapeRuntimeData();
+			return dynData.dynamicData &&
+			       dynData.dynamicData == a_backup.dynamicDataPtr &&
+			       dynData.dataSize >= static_cast<std::uint32_t>(a_backup.vertexCount) * 16u;
+		}
+
+		// Caller holds the shape's spinlock and has checked HasLiveData.
+		void CopyDataToBaselineLocked(const void* a_data, DynamicHairBackup& a_backup)
+		{
+			a_backup.baselineVec4.resize(a_backup.vertexCount);
+			std::memcpy(a_backup.baselineVec4.data(), a_data, static_cast<std::size_t>(a_backup.vertexCount) * 16u);
+		}
+
+		[[nodiscard]] bool DataMatchesBaselineLocked(const void* a_data, const DynamicHairBackup& a_backup)
+		{
+			return a_backup.baselineVec4.size() == a_backup.vertexCount &&
+			       std::memcmp(a_data, a_backup.baselineVec4.data(), static_cast<std::size_t>(a_backup.vertexCount) * 16u) == 0;
+		}
+
+		// Positions only, like HashPositions and DataMatchesFittedLocked: a change to .w alone is not a rewrite.
+		[[nodiscard]] bool DataMatchesBaselineXyzLocked(const float* a_floats, const DynamicHairBackup& a_backup)
+		{
+			if (a_backup.baselineVec4.size() != a_backup.vertexCount) {
+				return false;
+			}
+			constexpr float kTol = 1e-4f;
+			for (std::uint32_t i = 0; i < a_backup.vertexCount; ++i) {
+				const auto& b = a_backup.baselineVec4[i];
+				if (std::abs(a_floats[i * 4 + 0] - b[0]) > kTol ||
+				    std::abs(a_floats[i * 4 + 1] - b[1]) > kTol ||
+				    std::abs(a_floats[i * 4 + 2] - b[2]) > kTol) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		// True when the buffer holds the fitted pose DHP adopted from DHH (DHH re-applied the same fit).
+		[[nodiscard]] bool DataMatchesFittedLocked(const float* a_floats, const DynamicHairBackup& a_backup)
+		{
+			if (!a_backup.interopActive || a_backup.fittedSkinPositions.size() != a_backup.vertexCount) {
+				return false;
+			}
+			constexpr float kTol = 1e-4f;
+			for (std::uint32_t i = 0; i < a_backup.vertexCount; ++i) {
+				const auto& f = a_backup.fittedSkinPositions[i];
+				if (std::abs(a_floats[i * 4 + 0] - f.x) > kTol ||
+				    std::abs(a_floats[i * 4 + 1] - f.y) > kTol ||
+				    std::abs(a_floats[i * 4 + 2] - f.z) > kTol) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		void RefreshFaceNodeIndexLocked()
+		{
+			g_faceNodeToActor.clear();
+			for (const auto& [actorID, state] : g_actorStates) {
+				if (state.faceNode && !state.backups.empty()) {
+					g_faceNodeToActor.emplace(state.faceNode, actorID);
+				}
+			}
+		}
+
+		void EnsureSkullDistancesLocked(
+			DynamicHairBackup&                a_backup,
+			const Physics::EllipsoidCollider& a_headCollider)
+		{
+			if (!a_headCollider.valid) {
+				return;
+			}
+			const bool sameHead =
+				a_backup.hasSkullCache &&
+				(a_backup.cachedHeadCenter - a_headCollider.center).LengthSq() < 1e-4f &&
+				(a_backup.cachedHeadRadii - a_headCollider.radii).LengthSq() < 1e-4f &&
+				a_backup.restSkullSignedDist.size() == a_backup.vertexCount;
+
+			if (!sameHead) {
+				a_backup.cachedHeadCenter = a_headCollider.center;
+				a_backup.cachedHeadRadii = a_headCollider.radii;
+				a_backup.restSkullSignedDist.resize(a_backup.vertexCount);
+				Math::Vec3 dummyN{};
+				for (std::uint32_t v = 0; v < a_backup.vertexCount; ++v) {
+					Physics::EvalEllipsoidSignedDist(a_backup.restHeadPositions[v], a_headCollider, a_backup.restSkullSignedDist[v], dummyN);
+				}
+				a_backup.hasSkullCache = true;
+			}
+
+			if (a_backup.interopActive &&
+			    a_backup.fittedHeadPositions.size() == a_backup.vertexCount &&
+			    a_backup.fittedSkullSignedDist.size() != a_backup.vertexCount) {
+				a_backup.fittedSkullSignedDist.resize(a_backup.vertexCount);
+				Math::Vec3 dummyN{};
+				for (std::uint32_t v = 0; v < a_backup.vertexCount; ++v) {
+					Physics::EvalEllipsoidSignedDist(a_backup.fittedHeadPositions[v], a_headCollider, a_backup.fittedSkullSignedDist[v], dummyN);
+				}
+			}
+		}
+
+		void CalibrateBodyDistancesLocked(
+			DynamicHairBackup&          a_backup,
+			const Physics::ColliderSet& a_restColliders)
+		{
+			if (a_backup.vertexCount == 0 || a_backup.restHeadPositions.size() != a_backup.vertexCount) {
+				return;
+			}
+			const Math::Vec3 restTorsoOrigin = a_restColliders.torsoValid
+			                                       ? a_restColliders.torsoOrigin
+			                                       : (a_restColliders.capsules[0].valid
+			                                              ? ((a_restColliders.capsules[0].a + a_restColliders.capsules[0].b) * 0.5f)
+			                                              : Math::Vec3{ 0.0f, -1.1f, -7.3f });
+			const Math::Vec3 restTorsoFwd = a_restColliders.torsoValid
+			                                    ? a_restColliders.torsoFwd
+			                                    : Math::Vec3{ 0.0f, 1.0f, 0.0f };
+
+			auto smoothRamp = [](float a_edge0, float a_edge1, float a_x) noexcept {
+				const float t = std::clamp((a_x - a_edge0) / (a_edge1 - a_edge0), 0.0f, 1.0f);
+				return t * t * (3.0f - 2.0f * t);
+			};
+
+			a_backup.restBodySDCenti.resize(a_backup.vertexCount);
+			a_backup.restVertSideStrength.resize(a_backup.vertexCount);
+			a_backup.restVertTorsoFwd.resize(a_backup.vertexCount);
+
+			Math::Vec3 dummyN{};
+			for (std::uint32_t v = 0; v < a_backup.vertexCount; ++v) {
+				const Math::Vec3& p = a_backup.restHeadPositions[v];
+				const float       frontW = smoothRamp(1.5f, 4.5f, p.y);
+				const float       backW = smoothRamp(-1.0f, -4.0f, p.y);
+				a_backup.restVertSideStrength[v] = frontW - backW;
+				a_backup.restVertTorsoFwd[v] = (p - restTorsoOrigin).Dot(restTorsoFwd);
+
+				auto& row = a_backup.restBodySDCenti[v];
+				for (std::size_t c = 0; c < Physics::ColliderSet::kMaxCapsules; ++c) {
+					if (a_restColliders.capsules[c].valid) {
+						float sd = 100.0f;
+						Physics::EvalCapsuleSignedDist(p, a_restColliders.capsules[c], sd, dummyN);
+						const auto centi = std::clamp(std::llround(sd * 100.0f), -32000LL, 32000LL);
+						row[c] = static_cast<std::int16_t>(centi);
+					} else {
+						row[c] = 32000;
+					}
+				}
+			}
+			a_backup.hasBodyCache = true;
+		}
+
+		void RestoreBoundsLocked(RE::BSDynamicTriShape* a_shape, DynamicHairBackup& a_backup)
+		{
+			if (!a_shape || !a_backup.boundPadded) {
+				return;
+			}
+			a_shape->GetModelData().modelBound.radius = a_backup.originalBoundRadius;
+			if (a_backup.hasOriginalVRBound) {
+				if (auto* vrBox = a_shape->GetVRModelBoundBox()) {
+					vrBox->halfExtents = a_backup.originalVRHalfExtents;
+				}
+			}
+			a_backup.boundPadded = false;
+		}
+
+		void PadBoundsIfNeededLocked(
+			RE::BSDynamicTriShape* a_shape,
+			DynamicHairBackup&     a_backup,
+			Analysis::HairRegime   a_regime)
+		{
+			if (!a_shape || a_backup.boundPadded) {
+				return;
+			}
+			const float pad = (a_regime == Analysis::HairRegime::kLongRegion ||
+			                   a_regime == Analysis::HairRegime::kCompanionInherited)
+			                      ? 28.0f
+			                      : 14.0f;
+			a_shape->GetModelData().modelBound.radius = a_backup.originalBoundRadius + pad;
+			if (a_backup.hasOriginalVRBound) {
+				if (auto* vrBox = a_shape->GetVRModelBoundBox()) {
+					vrBox->halfExtents.x = a_backup.originalVRHalfExtents.x + pad;
+					vrBox->halfExtents.y = a_backup.originalVRHalfExtents.y + pad;
+					vrBox->halfExtents.z = a_backup.originalVRHalfExtents.z + pad;
+				}
+			}
+			a_backup.boundPadded = true;
+		}
+
+		void RestoreActorShapesLocked(ActorMeshState& a_state)
+		{
+			for (auto& [shapePtr, backup] : a_state.backups) {
+				if (!backup.shapeRef || backup.shapeRef.get() != shapePtr) {
+					continue;
+				}
+				auto* shape = const_cast<RE::BSDynamicTriShape*>(shapePtr);
+				RestoreBoundsLocked(shape, backup);
+
+				if (!backup.isModified) {
+					backup.hasActiveSimulation = false;
+					continue;
+				}
+
+				const auto vertCount = shape->GetTrishapeRuntimeData().vertexCount;
+				auto&      dynData = shape->GetDynamicTrishapeRuntimeData();
+				if (vertCount != backup.vertexCount) {
+					continue;
+				}
+
+				if (!backup.pristineTrusted) {
+					// Companion mode: the captured "original" may be a DHH fit. Never write it back; DHH restores
+					// its own originals and DHP re-reads the hair once it settles.
+					RE::BSSpinLockGuard locker(dynData.lock);
+					if (HasLiveData(shape, backup)) {
+						const auto* floats = static_cast<const float*>(dynData.dynamicData);
+						for (std::uint32_t i = 0; i < vertCount && i < backup.latestVec4.size(); ++i) {
+							backup.latestVec4[i] = { floats[i * 4 + 0], floats[i * 4 + 1], floats[i * 4 + 2], floats[i * 4 + 3] };
+						}
+						CopyDataToBaselineLocked(dynData.dynamicData, backup);
+					}
+					backup.isModified = false;
+					backup.hasActiveSimulation = false;
+					continue;
+				}
+
+				RE::BSSpinLockGuard locker(dynData.lock);
+				if (dynData.dynamicData &&
+				    dynData.dynamicData == backup.dynamicDataPtr &&
+				    dynData.dataSize >= static_cast<std::uint32_t>(vertCount) * 16u) {
+					auto* floats = static_cast<float*>(dynData.dynamicData);
+					for (std::uint32_t i = 0; i < vertCount; ++i) {
+						floats[i * 4 + 0] = backup.originalPositions[i].x;
+						floats[i * 4 + 1] = backup.originalPositions[i].y;
+						floats[i * 4 + 2] = backup.originalPositions[i].z;
+						// Strictly preserve floats[i * 4 + 3] (.w)
+						if (i < backup.latestVec4.size()) {
+							backup.latestVec4[i][0] = backup.originalPositions[i].x;
+							backup.latestVec4[i][1] = backup.originalPositions[i].y;
+							backup.latestVec4[i][2] = backup.originalPositions[i].z;
+							backup.latestVec4[i][3] = backup.originalW[i];
+						}
+					}
+					dynData.frameCount = 0;
+					backup.isModified = false;
+					backup.hasActiveSimulation = false;
+					CopyDataToBaselineLocked(dynData.dynamicData, backup);
+				}
+			}
+		}
+
+		void ExtractSkinWeights(RE::BSDynamicTriShape* a_shape, DynamicHairBackup& a_backup)
+		{
+			a_backup.skinWeights.clear();
+			a_backup.boneSkinToBone.clear();
+			a_backup.headBoneIndex = 0;
+			a_backup.hasMultiBoneWeights = false;
+
+			const auto* skinInst = a_shape ? a_shape->GetGeometryRuntimeData().skinInstance.get() : nullptr;
+			const auto* skinData = skinInst ? skinInst->skinData.get() : nullptr;
+			if (!skinInst || !skinData || !skinInst->bones) {
+				return;
+			}
+
+			const std::uint32_t boneCount = (std::min)(skinData->GetBoneCount(), 1024u);
+			if (boneCount == 0) {
+				return;
+			}
+
+			a_backup.boneSkinToBone.resize(boneCount);
+			for (std::uint32_t b = 0; b < boneCount; ++b) {
+				a_backup.boneSkinToBone[b] = skinData->GetBoneDataSkinToBone(b);
+				const auto* bone = skinInst->bones[b];
+				if (bone && bone->name == "NPC Head [Head]") {
+					a_backup.headBoneIndex = b;
+				}
+			}
+
+			const std::uint32_t n = a_backup.vertexCount;
+			a_backup.skinWeights.resize(n);
+
+			auto addWeight = [&](std::uint32_t a_v, std::uint16_t a_boneIdx, float a_w) {
+				if (a_v >= n || a_boneIdx >= boneCount || a_w <= 1e-4f) {
+					return;
+				}
+				auto& sw = a_backup.skinWeights[a_v];
+				for (std::uint8_t k = 0; k < sw.count; ++k) {
+					if (sw.boneIdx[k] == a_boneIdx) {
+						sw.weight[k] += a_w;
+						return;
+					}
+				}
+				if (sw.count < 4) {
+					sw.boneIdx[sw.count] = a_boneIdx;
+					sw.weight[sw.count] = a_w;
+					++sw.count;
+					return;
+				}
+				std::uint8_t minK = 0;
+				for (std::uint8_t k = 1; k < 4; ++k) {
+					if (sw.weight[k] < sw.weight[minK]) {
+						minK = k;
+					}
+				}
+				if (a_w > sw.weight[minK]) {
+					sw.boneIdx[minK] = a_boneIdx;
+					sw.weight[minK] = a_w;
+				}
+			};
+
+			bool anyExtracted = false;
+			for (std::uint32_t b = 0; b < boneCount; ++b) {
+				const auto*         vd = skinData->GetBoneDataBoneVertData(b);
+				const std::uint16_t bv = skinData->GetBoneDataVerts(b);
+				if (!vd || bv == 0) {
+					continue;
+				}
+				anyExtracted = true;
+				for (std::uint16_t k = 0; k < bv; ++k) {
+					addWeight(vd[k].vert, static_cast<std::uint16_t>(b), vd[k].weight);
+				}
+			}
+
+			if (!anyExtracted) {
+				const auto* skinPart = skinInst->skinPartition.get();
+				if (skinPart && skinPart->partitions.data() && skinPart->numPartitions > 0) {
+					const auto*         parts = skinPart->partitions.data();
+					const std::uint32_t numParts = (std::min)(skinPart->numPartitions, 256u);
+					for (std::uint32_t p = 0; p < numParts; ++p) {
+						const auto& part = parts[p];
+						if (!part.weights || !part.bones || part.bonesPerVertex == 0 || part.vertices == 0) {
+							continue;
+						}
+						const std::uint16_t bpp = part.bonesPerVertex;
+						for (std::uint16_t pv = 0; pv < part.vertices; ++pv) {
+							const std::uint32_t vIdx = part.vertexMap ? part.vertexMap[pv] : pv;
+							if (vIdx >= n) {
+								continue;
+							}
+							for (std::uint16_t k = 0; k < bpp; ++k) {
+								const std::size_t   off = static_cast<std::size_t>(pv) * bpp + k;
+								const float         w = part.weights[off];
+								const std::uint16_t b = part.bones[off];
+								if (w > 1e-4f && b < boneCount) {
+									addWeight(vIdx, b, w);
+								}
+							}
+						}
+					}
+				}
+			}
+
+			for (std::uint32_t v = 0; v < n; ++v) {
+				auto& sw = a_backup.skinWeights[v];
+				float sum = 0.0f;
+				for (std::uint8_t k = 0; k < sw.count; ++k) {
+					sum += sw.weight[k];
+					if (sw.boneIdx[k] != a_backup.headBoneIndex) {
+						sw.hasNonHead = true;
+						a_backup.hasMultiBoneWeights = true;
+					}
+				}
+				if (sum > 1e-5f) {
+					const float inv = 1.0f / sum;
+					for (std::uint8_t k = 0; k < sw.count; ++k) {
+						sw.weight[k] *= inv;
+					}
+				} else {
+					sw.count = 1;
+					sw.boneIdx[0] = static_cast<std::uint16_t>(a_backup.headBoneIndex);
+					sw.weight[0] = 1.0f;
+					sw.hasNonHead = false;
+				}
+			}
+		}
+
+		[[nodiscard]] Math::Vec3 EvalGuideSkinning(
+			const Math::Vec3&                             a_restHead,
+			const Analysis::VertexBinding&                a_b,
+			const std::vector<Physics::SegmentTransform>& a_segTransforms,
+			const std::vector<std::uint32_t>&             a_chainSegOffsets) noexcept
+		{
+			if (a_b.influenceCount == 0) {
+				return a_restHead;
+			}
+			Math::Vec3 accum{};
+			float      wSum = 0.0f;
+			for (std::uint8_t k = 0; k < a_b.influenceCount; ++k) {
+				const std::uint16_t cid = a_b.chainIdx[k];
+				const float         w = a_b.weight[k];
+				if (cid >= a_chainSegOffsets.size() || w <= 1e-5f) {
+					continue;
+				}
+				const std::uint32_t tIdx = a_chainSegOffsets[cid] + a_b.segIdx[k];
+				if (tIdx >= a_segTransforms.size()) {
+					continue;
+				}
+				accum += a_segTransforms[tIdx].TransformPoint(a_restHead) * w;
+				wSum += w;
+			}
+			return (wSum > 1e-5f) ? (accum * (1.0f / wSum)) : a_restHead;
+		}
+	}
+
+	bool CaptureBackup(
+		RE::FormID             a_actorID,
+		RE::BSFaceGenNiNode*   a_faceNode,
+		RE::BSDynamicTriShape* a_shape,
+		const RE::NiTransform& a_skinToHeadBone,
+		bool                   a_trustAsPristine,
+		bool*                  a_outCreated)
+	{
+		if (a_outCreated) {
+			*a_outCreated = false;
+		}
+		if (a_actorID == 0 || !a_shape) {
+			return false;
+		}
+
+		const auto        vertCount = a_shape->GetTrishapeRuntimeData().vertexCount;
+		auto&             dynData = a_shape->GetDynamicTrishapeRuntimeData();
+		const std::string name = SafeStr(a_shape->name.c_str());
+
+		if (vertCount == 0) {
+			return false;
+		}
+
+		std::unique_lock lock(g_meshMutex);
+		auto&            state = g_actorStates[a_actorID];
+		state.faceNode = a_faceNode;
+
+		if (auto it = state.backups.find(a_shape); it != state.backups.end()) {
+			RE::BSSpinLockGuard locker(dynData.lock);
+			if (it->second.vertexCount == vertCount &&
+			    it->second.dynamicDataPtr == dynData.dynamicData &&
+			    it->second.shapeName == name) {
+				it->second.shapeRef.reset(a_shape);
+				it->second.skinToHeadBone = a_skinToHeadBone;
+				it->second.skinToHead = Math::FromNi(a_skinToHeadBone);
+				it->second.headToSkin = it->second.skinToHead.Inverse();
+				RefreshFaceNodeIndexLocked();
+				return true;
+			}
+		}
+
+		DynamicHairBackup backup;
+		backup.shapeName = name;
+		backup.shapeRef.reset(a_shape);
+		backup.vertexCount = vertCount;
+		backup.skinToHeadBone = a_skinToHeadBone;
+		backup.skinToHead = Math::FromNi(a_skinToHeadBone);
+		backup.headToSkin = backup.skinToHead.Inverse();
+		backup.originalBoundRadius = a_shape->GetModelData().modelBound.radius;
+		if (const auto* vrBox = a_shape->GetVRModelBoundBox()) {
+			backup.hasOriginalVRBound = true;
+			backup.originalVRHalfExtents = vrBox->halfExtents;
+		}
+
+		bool captured = false;
+		{
+			RE::BSSpinLockGuard locker(dynData.lock);
+			if (dynData.dynamicData &&
+			    dynData.dataSize >= static_cast<std::uint32_t>(vertCount) * 16u &&
+			    (dynData.dataSize / vertCount) == 16u) {
+				backup.dynamicDataPtr = dynData.dynamicData;
+				backup.originalPositions.resize(vertCount);
+				backup.restHeadPositions.resize(vertCount);
+				backup.originalW.resize(vertCount);
+				backup.latestVec4.resize(vertCount);
+				const auto* floats = static_cast<const float*>(dynData.dynamicData);
+				for (std::uint32_t i = 0; i < vertCount; ++i) {
+					const float x = floats[i * 4 + 0];
+					const float y = floats[i * 4 + 1];
+					const float z = floats[i * 4 + 2];
+					const float w = floats[i * 4 + 3];
+					backup.originalPositions[i] = { x, y, z };
+					backup.restHeadPositions[i] = backup.skinToHead.ApplyPoint({ x, y, z });
+					backup.originalW[i] = w;
+					backup.latestVec4[i] = { x, y, z, w };
+				}
+				CopyDataToBaselineLocked(dynData.dynamicData, backup);
+				captured = true;
+			}
+		}
+
+		if (!captured) {
+			return false;
+		}
+
+		backup.pristineTrusted = a_trustAsPristine;
+		backup.everWritten = false;
+		if (!a_trustAsPristine) {
+			logs::info(
+				"[MeshUpdater] Actor 0x{:08X} '{}': captured while Dynamic Helmet Hair fits it; rest pose marked unconfirmed",
+				a_actorID,
+				name);
+		}
+
+		ExtractSkinWeights(a_shape, backup);
+		state.backups.insert_or_assign(a_shape, std::move(backup));
+		RefreshFaceNodeIndexLocked();
+		if (a_outCreated) {
+			*a_outCreated = true;
+		}
+		return true;
+	}
+
+	bool TryGetOriginalPositions(
+		RE::FormID                   a_actorID,
+		const RE::BSDynamicTriShape* a_shape,
+		const void*                  a_expectedDynamicDataPtr,
+		std::vector<Math::Vec3>&     a_outPositions)
+	{
+		if (a_actorID == 0 || !a_shape) {
+			return false;
+		}
+		std::shared_lock lock(g_meshMutex);
+		const auto       aIt = g_actorStates.find(a_actorID);
+		if (aIt == g_actorStates.end()) {
+			return false;
+		}
+		const auto bIt = aIt->second.backups.find(a_shape);
+		if (bIt == aIt->second.backups.end() || bIt->second.originalPositions.empty()) {
+			return false;
+		}
+		if (a_expectedDynamicDataPtr && bIt->second.dynamicDataPtr != a_expectedDynamicDataPtr) {
+			return false;
+		}
+		a_outPositions = bIt->second.originalPositions;
+		return true;
+	}
+
+	bool TryGetRestHeadPositions(
+		RE::FormID                   a_actorID,
+		const RE::BSDynamicTriShape* a_shape,
+		std::vector<Math::Vec3>&     a_outHeadPositions)
+	{
+		if (a_actorID == 0 || !a_shape) {
+			return false;
+		}
+		std::shared_lock lock(g_meshMutex);
+		const auto       aIt = g_actorStates.find(a_actorID);
+		if (aIt == g_actorStates.end()) {
+			return false;
+		}
+		const auto bIt = aIt->second.backups.find(a_shape);
+		if (bIt == aIt->second.backups.end() || bIt->second.restHeadPositions.empty()) {
+			return false;
+		}
+		a_outHeadPositions = bIt->second.restHeadPositions;
+		return true;
+	}
+
+	bool SetInteropOverride(
+		RE::FormID                     a_actorID,
+		const RE::BSDynamicTriShape*   a_shape,
+		const std::vector<Math::Vec3>& a_fittedHeadPositions,
+		const std::vector<Math::Vec3>& a_fittedSkinPositions,
+		const std::vector<float>&      a_headgearPinWeights,
+		bool                           a_isHoodMode)
+	{
+		if (a_actorID == 0 || !a_shape) {
+			return false;
+		}
+		std::unique_lock lock(g_meshMutex);
+		const auto       aIt = g_actorStates.find(a_actorID);
+		if (aIt == g_actorStates.end()) {
+			return false;
+		}
+		const auto bIt = aIt->second.backups.find(a_shape);
+		if (bIt == aIt->second.backups.end()) {
+			return false;
+		}
+		auto& backup = bIt->second;
+		if (a_fittedHeadPositions.size() != backup.vertexCount ||
+		    a_headgearPinWeights.size() != backup.vertexCount) {
+			return false;
+		}
+
+		backup.interopActive = true;
+		backup.interopIsHoodMode = a_isHoodMode;
+		backup.fittedHeadPositions = a_fittedHeadPositions;
+		if (a_fittedSkinPositions.size() == backup.vertexCount) {
+			backup.fittedSkinPositions = a_fittedSkinPositions;
+		} else {
+			backup.fittedSkinPositions.resize(backup.vertexCount);
+			for (std::uint32_t v = 0; v < backup.vertexCount; ++v) {
+				backup.fittedSkinPositions[v] = backup.headToSkin.ApplyPoint(a_fittedHeadPositions[v]);
+			}
+		}
+		backup.headgearPinWeights = a_headgearPinWeights;
+		backup.fittedSkullSignedDist.clear();
+		return true;
+	}
+
+	void ClearInteropOverride(RE::FormID a_actorID)
+	{
+		if (a_actorID == 0) {
+			return;
+		}
+		std::unique_lock lock(g_meshMutex);
+		const auto       aIt = g_actorStates.find(a_actorID);
+		if (aIt == g_actorStates.end()) {
+			return;
+		}
+		for (auto& [_, backup] : aIt->second.backups) {
+			if (backup.interopActive && backup.latestVec4.size() == backup.vertexCount &&
+			    backup.originalPositions.size() == backup.vertexCount && backup.originalW.size() == backup.vertexCount) {
+				// The normal path only rewrites active vertices: drop the fitted pose from the rest.
+				for (std::uint32_t i = 0; i < backup.vertexCount; ++i) {
+					const auto& o = backup.originalPositions[i];
+					backup.latestVec4[i] = { o.x, o.y, o.z, backup.originalW[i] };
+				}
+			}
+			backup.interopActive = false;
+			backup.interopIsHoodMode = false;
+			backup.fittedHeadPositions.clear();
+			backup.fittedSkinPositions.clear();
+			backup.headgearPinWeights.clear();
+			backup.fittedSkullSignedDist.clear();
+			backup.interopPinnedVerts = 0;
+			backup.interopSimulatedVerts = 0;
+		}
+	}
+
+	void CalibrateActorBodyRest(
+		RE::FormID                  a_actorID,
+		const Physics::ColliderSet& a_neutralRestColliders,
+		bool                        a_forceRecalibrate)
+	{
+		if (a_actorID == 0) {
+			return;
+		}
+		std::unique_lock lock(g_meshMutex);
+		const auto       aIt = g_actorStates.find(a_actorID);
+		if (aIt == g_actorStates.end()) {
+			return;
+		}
+		for (auto& [_, backup] : aIt->second.backups) {
+			if (a_forceRecalibrate || !backup.hasBodyCache || backup.restBodySDCenti.size() != backup.vertexCount) {
+				CalibrateBodyDistancesLocked(backup, a_neutralRestColliders);
+			}
+		}
+	}
+
+	ApplyResult ApplySimulatedPose(
+		RE::FormID                                    a_actorID,
+		RE::BSDynamicTriShape*                        a_shape,
+		const Analysis::AnalyzedHairAsset&            a_asset,
+		const std::vector<Physics::SegmentTransform>& a_segTransforms,
+		const std::vector<std::uint32_t>&             a_chainSegOffsets,
+		const RE::NiTransform&                        a_invHeadWorld,
+		const Physics::ColliderSet&                   a_colliders,
+		bool                                          a_enableCollisions,
+		bool                                          a_enableMultiBoneComp,
+		float                                         a_collisionMargin)
+	{
+		ApplyResult res;
+		if (a_actorID == 0 || !a_shape || a_asset.bindings.empty()) {
+			return res;
+		}
+
+		std::unique_lock lock(g_meshMutex);
+		const auto       aIt = g_actorStates.find(a_actorID);
+		if (aIt == g_actorStates.end()) {
+			return res;
+		}
+		const auto bIt = aIt->second.backups.find(a_shape);
+		if (bIt == aIt->second.backups.end()) {
+			return res;
+		}
+		auto& backup = bIt->second;
+		if (backup.vertexCount == 0 ||
+		    backup.vertexCount != a_asset.bindings.size() ||
+		    backup.latestVec4.size() != backup.vertexCount) {
+			return res;
+		}
+
+		auto& dynData = a_shape->GetDynamicTrishapeRuntimeData();
+		if (!dynData.dynamicData || dynData.dynamicData != backup.dynamicDataPtr) {
+			res.pointerMismatch = true;
+			return res;
+		}
+
+		ActorSignals* signals = FindSignalsLocked(a_actorID);
+		if (signals && signals->writeSuspended.load(std::memory_order_acquire)) {
+			res.suspended = true;
+			return res;
+		}
+		const bool companionMode = signals && signals->companionMode.load(std::memory_order_acquire);
+		// Stock DHH only writes hair it holds a fit on (fit, re-apply); its restores come with a head-slot change,
+		// which hands over on its own. Without an adopted fit a rewrite is not DHH's, so it is overwritten.
+		if (companionMode && backup.interopActive && backup.baselineVec4.size() == backup.vertexCount) {
+			RE::BSSpinLockGuard locker(dynData.lock);
+			const auto*         floats = static_cast<const float*>(dynData.dynamicData);
+			if (HasLiveData(a_shape, backup) && !DataMatchesBaselineXyzLocked(floats, backup)) {
+				if (DataMatchesFittedLocked(floats, backup)) {
+					// DHH re-applied the fit DHP adopted: harmless, but counted so the pins can be tightened.
+					res.dhhReapplied = true;
+					signals->dhhReapplies.fetch_add(1, std::memory_order_acq_rel);
+				} else if (!signals->foreignTolerated.load(std::memory_order_acquire)) {
+					// Someone (normally DHH re-fitting) rewrote the hair: never overwrite that, hand over instead.
+					static std::atomic<std::uint32_t> s_logged{ 0 };
+					if (s_logged.fetch_add(1, std::memory_order_relaxed) < 6) {
+						std::uint32_t moved = 0;
+						float         maxDelta = 0.0f;
+						for (std::uint32_t i = 0; i < backup.vertexCount; ++i) {
+							const auto& b = backup.baselineVec4[i];
+							const float dx = floats[i * 4 + 0] - b[0];
+							const float dy = floats[i * 4 + 1] - b[1];
+							const float dz = floats[i * 4 + 2] - b[2];
+							const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+							if (d > 1e-4f) {
+								++moved;
+								maxDelta = (std::max)(maxDelta, d);
+							}
+						}
+						logs::info(
+							"[MeshUpdater] '{}' was rewritten by another writer: {}/{} verts moved (max {:.3f})",
+							backup.shapeName,
+							moved,
+							backup.vertexCount,
+							maxDelta);
+					}
+					res.foreignWrite = true;
+					signals->foreignPending.store(true, std::memory_order_release);
+					return res;
+				}
+			}
+		}
+
+		EnsureSkullDistancesLocked(backup, a_colliders.head);
+		if (a_enableCollisions && (!backup.hasBodyCache || backup.restBodySDCenti.size() != backup.vertexCount)) {
+			CalibrateBodyDistancesLocked(backup, a_colliders);
+		}
+
+		const float vertSurfMargin = std::clamp(a_collisionMargin * 1.00f + 0.05f, 0.32f, 0.95f);
+		const float vertFittedCapMargin = std::clamp(a_collisionMargin * 0.50f, 0.16f, 0.55f);
+		const float vertParamMargin = std::clamp(a_collisionMargin, 0.25f, 0.95f);
+		const bool  hasTorsoSurface = a_enableCollisions && a_colliders.torsoValid && a_colliders.torsoSurface.valid;
+
+		struct CapsuleBounds
+		{
+			bool  active{ false };
+			float minX{ 0.0f }, maxX{ 0.0f };
+			float minY{ 0.0f }, maxY{ 0.0f };
+			float minZ{ 0.0f }, maxZ{ 0.0f };
+		};
+		std::array<CapsuleBounds, Physics::ColliderSet::kMaxCapsules> capBounds{};
+		bool                                                          anyBodyCapsule = false;
+		if (a_enableCollisions) {
+			for (std::size_t c = 0; c < Physics::ColliderSet::kMaxCapsules; ++c) {
+				const auto& cap = a_colliders.capsules[c];
+				if (!cap.valid) {
+					continue;
+				}
+				const float pad = cap.radius + (cap.isFitted ? vertFittedCapMargin : vertParamMargin) + 0.15f;
+				capBounds[c] = {
+					true,
+					(std::min)(cap.a.x, cap.b.x) - pad, (std::max)(cap.a.x, cap.b.x) + pad,
+					(std::min)(cap.a.y, cap.b.y) - pad, (std::max)(cap.a.y, cap.b.y) + pad,
+					(std::min)(cap.a.z, cap.b.z) - pad, (std::max)(cap.a.z, cap.b.z) + pad
+				};
+				anyBodyCapsule = true;
+			}
+		}
+
+		const bool hasTorsoFrame = a_colliders.torsoValid || a_colliders.capsules[0].valid || a_colliders.capsules[1].valid;
+		const Math::Vec3 liveTorsoOrigin = a_colliders.torsoValid
+		                                       ? a_colliders.torsoOrigin
+		                                       : (a_colliders.capsules[0].valid
+		                                              ? ((a_colliders.capsules[0].a + a_colliders.capsules[0].b) * 0.5f)
+		                                              : Math::Vec3{ 0.0f, -1.1f, -7.3f });
+		const Math::Vec3 liveTorsoFwd = a_colliders.torsoValid
+		                                    ? a_colliders.torsoFwd
+		                                    : Math::Vec3{ 0.0f, 1.0f, 0.0f };
+		const Math::Vec3 liveTorsoUp = a_colliders.torsoValid
+		                                   ? a_colliders.torsoUp
+		                                   : Math::Vec3{ 0.0f, 0.0f, 1.0f };
+
+		// Compute per-bone live head-space 3x4 affine transforms for multi-bone compensation
+		std::vector<Math::Mat3> boneLin;
+		std::vector<Math::Vec3> boneTrans;
+		bool                    useMultiBone = false;
+
+		if (a_enableMultiBoneComp && backup.hasMultiBoneWeights && !backup.boneSkinToBone.empty()) {
+			const auto* skinInst = a_shape->GetGeometryRuntimeData().skinInstance.get();
+			if (skinInst && skinInst->bones) {
+				const std::size_t bc = backup.boneSkinToBone.size();
+				boneLin.resize(bc, backup.skinToHead.rot * backup.skinToHead.scale);
+				boneTrans.resize(bc, backup.skinToHead.pos);
+
+				for (std::size_t b = 0; b < bc; ++b) {
+					const auto* bone = skinInst->bones[b];
+					if (!bone) {
+						continue;
+					}
+					const RE::NiTransform liveSkinToHead = a_invHeadWorld * (bone->world * backup.boneSkinToBone[b]);
+					const Math::Transform t = Math::FromNi(liveSkinToHead);
+					boneLin[b] = t.rot * t.scale;
+					boneTrans[b] = t.pos;
+					if (b != backup.headBoneIndex &&
+					    (t.pos - backup.skinToHead.pos).LengthSq() > 1e-4f) {
+						useMultiBone = true;
+					}
+				}
+			}
+		}
+
+		res.usedMultiBoneComp = useMultiBone;
+
+		float         maxDispSq = 0.0f;
+		std::uint32_t maxIdx = 0;
+
+		const auto clampBodyAndSkullTarget = [&](std::uint32_t a_v, Math::Vec3& a_headTarget, float a_pin, const std::vector<float>& a_restSkullSD) {
+			if (a_enableCollisions && (anyBodyCapsule || hasTorsoSurface) && backup.hasBodyCache && a_v < backup.restBodySDCenti.size()) {
+				const auto&       sdRow = backup.restBodySDCenti[a_v];
+				const float       sideStr = backup.restVertSideStrength[a_v];
+				const std::int8_t side = (sideStr > 0.35f) ? 1 : ((sideStr < -0.35f) ? -1 : 0);
+				const bool        inBodyZone = hasTorsoFrame && ((backup.restHeadPositions[a_v] - liveTorsoOrigin).Dot(liveTorsoUp) < 1.5f);
+				const float       ztVert = hasTorsoFrame
+				                               ? (a_headTarget - liveTorsoOrigin).Dot(liveTorsoUp)
+				                               : (a_headTarget.z + 7.3f);
+				const float       collarLift = Physics::CollarMaskLift(a_colliders.torsoSurface, side);
+				const float       tBodyZ = std::clamp((ztVert - collarLift - (-1.5f)) / 3.0f, 0.0f, 1.0f);
+				const float       bodyMask = (1.0f - tBodyZ * tBodyZ * (3.0f - 2.0f * tBodyZ)) * (1.0f - std::clamp(a_pin, 0.0f, 1.0f));
+
+				for (int pass = 0; pass < 2; ++pass) {
+					bool hitPass = false;
+
+					if (hasTorsoSurface && bodyMask > 1e-3f) {
+						if (Physics::ProjectPointOutsideTorsoSurfaceDirectional(
+								a_headTarget,
+								a_colliders,
+								vertSurfMargin * bodyMask,
+								side,
+								inBodyZone)) {
+							hitPass = true;
+						}
+					}
+
+					for (std::size_t c = 0; c < Physics::ColliderSet::kMaxCapsules; ++c) {
+						const auto& cb = capBounds[c];
+						if (!cb.active) {
+							continue;
+						}
+						if (a_headTarget.z < cb.minZ || a_headTarget.z > cb.maxZ ||
+						    a_headTarget.x < cb.minX || a_headTarget.x > cb.maxX ||
+						    a_headTarget.y < cb.minY || a_headTarget.y > cb.maxY) {
+							continue;
+						}
+						const auto& cap = a_colliders.capsules[c];
+						const float rsd = static_cast<float>(sdRow[c]) * 0.01f;
+						float       safeFloor = 0.0f;
+						if (cap.isFitted) {
+							const float baseFloor = (rsd >= 0.0f)
+							                            ? std::clamp(rsd - 0.02f, 0.0f, vertFittedCapMargin)
+							                            : (rsd - 0.02f);
+							safeFloor = baseFloor + (vertFittedCapMargin - baseFloor) * bodyMask;
+						} else if (hasTorsoSurface) {
+							// Inner safety core only when exact torso surface is active
+							safeFloor = (rsd >= 0.0f) ? (std::min)(rsd - 0.02f, 0.0f) : (rsd - 0.02f);
+						} else {
+							safeFloor = (rsd >= 0.0f)
+							                ? std::clamp(rsd - 0.02f, 0.0f, vertParamMargin)
+							                : (rsd - 0.02f);
+						}
+						if (Physics::ProjectPointOutsideCapsuleDirectional(
+								a_headTarget,
+								cap,
+								safeFloor,
+								side,
+								inBodyZone,
+								liveTorsoFwd)) {
+							hitPass = true;
+						}
+					}
+					if (!hitPass) {
+						break;
+					}
+				}
+
+				const float absStr = std::abs(sideStr);
+				if (inBodyZone && absStr > 1e-3f) {
+					const std::int8_t corSide = (sideStr > 0.0f) ? 1 : -1;
+					Math::Vec3        clamped = a_headTarget;
+					if (Physics::ProjectPointToTorsoCoronalSide(
+							clamped,
+							corSide,
+							backup.restVertTorsoFwd[a_v],
+							5.5f,
+							liveTorsoOrigin,
+							liveTorsoFwd)) {
+						a_headTarget += (clamped - a_headTarget) * absStr;
+					}
+				}
+			}
+
+			if (!a_colliders.head.valid || a_v >= a_restSkullSD.size()) {
+				return;
+			}
+			float      sd = 0.0f;
+			Math::Vec3 nrm{};
+			Physics::EvalEllipsoidSignedDist(a_headTarget, a_colliders.head, sd, nrm);
+			const float safeFloor = (std::min)(0.20f, a_restSkullSD[a_v] - 0.02f);
+			if (sd < safeFloor) {
+				a_headTarget += nrm * (safeFloor - sd);
+			}
+		};
+
+		if (backup.interopActive &&
+		    backup.fittedHeadPositions.size() == backup.vertexCount &&
+		    backup.fittedSkinPositions.size() == backup.vertexCount &&
+		    backup.headgearPinWeights.size() == backup.vertexCount) {
+			std::uint32_t pinnedCount = 0;
+			std::uint32_t simCount = 0;
+
+			for (std::uint32_t v = 0; v < backup.vertexCount; ++v) {
+				const auto& bind = a_asset.bindings[v];
+				const float effectivePin = (std::max)(
+					std::clamp(bind.pinWeight, 0.0f, 1.0f),
+					std::clamp(backup.headgearPinWeights[v], 0.0f, 1.0f));
+
+				Math::Vec3 pDyn = backup.fittedSkinPositions[v];
+				if (effectivePin >= 0.999f || bind.influenceCount == 0) {
+					++pinnedCount;
+				} else {
+					++simCount;
+					const Math::Vec3& pRestHead = backup.fittedHeadPositions[v];
+					const Math::Vec3  pSim = EvalGuideSkinning(pRestHead, bind, a_segTransforms, a_chainSegOffsets);
+
+					if (useMultiBone && v < backup.skinWeights.size() && backup.skinWeights[v].hasNonHead) {
+						const auto& sw = backup.skinWeights[v];
+						Math::Mat3  L = Math::Mat3::Zero();
+						Math::Vec3  t{};
+						for (std::uint8_t k = 0; k < sw.count; ++k) {
+							const std::uint16_t b = sw.boneIdx[k];
+							const float         w = sw.weight[k];
+							L += boneLin[b] * w;
+							t += boneTrans[b] * w;
+						}
+						const Math::Vec3 pHeadBase = L.MulVec(backup.fittedSkinPositions[v]) + t;
+						Math::Vec3       pHeadTarget = pHeadBase * effectivePin + pSim * (1.0f - effectivePin);
+						clampBodyAndSkullTarget(v, pHeadTarget, effectivePin, backup.fittedSkullSignedDist);
+
+						Math::Mat3 invL{};
+						if (L.TryInvert(invL, 0.05f)) {
+							pDyn = invL.MulVec(pHeadTarget - t);
+						} else {
+							pDyn = backup.headToSkin.ApplyPoint(pHeadTarget);
+						}
+					} else {
+						Math::Vec3 pHeadTarget = pRestHead * effectivePin + pSim * (1.0f - effectivePin);
+						clampBodyAndSkullTarget(v, pHeadTarget, effectivePin, backup.fittedSkullSignedDist);
+						pDyn = backup.headToSkin.ApplyPoint(pHeadTarget);
+					}
+				}
+
+				if (!pDyn.IsFinite()) {
+					continue;
+				}
+
+				backup.latestVec4[v][0] = pDyn.x;
+				backup.latestVec4[v][1] = pDyn.y;
+				backup.latestVec4[v][2] = pDyn.z;
+
+				const float dSq = (pDyn - backup.originalPositions[v]).LengthSq();
+				if (dSq > maxDispSq) {
+					maxDispSq = dSq;
+					maxIdx = v;
+				}
+			}
+
+			backup.interopPinnedVerts = pinnedCount;
+			backup.interopSimulatedVerts = simCount;
+			res.interopPinnedVerts = pinnedCount;
+			res.interopSimulatedVerts = simCount;
+			res.activeVertsWritten = simCount;
+		} else {
+			for (const std::uint32_t v : a_asset.activeVertexIndices) {
+				if (v >= backup.vertexCount) {
+					continue;
+				}
+				const auto&      bind = a_asset.bindings[v];
+				const Math::Vec3 pSim = EvalGuideSkinning(backup.restHeadPositions[v], bind, a_segTransforms, a_chainSegOffsets);
+				const float      pin = std::clamp(bind.pinWeight, 0.0f, 1.0f);
+
+				Math::Vec3 pDyn = backup.originalPositions[v];
+				if (useMultiBone && v < backup.skinWeights.size() && backup.skinWeights[v].hasNonHead) {
+					const auto& sw = backup.skinWeights[v];
+					Math::Mat3  L = Math::Mat3::Zero();
+					Math::Vec3  t{};
+					for (std::uint8_t k = 0; k < sw.count; ++k) {
+						const std::uint16_t b = sw.boneIdx[k];
+						const float         w = sw.weight[k];
+						L += boneLin[b] * w;
+						t += boneTrans[b] * w;
+					}
+					const Math::Vec3 pHeadBase = L.MulVec(backup.originalPositions[v]) + t;
+					Math::Vec3       pHeadTarget = pHeadBase * pin + pSim * (1.0f - pin);
+					clampBodyAndSkullTarget(v, pHeadTarget, pin, backup.restSkullSignedDist);
+
+					Math::Mat3 invL{};
+					if (L.TryInvert(invL, 0.05f)) {
+						pDyn = invL.MulVec(pHeadTarget - t);
+					} else {
+						pDyn = backup.headToSkin.ApplyPoint(pHeadTarget);
+					}
+				} else {
+					Math::Vec3 pHeadTarget = backup.restHeadPositions[v] * pin + pSim * (1.0f - pin);
+					clampBodyAndSkullTarget(v, pHeadTarget, pin, backup.restSkullSignedDist);
+					pDyn = backup.headToSkin.ApplyPoint(pHeadTarget);
+				}
+
+				if (!pDyn.IsFinite()) {
+					continue;
+				}
+
+				backup.latestVec4[v][0] = pDyn.x;
+				backup.latestVec4[v][1] = pDyn.y;
+				backup.latestVec4[v][2] = pDyn.z;
+
+				const float dSq = (pDyn - backup.originalPositions[v]).LengthSq();
+				if (dSq > maxDispSq) {
+					maxDispSq = dSq;
+					maxIdx = v;
+				}
+			}
+			res.activeVertsWritten = static_cast<std::uint32_t>(a_asset.activeVertexIndices.size());
+		}
+
+		PadBoundsIfNeededLocked(a_shape, backup, a_asset.regime);
+
+		{
+			RE::BSSpinLockGuard locker(dynData.lock);
+			if (!dynData.dynamicData ||
+			    dynData.dynamicData != backup.dynamicDataPtr ||
+			    dynData.dataSize < static_cast<std::uint32_t>(backup.vertexCount) * 16u) {
+				res.pointerMismatch = true;
+				return res;
+			}
+			std::memcpy(
+				dynData.dynamicData,
+				backup.latestVec4.data(),
+				static_cast<std::size_t>(backup.vertexCount) * 16u);
+			dynData.frameCount = 0;
+			if (companionMode) {
+				CopyDataToBaselineLocked(dynData.dynamicData, backup);
+			}
+		}
+
+		backup.sentinelIndex = maxIdx;
+		backup.isModified = true;
+		backup.everWritten = true;
+		backup.hasActiveSimulation = (maxDispSq > 1e-4f);
+
+		res.wrote = true;
+		res.maxVertexDisp = std::sqrt(maxDispSq);
+		return res;
+	}
+
+	void PruneActorShapes(
+		RE::FormID                                 a_actorID,
+		const std::vector<RE::BSDynamicTriShape*>& a_liveShapes)
+	{
+		std::unordered_set<const RE::BSDynamicTriShape*> liveSet(a_liveShapes.begin(), a_liveShapes.end());
+		std::unique_lock                                 lock(g_meshMutex);
+		auto                                             it = g_actorStates.find(a_actorID);
+		if (it == g_actorStates.end()) {
+			return;
+		}
+		bool pruned = false;
+		for (auto bIt = it->second.backups.begin(); bIt != it->second.backups.end();) {
+			if (!liveSet.contains(bIt->first)) {
+				bIt = it->second.backups.erase(bIt);
+				pruned = true;
+			} else {
+				++bIt;
+			}
+		}
+		if (pruned) {
+			RefreshFaceNodeIndexLocked();
+		}
+	}
+
+	void RestoreActorHair(RE::FormID a_actorID)
+	{
+		if (a_actorID == 0) {
+			return;
+		}
+		std::unique_lock lock(g_meshMutex);
+		if (auto it = g_actorStates.find(a_actorID); it != g_actorStates.end()) {
+			RestoreActorShapesLocked(it->second);
+		}
+	}
+
+	bool HasUnconfirmedCaptures(RE::FormID a_actorID)
+	{
+		if (a_actorID == 0) {
+			return false;
+		}
+		std::shared_lock lock(g_meshMutex);
+		const auto       it = g_actorStates.find(a_actorID);
+		if (it == g_actorStates.end()) {
+			return false;
+		}
+		for (const auto& [shapePtr, backup] : it->second.backups) {
+			if (backup.shapeRef && backup.shapeRef.get() == shapePtr && !backup.pristineTrusted) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	std::size_t DropUnconfirmedCaptures(RE::FormID a_actorID)
+	{
+		if (a_actorID == 0) {
+			return 0;
+		}
+		std::unique_lock lock(g_meshMutex);
+		const auto       it = g_actorStates.find(a_actorID);
+		if (it == g_actorStates.end()) {
+			return 0;
+		}
+		std::size_t dropped = 0;
+		for (auto bIt = it->second.backups.begin(); bIt != it->second.backups.end();) {
+			if (!bIt->second.pristineTrusted) {
+				bIt = it->second.backups.erase(bIt);
+				++dropped;
+			} else {
+				++bIt;
+			}
+		}
+		if (dropped > 0) {
+			RefreshFaceNodeIndexLocked();
+		}
+		return dropped;
+	}
+
+	void CleanupActor(RE::FormID a_actorID)
+	{
+		if (a_actorID == 0) {
+			return;
+		}
+		std::unique_lock lock(g_meshMutex);
+		if (auto it = g_actorStates.find(a_actorID); it != g_actorStates.end()) {
+			RestoreActorShapesLocked(it->second);
+			g_actorStates.erase(it);
+			RefreshFaceNodeIndexLocked();
+		}
+	}
+
+	void CleanupAllNPCs(RE::FormID a_playerFormID)
+	{
+		std::unique_lock lock(g_meshMutex);
+		bool             changed = false;
+		for (auto it = g_actorStates.begin(); it != g_actorStates.end();) {
+			if (it->first != a_playerFormID) {
+				RestoreActorShapesLocked(it->second);
+				it = g_actorStates.erase(it);
+				changed = true;
+			} else {
+				++it;
+			}
+		}
+		if (changed) {
+			RefreshFaceNodeIndexLocked();
+		}
+	}
+
+	void ClearAllBackups()
+	{
+		std::unique_lock lock(g_meshMutex);
+		for (auto& [_, state] : g_actorStates) {
+			RestoreActorShapesLocked(state);
+		}
+		g_actorStates.clear();
+		g_faceNodeToActor.clear();
+	}
+
+	void OnFaceNodeVisible(const RE::BSFaceGenNiNode* a_faceNode, std::uint64_t a_frame)
+	{
+		if (!a_faceNode) {
+			return;
+		}
+		std::shared_lock lock(g_meshMutex);
+		const auto       faceIt = g_faceNodeToActor.find(a_faceNode);
+		if (faceIt == g_faceNodeToActor.end()) {
+			return;
+		}
+		const auto actorIt = g_actorStates.find(faceIt->second);
+		if (actorIt == g_actorStates.end()) {
+			return;
+		}
+		const_cast<ActorMeshState&>(actorIt->second).lastVisibleFrame = a_frame;
+		g_totalVisibleCallbacks.fetch_add(1, std::memory_order_relaxed);
+
+		ActorSignals* signals = FindSignalsLocked(faceIt->second);
+		if (signals && signals->writeSuspended.load(std::memory_order_acquire)) {
+			return;
+		}
+		const bool companionMode = signals && signals->companionMode.load(std::memory_order_acquire);
+
+		for (const auto& [shapePtr, backup] : actorIt->second.backups) {
+			if (!backup.hasActiveSimulation ||
+			    !backup.isModified ||
+			    !backup.shapeRef ||
+			    backup.shapeRef.get() != shapePtr ||
+			    backup.latestVec4.size() != backup.vertexCount ||
+			    backup.sentinelIndex >= backup.vertexCount) {
+				continue;
+			}
+
+			auto* shape = const_cast<RE::BSDynamicTriShape*>(shapePtr);
+			if (shape->GetTrishapeRuntimeData().vertexCount != backup.vertexCount) {
+				continue;
+			}
+
+			auto&               dynData = shape->GetDynamicTrishapeRuntimeData();
+			RE::BSSpinLockGuard locker(dynData.lock);
+			if (dynData.dynamicData &&
+			    dynData.dynamicData == backup.dynamicDataPtr &&
+			    dynData.dataSize >= static_cast<std::uint32_t>(backup.vertexCount) * 16u) {
+				const auto*         floats = static_cast<const float*>(dynData.dynamicData);
+				const std::uint32_t si = backup.sentinelIndex;
+				const auto&         exp = backup.latestVec4[si];
+				const float         dx = floats[si * 4 + 0] - exp[0];
+				const float         dy = floats[si * 4 + 1] - exp[1];
+				const float         dz = floats[si * 4 + 2] - exp[2];
+				if ((dx * dx + dy * dy + dz * dz) > 0.001f) {
+					if (companionMode && backup.interopActive && !signals->foreignTolerated.load(std::memory_order_acquire)) {
+						if (DataMatchesFittedLocked(floats, backup)) {
+							signals->dhhReapplies.fetch_add(1, std::memory_order_acq_rel);
+						} else {
+							// Unknown content (normally a new DHH fit): leave it and let the update loop hand over.
+							signals->foreignPending.store(true, std::memory_order_release);
+							continue;
+						}
+					}
+					std::memcpy(
+						dynData.dynamicData,
+						backup.latestVec4.data(),
+						static_cast<std::size_t>(backup.vertexCount) * 16u);
+					dynData.frameCount = 0;
+					g_totalOverwriteGuards.fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+		}
+	}
+
+	FaceNodeStats GetTrackedFaceNodeStats()
+	{
+		FaceNodeStats    stats;
+		std::shared_lock lock(g_meshMutex);
+		stats.trackedActors = g_actorStates.size();
+		for (const auto& [_, state] : g_actorStates) {
+			stats.trackedShapes += state.backups.size();
+		}
+		stats.totalVisibleCallbacks = g_totalVisibleCallbacks.load(std::memory_order_relaxed);
+		stats.totalOverwriteGuards = g_totalOverwriteGuards.load(std::memory_order_relaxed);
+		return stats;
+	}
+
+	void SetCompanionMode(RE::FormID a_actorID, bool a_enabled)
+	{
+		if (a_actorID == 0) {
+			return;
+		}
+		std::unique_lock lock(g_meshMutex);
+		auto&            signals = GetSignalsLocked(a_actorID);
+		const bool       was = signals.companionMode.exchange(a_enabled, std::memory_order_acq_rel);
+		if (was != a_enabled) {
+			signals.foreignTolerated.store(false, std::memory_order_release);
+		}
+		if (!a_enabled) {
+			signals.writeSuspended.store(false, std::memory_order_release);
+			signals.foreignPending.store(false, std::memory_order_release);
+			signals.dhhReapplies.store(0, std::memory_order_release);
+		}
+		if (a_enabled && !was) {
+			// Start from what the hair holds now so the first comparison is meaningful.
+			if (auto it = g_actorStates.find(a_actorID); it != g_actorStates.end()) {
+				for (auto& [shapePtr, backup] : it->second.backups) {
+					auto* shape = const_cast<RE::BSDynamicTriShape*>(shapePtr);
+					if (!backup.shapeRef || backup.shapeRef.get() != shapePtr) {
+						continue;
+					}
+					auto&               dynData = shape->GetDynamicTrishapeRuntimeData();
+					RE::BSSpinLockGuard locker(dynData.lock);
+					if (HasLiveData(shape, backup)) {
+						CopyDataToBaselineLocked(dynData.dynamicData, backup);
+					}
+				}
+			}
+		}
+	}
+
+	void SetWriteSuspended(RE::FormID a_actorID, bool a_suspended)
+	{
+		if (a_actorID == 0) {
+			return;
+		}
+		std::unique_lock lock(g_meshMutex);
+		GetSignalsLocked(a_actorID).writeSuspended.store(a_suspended, std::memory_order_release);
+	}
+
+	void SetForeignWritesTolerated(RE::FormID a_actorID, bool a_tolerated)
+	{
+		if (a_actorID == 0) {
+			return;
+		}
+		std::unique_lock lock(g_meshMutex);
+		GetSignalsLocked(a_actorID).foreignTolerated.store(a_tolerated, std::memory_order_release);
+	}
+
+	bool ConsumeForeignWrite(RE::FormID a_actorID)
+	{
+		std::shared_lock lock(g_meshMutex);
+		auto*            signals = FindSignalsLocked(a_actorID);
+		return signals && signals->foreignPending.exchange(false, std::memory_order_acq_rel);
+	}
+
+	std::uint32_t ConsumeDhhReapplies(RE::FormID a_actorID)
+	{
+		std::shared_lock lock(g_meshMutex);
+		auto*            signals = FindSignalsLocked(a_actorID);
+		return signals ? signals->dhhReapplies.exchange(0, std::memory_order_acq_rel) : 0u;
+	}
+
+	std::uint64_t HashActorShapes(RE::FormID a_actorID)
+	{
+		std::uint64_t    hash = 0xcbf29ce484222325ULL;
+		std::shared_lock lock(g_meshMutex);
+		const auto       it = g_actorStates.find(a_actorID);
+		if (it == g_actorStates.end()) {
+			return hash;
+		}
+		for (const auto& [shapePtr, backup] : it->second.backups) {
+			if (!backup.shapeRef || backup.shapeRef.get() != shapePtr) {
+				continue;
+			}
+			auto*               shape = const_cast<RE::BSDynamicTriShape*>(shapePtr);
+			auto&               dynData = shape->GetDynamicTrishapeRuntimeData();
+			std::uint64_t       shapeHash = 0;
+			bool                live = false;
+			{
+				RE::BSSpinLockGuard locker(dynData.lock);
+				if (HasLiveData(shape, backup)) {
+					shapeHash = DhhCompat::Core::HashPositions(static_cast<const float*>(dynData.dynamicData), backup.vertexCount);
+					live = true;
+				}
+			}
+			hash ^= live ? shapeHash : static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(shapePtr));
+			hash *= 0x100000001b3ULL;
+		}
+		return hash;
+	}
+
+	CompanionResolveStats ResolvePristineAfterYield(RE::FormID a_actorID, bool a_dhhFitted)
+	{
+		CompanionResolveStats stats;
+		std::unique_lock      lock(g_meshMutex);
+		const auto            it = g_actorStates.find(a_actorID);
+		if (it == g_actorStates.end()) {
+			return stats;
+		}
+		for (auto& [shapePtr, backup] : it->second.backups) {
+			if (!backup.shapeRef || backup.shapeRef.get() != shapePtr) {
+				continue;
+			}
+			++stats.shapes;
+			auto* shape = const_cast<RE::BSDynamicTriShape*>(shapePtr);
+			auto& dynData = shape->GetDynamicTrishapeRuntimeData();
+
+			RE::BSSpinLockGuard locker(dynData.lock);
+			if (!HasLiveData(shape, backup)) {
+				continue;
+			}
+			const auto* floats = static_cast<const float*>(dynData.dynamicData);
+			const bool  changed = !DataMatchesBaselineLocked(dynData.dynamicData, backup);
+
+			if (!backup.pristineTrusted) {
+				if (a_dhhFitted) {
+					// DHP never touched this capture and DHH has since rewritten it: the capture was the
+					// untouched hair, i.e. exactly what DHH fitted from.
+					if (!backup.everWritten && changed) {
+						backup.pristineTrusted = true;
+						++stats.upgraded;
+					}
+				} else if (changed || !backup.everWritten) {
+					// DHH is not fitting: what the hair holds now is what DHH restored (or never changed).
+					for (std::uint32_t i = 0; i < backup.vertexCount; ++i) {
+						const float x = floats[i * 4 + 0];
+						const float y = floats[i * 4 + 1];
+						const float z = floats[i * 4 + 2];
+						const float w = floats[i * 4 + 3];
+						backup.originalPositions[i] = { x, y, z };
+						backup.restHeadPositions[i] = backup.skinToHead.ApplyPoint({ x, y, z });
+						backup.originalW[i] = w;
+						backup.latestVec4[i] = { x, y, z, w };
+					}
+					backup.hasSkullCache = false;
+					backup.restSkullSignedDist.clear();
+					backup.hasBodyCache = false;
+					backup.isModified = false;
+					backup.hasActiveSimulation = false;
+					backup.pristineTrusted = true;
+					++stats.recaptured;
+				}
+			}
+			if (!backup.pristineTrusted) {
+				++stats.untrusted;
+			}
+			CopyDataToBaselineLocked(dynData.dynamicData, backup);
+		}
+		return stats;
+	}
+
+	void ResetBaselines(RE::FormID a_actorID)
+	{
+		std::unique_lock lock(g_meshMutex);
+		const auto       it = g_actorStates.find(a_actorID);
+		if (it == g_actorStates.end()) {
+			return;
+		}
+		for (auto& [shapePtr, backup] : it->second.backups) {
+			if (!backup.shapeRef || backup.shapeRef.get() != shapePtr) {
+				continue;
+			}
+			auto*               shape = const_cast<RE::BSDynamicTriShape*>(shapePtr);
+			auto&               dynData = shape->GetDynamicTrishapeRuntimeData();
+			RE::BSSpinLockGuard locker(dynData.lock);
+			if (HasLiveData(shape, backup)) {
+				CopyDataToBaselineLocked(dynData.dynamicData, backup);
+				// What is on the hair now is the starting point of the next upload.
+				const auto* floats = static_cast<const float*>(dynData.dynamicData);
+				for (std::uint32_t i = 0; i < backup.vertexCount && i < backup.latestVec4.size(); ++i) {
+					backup.latestVec4[i][3] = floats[i * 4 + 3];
+				}
+			}
+		}
+	}
+
+	bool GetCompanionShapeData(
+		RE::FormID                   a_actorID,
+		const RE::BSDynamicTriShape* a_shape,
+		bool                         a_preferStoredFit,
+		CompanionShapeData&          a_out)
+	{
+		a_out = {};
+		if (a_actorID == 0 || !a_shape) {
+			return false;
+		}
+		std::shared_lock lock(g_meshMutex);
+		const auto       aIt = g_actorStates.find(a_actorID);
+		if (aIt == g_actorStates.end()) {
+			return false;
+		}
+		const auto bIt = aIt->second.backups.find(a_shape);
+		if (bIt == aIt->second.backups.end()) {
+			return false;
+		}
+		const auto& backup = bIt->second;
+		if (backup.vertexCount == 0 || backup.restHeadPositions.size() != backup.vertexCount) {
+			return false;
+		}
+
+		a_out.vertexCount = backup.vertexCount;
+		a_out.pristineHead = backup.restHeadPositions;
+		a_out.pristineTrusted = backup.pristineTrusted;
+		a_out.everWritten = backup.everWritten;
+
+		if (a_preferStoredFit && backup.interopActive && backup.fittedSkinPositions.size() == backup.vertexCount) {
+			a_out.fittedSkin = backup.fittedSkinPositions;
+			a_out.fromStoredFit = true;
+		} else {
+			auto*               shape = const_cast<RE::BSDynamicTriShape*>(a_shape);
+			auto&               dynData = shape->GetDynamicTrishapeRuntimeData();
+			RE::BSSpinLockGuard locker(dynData.lock);
+			if (!HasLiveData(shape, backup)) {
+				return false;
+			}
+			const auto* floats = static_cast<const float*>(dynData.dynamicData);
+			a_out.fittedSkin.resize(backup.vertexCount);
+			for (std::uint32_t i = 0; i < backup.vertexCount; ++i) {
+				a_out.fittedSkin[i] = { floats[i * 4 + 0], floats[i * 4 + 1], floats[i * 4 + 2] };
+			}
+		}
+
+		a_out.fittedHead.resize(backup.vertexCount);
+		for (std::uint32_t i = 0; i < backup.vertexCount; ++i) {
+			a_out.fittedHead[i] = backup.skinToHead.ApplyPoint(a_out.fittedSkin[i]);
+		}
+		return true;
+	}
+}

@@ -1,0 +1,300 @@
+#pragma once
+
+#include "HairAnalyzer.h"
+#include "MathTypes.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace DynamicSmpHair::Physics
+{
+	struct EllipsoidCollider
+	{
+		bool       valid{ false };
+		Math::Vec3 center{};
+		Math::Vec3 radii{ 6.5f, 7.5f, 6.2f };
+	};
+
+	struct CapsuleCollider
+	{
+		bool       valid{ false };
+		Math::Vec3 a{};
+		Math::Vec3 b{};
+		float      radius{ 4.0f };
+		bool       isFitted{ false };
+	};
+
+	// Articulated cylindrical radial envelope fitted directly from the actor's live body + armor meshes.
+	// Radii are measured around the per-height spine centerline (centerX, centerY) in live torso space.
+	struct TorsoSurfaceGrid
+	{
+		static constexpr std::size_t kZRows = 28;
+		static constexpr std::size_t kThetaCols = 36;
+		static constexpr float       kZMin = -50.0f;
+		static constexpr float       kZMax = 4.0f;
+		static constexpr float       kZStep = (kZMax - kZMin) / static_cast<float>(kZRows - 1);
+
+		bool                                   valid{ false };
+		std::array<float, kZRows * kThetaCols> radii{};
+		std::array<float, kZRows>              centerX{};
+		std::array<float, kZRows>              centerY{};
+		std::array<float, kZRows>              spineFwdOffset{};
+		float                                  maxRadius{ 0.0f };
+		float                                  activeZMin{ kZMin };
+		float                                  activeZMax{ kZMax };
+	};
+
+	// How far the body collision zone extends above the Neck for back-side hair (side < 0). Armor collars that
+	// rise past the Neck fill grid rows above z_t = 0; a bare body stops at 0 through the nape taper, so it gets
+	// no lift. Front and undecided hair keep the bare-neck fade, so collar fills never push bangs off the throat.
+	[[nodiscard]] inline float CollarMaskLift(const TorsoSurfaceGrid& a_grid, std::int8_t a_side) noexcept
+	{
+		if (a_side >= 0 || !a_grid.valid) {
+			return 0.0f;
+		}
+		return std::clamp(a_grid.activeZMax, 0.0f, 2.0f);
+	}
+
+	struct ColliderSet
+	{
+		static constexpr std::size_t kMaxCapsules = 20;
+		static constexpr std::size_t kTotalPrimitives = 1 + kMaxCapsules;
+
+		EllipsoidCollider                         head{};
+		std::array<CapsuleCollider, kMaxCapsules> capsules{};
+		TorsoSurfaceGrid                          torsoSurface{};
+
+		bool       torsoValid{ false };
+		Math::Vec3 torsoOrigin{};
+		Math::Vec3 torsoRight{ 1.0f, 0.0f, 0.0f };
+		Math::Vec3 torsoFwd{ 0.0f, 1.0f, 0.0f };
+		Math::Vec3 torsoUp{ 0.0f, 0.0f, 1.0f };
+	};
+
+	void EvalEllipsoidSignedDist(
+		const Math::Vec3&        a_p,
+		const EllipsoidCollider& a_e,
+		float&                   a_outDist,
+		Math::Vec3&              a_outNormal) noexcept;
+
+	void EvalCapsuleSignedDist(
+		const Math::Vec3&      a_p,
+		const CapsuleCollider& a_c,
+		float&                 a_outDist,
+		Math::Vec3&            a_outNormal) noexcept;
+
+	[[nodiscard]] bool EvalTorsoSurfaceSignedDist(
+		const Math::Vec3&  a_p,
+		const ColliderSet& a_colliders,
+		float&             a_outDist,
+		Math::Vec3&        a_outNormal) noexcept;
+
+	bool ProjectPointOutsideTorsoSurfaceDirectional(
+		Math::Vec3&        a_ioPoint,
+		const ColliderSet& a_colliders,
+		float              a_effectiveOffset,
+		std::int8_t        a_sideHint,
+		bool               a_useTorsoGuard,
+		Math::Vec3*        a_outPushNormal = nullptr) noexcept;
+
+	bool ProjectPointOutsideCapsuleDirectional(
+		Math::Vec3&            a_ioPoint,
+		const CapsuleCollider& a_cap,
+		float                  a_effectiveOffset,
+		std::int8_t            a_sideHint,
+		bool                   a_useTorsoGuard,
+		const Math::Vec3&      a_torsoFwd,
+		Math::Vec3*            a_outPushNormal = nullptr) noexcept;
+
+	bool ProjectPointToTorsoCoronalSide(
+		Math::Vec3&       a_ioPoint,
+		std::int8_t       a_sideHint,
+		float             a_restTorsoFwd,
+		float             a_maxForwardSwing,
+		const Math::Vec3& a_torsoOrigin,
+		const Math::Vec3& a_torsoFwd,
+		Math::Vec3*       a_outPushNormal = nullptr) noexcept;
+
+	struct SolverConfig
+	{
+		float         gravity{ 380.0f };
+		float         inertiaScale{ 0.85f };
+		float         damping{ 0.50f };
+		float         stiffness{ 0.55f };
+		float         shortHairStiffness{ 0.82f };
+		float         bundleStiffness{ 0.50f };
+		float         collisionMargin{ 0.40f };
+		std::uint32_t maxSubsteps{ 4 };
+		std::uint32_t solverIterations{ 4 };
+		float         sleepThreshold{ 0.35f };
+		bool          enableCollisions{ true };
+		float         teleportDistance{ 60.0f };
+		float         maxNodeTransport{ 12.0f };
+		float         maxNodeSpeed{ 260.0f };
+	};
+
+	struct SegmentTransform
+	{
+		Math::Mat3 rot{};
+		Math::Vec3 trans{};
+
+		[[nodiscard]] Math::Vec3 TransformPoint(const Math::Vec3& a_restHead) const noexcept
+		{
+			return rot.MulVec(a_restHead) + trans;
+		}
+	};
+
+	struct StepTelemetry
+	{
+		bool          isSleeping{ false };
+		std::uint32_t substepsRun{ 0 };
+		std::uint32_t activeChains{ 0 };
+		std::uint32_t activeNodes{ 0 };
+		std::uint32_t activeColliders{ 0 };
+		std::uint32_t collisionHits{ 0 };
+		float         headLinearSpeed{ 0.0f };
+		float         headAngularSpeedDeg{ 0.0f };
+		float         maxNodeSpeed{ 0.0f };
+		float         maxTipDisplacement{ 0.0f };
+		bool          teleportSnapped{ false };
+	};
+
+	struct HeadgearOverride
+	{
+		bool                                  active{ false };
+		bool                                  isHoodMode{ false };
+		std::vector<std::vector<float>>       chainNodePins;
+		std::vector<std::vector<Math::Vec3>>  chainFittedRestNodes;
+		bool                                  hasHelmetShell{ false };
+		EllipsoidCollider                     helmetShell{};
+		float                                 helmetRimMinZ{ -100.0f };
+	};
+
+	[[nodiscard]] HeadgearOverride BuildHeadgearOverrideFromPose(
+		const Analysis::AnalyzedHairAsset& a_asset,
+		const std::vector<Math::Vec3>&     a_origHeadVerts,
+		const std::vector<Math::Vec3>&     a_fittedHeadVerts,
+		const std::vector<float>&          a_vertexHeadgearPins,
+		bool                               a_isHoodMode,
+		bool                               a_hasHelmetShell,
+		const EllipsoidCollider&           a_helmetShell,
+		float                              a_helmetRimMinZ);
+
+	class HairPhysicsInstance
+	{
+	public:
+		void Initialize(
+			const Analysis::AnalyzedHairAsset& a_asset,
+			const ColliderSet&                 a_restColliders,
+			const Math::Transform&             a_initialHeadWorld,
+			float                              a_collisionMargin = 0.40f);
+
+		void UpdateBodyColliders(
+			const ColliderSet& a_restColliders,
+			float              a_collisionMargin = 0.40f);
+
+		void SetHeadgearOverride(const HeadgearOverride& a_override, const ColliderSet& a_currColliders);
+		void ClearHeadgearOverride(const ColliderSet& a_currColliders);
+
+		void ResetToRestPose(const Math::Transform& a_headWorld);
+		void Wake() noexcept;
+
+		[[nodiscard]] bool          IsInitialized() const noexcept { return _initialized; }
+		[[nodiscard]] bool          IsSleeping() const noexcept { return _isSleeping; }
+		[[nodiscard]] bool          HasHeadgearOverride() const noexcept { return _hasHeadgearOverride; }
+		[[nodiscard]] std::uint64_t GetAssetCacheKey() const noexcept { return _assetCacheKey; }
+
+		StepTelemetry Step(
+			float                  a_dt,
+			const Math::Transform& a_currHeadWorld,
+			const ColliderSet&     a_colliders,
+			const SolverConfig&    a_cfg);
+
+		void ComputeSegmentTransforms(
+			std::vector<SegmentTransform>& a_outTransforms,
+			std::vector<std::uint32_t>&    a_outChainSegOffsets) const;
+
+		[[nodiscard]] const std::vector<Math::Vec3>& GetChainCurrentNodes(std::size_t a_chainIdx) const
+		{
+			return _chains[a_chainIdx].currNodes;
+		}
+
+		[[nodiscard]] const std::vector<Math::Vec3>& GetChainActiveRestNodes(std::size_t a_chainIdx) const
+		{
+			return _chains[a_chainIdx].restNodes;
+		}
+
+		[[nodiscard]] const std::vector<float>& GetChainNodeHeadgearPins(std::size_t a_chainIdx) const
+		{
+			return _chains[a_chainIdx].nodeHeadgearPin;
+		}
+
+	private:
+		struct SimChain
+		{
+			bool                    isRope{ false };
+			bool                    isShortShapeHold{ false };
+			bool                    isCurled{ false };
+			bool                    isFrontChain{ false };
+			bool                    isBackChain{ false };
+			std::int32_t            parentChain{ -1 };
+			std::uint16_t           parentNodeIndex{ 0 };
+			std::vector<Math::Vec3> origRestNodes;
+			std::vector<Math::Vec3> bindRestNodes;
+			std::vector<Math::Vec3> restNodes;
+			std::vector<Math::Vec3> currNodes;
+			std::vector<Math::Vec3> prevNodes;
+			std::vector<Math::Vec3> renderNodes;
+			std::vector<Math::Vec3> vel;
+			std::vector<Math::Vec3> prevVel;
+			std::vector<float>      segmentLengths;
+			std::vector<float>      skip2RestLengths;
+			std::vector<float>      arcFromRoot;
+			std::vector<float>      nodeStiffness;
+			std::vector<float>      nodeRadius;
+			std::vector<float>      nodeScalpPin;
+			std::vector<float>      nodeHeadgearPin;
+			std::vector<std::int8_t> nodeRestSide;
+			std::vector<float>      nodeRestTorsoFwd;
+			std::vector<Math::Vec3> restSegDirs;
+			std::vector<Math::Mat3> bindRestFrames;
+			std::vector<Math::Mat3> restFrames;
+			std::uint32_t           flatNodeOffset{ 0 };
+			std::uint32_t           segOffset{ 0 };
+		};
+
+		void RebuildChainRestGeometry(SimChain& a_sc);
+		void ApplyBodyRestDrape(const ColliderSet& a_restColliders, float a_collisionMargin);
+		void CalibrateRestDistances(const ColliderSet& a_restColliders);
+
+		bool                                                        _initialized{ false };
+		float                                                       _lastCollisionMargin{ 0.40f };
+		std::uint64_t                                               _assetCacheKey{ 0 };
+		std::vector<SimChain>                                       _chains;
+		std::vector<std::uint32_t>                                  _chainUpdateOrder;
+		std::vector<Analysis::BundleLink>                           _bundleLinks;
+		std::vector<std::array<float, ColliderSet::kTotalPrimitives>> _restSignedDist;
+		std::vector<float>                                          _restHelmetShellSD;
+		std::vector<Math::Vec3>                                     _contactNormalSum;
+		std::vector<std::uint8_t>                                   _hadContact;
+		std::uint32_t                                               _totalNodes{ 0 };
+		std::uint32_t                                               _totalSegments{ 0 };
+
+		bool              _hasHeadgearOverride{ false };
+		bool              _overrideIsHoodMode{ false };
+		bool              _hasHelmetShell{ false };
+		EllipsoidCollider _helmetShell{};
+		float             _helmetRimMinZ{ -100.0f };
+
+		Math::Transform _prevHeadWorld{};
+		Math::Vec3      _prevHeadLinVel{};
+		Math::Vec3      _prevHeadAngVel{};
+		ColliderSet     _prevColliders{};
+		float           _accumulator{ 0.0f };
+		float           _stillTimer{ 0.0f };
+		bool            _isSleeping{ false };
+		bool            _forceDirty{ true };
+	};
+}

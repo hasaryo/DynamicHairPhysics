@@ -1,0 +1,2151 @@
+#include "SimulationManager.h"
+#include "ColliderRig.h"
+#include "DhhCompat.h"
+#include "MeshUpdater.h"
+#include "PhysicsSolver.h"
+#include "REMathBridge.h"
+#include "Settings.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <deque>
+#include <format>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace DynamicSmpHair
+{
+	namespace
+	{
+		constexpr std::size_t kMaxNPCsPerFrame = 2;
+		constexpr double      kMaxNPCFrameBudgetMs = 2.0;
+		constexpr std::size_t kMaxNPCQueueSize = 256;
+		constexpr double      kNPCMaintenanceIntervalMs = 500.0;
+		constexpr double      kNPCDiscoveryIntervalMs = 1500.0;
+
+		struct CompanionEntry
+		{
+			RE::NiPointer<RE::BSDynamicTriShape>               shape;
+			std::shared_ptr<const Analysis::AnalyzedHairAsset> asset;
+		};
+
+		struct SimulatedHairGroup
+		{
+			RE::NiPointer<RE::BSDynamicTriShape>               primaryShape;
+			std::shared_ptr<const Analysis::AnalyzedHairAsset> primaryAsset;
+			std::vector<CompanionEntry>                        companions;
+			Physics::HairPhysicsInstance                       solver;
+			bool                                               wasSleeping{ false };
+		};
+
+		struct TrackedActorRecord
+		{
+			HeadgearInterop::HeadgearPolicy    policy{ HeadgearInterop::HeadgearPolicy::kNormal };
+			HairDiscovery::SkeletonBoneCache   bones;
+			HairDiscovery::HeadEllipsoid       headEllipsoid;
+			HairDiscovery::BodySurfaceProfile  bodySurface;
+			std::size_t                        candidateShapeCount{ 0 };
+			std::unordered_map<const RE::BSDynamicTriShape*, std::shared_ptr<const Analysis::AnalyzedHairAsset>> analyzedShapes;
+			std::vector<SimulatedHairGroup>    simGroups;
+			bool                               canManageHair{ false };
+		};
+
+		Analysis::HairAnalysisCache g_analysisCache;
+
+		std::atomic<std::uint64_t> g_frameCounter{ 0 };
+		std::atomic<bool>          g_playerRefreshPending{ false };
+		std::atomic<bool>          g_clearAllPending{ false };
+		std::atomic<bool>          g_raceSexMenuOpen{ false };
+
+		// Last time the player's hair 3D was rebuilt to re-read a rest pose captured under a DHH fit.
+		std::chrono::steady_clock::time_point g_lastUnconfirmedRebuild{};
+
+		std::mutex                                          g_trackerMutex;
+		std::unordered_map<RE::FormID, TrackedActorRecord>  g_trackedActors;
+
+		std::mutex                     g_npcQueueMutex;
+		std::deque<RE::FormID>         g_npcPendingQueue;
+		std::unordered_set<RE::FormID> g_npcPendingSet;
+
+		std::chrono::steady_clock::time_point g_lastNPCMaintenanceTime{};
+		std::chrono::steady_clock::time_point g_lastNPCDiscoveryTime{};
+
+		std::mutex         g_diagMutex;
+		DiagnosticSnapshot g_playerDiagSnapshot{};
+		LivePhysicsMetrics g_livePhysicsMetrics{};
+
+		void EnqueueNPCUpdate(RE::FormID a_actorID)
+		{
+			if (a_actorID == 0 || a_actorID == 0x14) {
+				return;
+			}
+			std::scoped_lock lock(g_npcQueueMutex);
+			if (g_npcPendingSet.size() >= kMaxNPCQueueSize || !g_npcPendingSet.insert(a_actorID).second) {
+				return;
+			}
+			g_npcPendingQueue.push_back(a_actorID);
+		}
+
+		void ClearNPCQueue()
+		{
+			std::scoped_lock lock(g_npcQueueMutex);
+			g_npcPendingQueue.clear();
+			g_npcPendingSet.clear();
+		}
+
+		bool IsEligibleNPC(RE::Actor* a_actor, RE::PlayerCharacter* a_player, bool a_checkDistance = true)
+		{
+			if (!Settings::IsEnabled() || !Settings::IsEnableNPCs() || !a_actor || a_actor->IsPlayerRef()) {
+				return false;
+			}
+			if (a_actor->IsDisabled() || a_actor->IsDeleted() || a_actor->IsDead()) {
+				return false;
+			}
+			if (Settings::IsFollowersOnly() && !a_actor->IsPlayerTeammate()) {
+				return false;
+			}
+			if (!a_actor->Get3D(false) || !a_actor->GetFaceNodeSkinned() || !a_actor->GetActorBase()) {
+				return false;
+			}
+			auto* race = a_actor->GetRace();
+			if (!race || !race->data.flags.any(RE::RACE_DATA::Flag::kFaceGenHead)) {
+				return false;
+			}
+			if (a_checkDistance && a_player) {
+				const float maxDist = Settings::GetMaxNPCDistance();
+				if ((a_actor->GetPosition() - a_player->GetPosition()).SqrLength() > maxDist * maxDist) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		void LogInspectionResult(const HairDiscovery::ActorInspectionResult& a_res, const char* a_reason)
+		{
+			if (!a_res.isPlayer && !Settings::IsDebugLogging()) {
+				return;
+			}
+
+			logs::info(
+				"[Inspect:{}] actor=0x{:08X} ('{}', player={}) | policy={} | headgear='{}' (0x{:08X}) | DHH={} | candidates={} (total={}, staticSkipped={}, proxySkipped={})",
+				a_reason,
+				a_res.actorFormID,
+				a_res.actorName,
+				a_res.isPlayer,
+				HeadgearInterop::PolicyToString(a_res.headgearStatus.policy),
+				a_res.headgearStatus.activeHeadgearName.empty() ? "<none>" : a_res.headgearStatus.activeHeadgearName,
+				a_res.headgearStatus.activeHeadgearFormID,
+				HeadgearInterop::DhhStatusToString(HeadgearInterop::GetDhhStatus()),
+				a_res.candidateDynamicShapes.size(),
+				a_res.allShapeReports.size(),
+				a_res.skippedStaticCount,
+				a_res.skippedProxyCount);
+
+			if (a_res.headEllipsoid.valid) {
+				logs::info(
+					"  [HeadEllipsoid] src='{}' center=({:.2f}, {:.2f}, {:.2f}) radii=({:.2f}, {:.2f}, {:.2f})",
+					a_res.headEllipsoid.sourceName,
+					a_res.headEllipsoid.center.x,
+					a_res.headEllipsoid.center.y,
+					a_res.headEllipsoid.center.z,
+					a_res.headEllipsoid.radii.x,
+					a_res.headEllipsoid.radii.y,
+					a_res.headEllipsoid.radii.z);
+			}
+
+			std::array<Math::Vec3, HairDiscovery::SkeletonBoneCache::kBoneCount> bonePos{};
+			std::array<bool, HairDiscovery::SkeletonBoneCache::kBoneCount>       boneValid{};
+			a_res.bones.SampleHeadSpacePositions(bonePos, boneValid);
+
+			std::string boneSummary;
+			for (std::size_t i = 0; i < HairDiscovery::SkeletonBoneCache::kBoneCount; ++i) {
+				if (!boneValid[i]) {
+					continue;
+				}
+				if (!boneSummary.empty()) {
+					boneSummary += ", ";
+				}
+				const auto id = static_cast<HairDiscovery::CollisionBoneId>(i);
+				boneSummary += std::format(
+					"{}=({:.1f},{:.1f},{:.1f})",
+					HairDiscovery::CollisionBoneLabel(id),
+					bonePos[i].x,
+					bonePos[i].y,
+					bonePos[i].z);
+			}
+			logs::info("  [CollisionBones] {}", boneSummary.empty() ? "<none>" : boneSummary);
+
+			const auto& bs = a_res.bodySurface;
+			auto sampleGridR = [&](float a_zt, float a_thetaDeg) -> float {
+				if (!bs.torsoGrid.valid) {
+					return 0.0f;
+				}
+				constexpr std::size_t kRows = Physics::TorsoSurfaceGrid::kZRows;
+				constexpr std::size_t kCols = Physics::TorsoSurfaceGrid::kThetaCols;
+				const float           fz = (a_zt - Physics::TorsoSurfaceGrid::kZMin) / Physics::TorsoSurfaceGrid::kZStep;
+				const auto            row = static_cast<std::size_t>(std::clamp(std::lround(fz), 0L, static_cast<long>(kRows - 1)));
+				float                 u = (a_thetaDeg + 180.0f) * (static_cast<float>(kCols) / 360.0f);
+				u = u - std::floor(u / static_cast<float>(kCols)) * static_cast<float>(kCols);
+				const auto col = static_cast<std::size_t>(std::floor(u + 0.5f)) % kCols;
+				return bs.torsoGrid.radii[row * kCols + col];
+			};
+			auto sampleFwdOff = [&](float a_zt) -> float {
+				if (!bs.torsoGrid.valid) {
+					return 0.0f;
+				}
+				constexpr std::size_t kRows = Physics::TorsoSurfaceGrid::kZRows;
+				const float           fz = (a_zt - Physics::TorsoSurfaceGrid::kZMin) / Physics::TorsoSurfaceGrid::kZStep;
+				const auto            row = static_cast<std::size_t>(std::clamp(std::lround(fz), 0L, static_cast<long>(kRows - 1)));
+				return bs.torsoGrid.spineFwdOffset[row];
+			};
+			logs::info(
+				"  [BodySurface] valid={} armor={} shapes={} verts={} torsoSamples={} limbSamples={} | maxR={:.1f} z=[{:.1f}..{:.1f}] | fwdOff=({:.1f}/{:.1f}/{:.1f}/{:.1f}) frontR=({:.1f}/{:.1f}/{:.1f}/{:.1f}) backR=({:.1f}/{:.1f}/{:.1f}/{:.1f}) | neckR={:.1f} shldR=({:.1f}/{:.1f} dz={:.1f}/{:.1f}) pauldR=({:.1f}/{:.1f}) armR=({:.1f}/{:.1f}) foreR=({:.1f}/{:.1f}) breastR=({:.1f}/{:.1f})",
+				bs.valid,
+				bs.hasEquippedBodyArmor,
+				bs.extractedShapes,
+				bs.extractedVerts,
+				bs.torsoSamples,
+				bs.limbSamples,
+				bs.torsoGrid.maxRadius,
+				bs.torsoGrid.activeZMin,
+				bs.torsoGrid.activeZMax,
+				sampleFwdOff(-6.0f),
+				sampleFwdOff(-16.0f),
+				sampleFwdOff(-28.0f),
+				sampleFwdOff(-40.0f),
+				sampleGridR(-6.0f, 90.0f),
+				sampleGridR(-16.0f, 90.0f),
+				sampleGridR(-28.0f, 90.0f),
+				sampleGridR(-40.0f, 90.0f),
+				sampleGridR(-6.0f, -90.0f),
+				sampleGridR(-16.0f, -90.0f),
+				sampleGridR(-28.0f, -90.0f),
+				sampleGridR(-40.0f, -90.0f),
+				bs.neck.valid ? bs.neck.radius : 0.0f,
+				bs.lShoulder.valid ? bs.lShoulder.radius : 0.0f,
+				bs.rShoulder.valid ? bs.rShoulder.radius : 0.0f,
+				bs.lShoulder.valid ? bs.lShoulder.upOffset : 0.0f,
+				bs.rShoulder.valid ? bs.rShoulder.upOffset : 0.0f,
+				bs.lPauldron.valid ? bs.lPauldron.radius : 0.0f,
+				bs.rPauldron.valid ? bs.rPauldron.radius : 0.0f,
+				bs.lUpperArm.valid ? bs.lUpperArm.radius : 0.0f,
+				bs.rUpperArm.valid ? bs.rUpperArm.radius : 0.0f,
+				bs.lForearm.valid ? bs.lForearm.radius : 0.0f,
+				bs.rForearm.valid ? bs.rForearm.radius : 0.0f,
+				bs.lBreast.valid ? bs.lBreast.radius : 0.0f,
+				bs.rBreast.valid ? bs.rBreast.radius : 0.0f);
+
+			{
+				constexpr auto kNeck = static_cast<std::size_t>(HairDiscovery::CollisionBoneId::kNeck);
+				constexpr auto kSpine2 = static_cast<std::size_t>(HairDiscovery::CollisionBoneId::kSpine2);
+				const auto     frame = ColliderRig::ResolveBindHeadFrame(bonePos, boneValid, &bs);
+				const auto     restNeck = RestFrame::TorsoLocalToHead(frame, {});
+				std::string    liveLean = "n/a";
+				if (boneValid[kNeck] && boneValid[kSpine2]) {
+					const Math::Vec3 up = (bonePos[kNeck] - bonePos[kSpine2]).Normalized();
+					liveLean = std::format("{:.1f}", std::atan2(up.y, up.z) * 57.29578f);
+				}
+				logs::info(
+					"  [RestFrame] source={} | restLean={:.1f}deg liveLean={}deg | restNeck=({:.1f},{:.1f},{:.1f})",
+					frame.fromSkin ? bs.bindHeadSource : std::string("canonical"),
+					RestFrame::TorsoLeanDeg(frame),
+					liveLean,
+					restNeck.x,
+					restNeck.y,
+					restNeck.z);
+			}
+
+			for (const auto& s : a_res.allShapeReports) {
+				std::string nonHeadStr;
+				for (std::size_t i = 0; i < s.nonHeadBoneNames.size(); ++i) {
+					if (i > 0) {
+						nonHeadStr += ",";
+					}
+					nonHeadStr += s.nonHeadBoneNames[i];
+				}
+				logs::info(
+					"  [Shape] '{}' status={} | verts={} tris={} rawIdx={} triList={} | bones={} ({}{}) | weights={} | headAABB=({:.1f},{:.1f},{:.1f})..({:.1f},{:.1f},{:.1f}) | roughHang={:.1f} | hairline={}",
+					s.shapeName,
+					HairDiscovery::SkipReasonToString(s.skipReason),
+					s.vertexCount,
+					s.triangleCount,
+					s.hasRawIndexData,
+					s.hasTriList,
+					s.boneCount,
+					s.isMultiBone ? "multiBone:" : "pureHead",
+					s.isMultiBone ? nonHeadStr : "",
+					HairDiscovery::WeightSourceToString(s.weightSource),
+					s.headSpaceAABB.IsValid() ? s.headSpaceAABB.min.x : 0.0f,
+					s.headSpaceAABB.IsValid() ? s.headSpaceAABB.min.y : 0.0f,
+					s.headSpaceAABB.IsValid() ? s.headSpaceAABB.min.z : 0.0f,
+					s.headSpaceAABB.IsValid() ? s.headSpaceAABB.max.x : 0.0f,
+					s.headSpaceAABB.IsValid() ? s.headSpaceAABB.max.y : 0.0f,
+					s.headSpaceAABB.IsValid() ? s.headSpaceAABB.max.z : 0.0f,
+					s.roughHangDepth,
+					s.isLikelyHairlineCompanion);
+			}
+		}
+
+		void CleanupActorState(RE::FormID a_actorID, const char* a_reason)
+		{
+			if (a_actorID == 0) {
+				return;
+			}
+			bool removed = false;
+			{
+				std::scoped_lock lock(g_trackerMutex);
+				removed = g_trackedActors.erase(a_actorID) > 0;
+			}
+			MeshUpdater::CleanupActor(a_actorID);
+			HeadgearInterop::SendInteropRelease(a_actorID, nullptr);
+			HeadgearInterop::CleanupActor(a_actorID);
+
+			if (removed && Settings::IsDebugLogging()) {
+				logs::info("[Cleanup:{}] Released actor 0x{:08X}", a_reason, a_actorID);
+			}
+		}
+
+		void CleanupAllNPCs(RE::FormID a_playerFormID)
+		{
+			std::vector<RE::FormID> npcIDs;
+			{
+				std::scoped_lock lock(g_trackerMutex);
+				for (const auto& [id, _] : g_trackedActors) {
+					if (id != a_playerFormID) {
+						npcIDs.push_back(id);
+					}
+				}
+				for (const auto id : npcIDs) {
+					g_trackedActors.erase(id);
+				}
+			}
+			for (const auto id : npcIDs) {
+				HeadgearInterop::CleanupActor(id);
+			}
+			MeshUpdater::CleanupAllNPCs(a_playerFormID);
+		}
+
+		void DisableAllOnMainThread()
+		{
+			ClearNPCQueue();
+			std::vector<RE::FormID> trackedIDs;
+			{
+				std::scoped_lock lock(g_trackerMutex);
+				trackedIDs.reserve(g_trackedActors.size());
+				for (const auto& [id, _] : g_trackedActors) {
+					trackedIDs.push_back(id);
+				}
+				g_trackedActors.clear();
+			}
+			MeshUpdater::ClearAllBackups();
+			for (const auto id : trackedIDs) {
+				HeadgearInterop::SendInteropRelease(id, nullptr);
+			}
+			HeadgearInterop::ClearAll();
+		}
+
+		// -----------------------------------------------------------------------------------------
+		// Dynamic Helmet Hair companion mode (stock DHH, player only: DHP never writes NPC hair)
+		//
+		// DHH and DHP both write the hair's dynamicData. DHH captures its "originals" from whatever the hair
+		// holds when it first fits, writes its fit once, and re-applies it whenever the vertex it pushed
+		// furthest (its sentinel) moves. So DHP:
+		//   1. yields when the headgear changes: writes its own rest pose back first (so DHH fits the real
+		//      hair) and stops writing;
+		//   2. waits until DHH's write has settled, then adopts what DHH left as its rest pose, holding the
+		//      vertices DHH placed (and DHH's sentinel exactly) and simulating everything else;
+		//   3. never overwrites a write it did not make: an unknown change starts a new hand-off.
+		// -----------------------------------------------------------------------------------------
+		constexpr double               kYieldMinWaitDhhChange = 0.60;
+		constexpr double               kYieldMinWaitForeign = 0.30;
+		constexpr double               kYieldSettleSeconds = 0.25;
+		constexpr double               kYieldWaitForFitSeconds = 3.0;
+		constexpr double               kYieldHardCapSeconds = 12.0;
+		constexpr std::size_t          kReapplyEscalateCount = 3;
+		constexpr std::uint32_t        kIdleRewritesBeforeTolerate = 2;
+		constexpr double               kReapplyWindowSeconds = 2.0;
+		constexpr std::uint32_t        kMaxPinEscalation = 4;
+		constexpr std::array<float, 4> kEscalationSlack{ 0.05f, 0.6f, 1.5f, 3.0f };
+
+		struct CompanionState
+		{
+			bool                           enabled{ false };
+			bool                           yielding{ false };
+			double                         yieldFirstStart{ 0.0 };
+			double                         minWait{ kYieldMinWaitDhhChange };
+			double                         waitForFit{ 0.0 };
+			DhhCompat::Core::SettleTracker settle;
+			std::uint64_t                  yieldStartHash{ 0 };
+			bool                           changedDuringYield{ false };
+			std::string                    yieldReason;
+			bool                           hasAdopted{ false };
+			std::uint64_t                  adoptedSignature{ 0 };
+			DhhCompat::DhhState            adoptedState{ DhhCompat::DhhState::kNotHandled };
+			std::uint32_t                  escalation{ 0 };
+			std::deque<double>             reapplyTimes;
+			std::uint64_t                  quickSignature{ 0 };
+			std::uint32_t                  idleRewrites{ 0 };  // HairRewritten hand-offs in a row DHH did nothing in
+			bool                           toleratingForeign{ false };
+			DhhCompanionDiag               diag;
+		};
+
+		struct CompanionFitStats
+		{
+			std::uint32_t shapes{ 0 };
+			std::uint32_t verts{ 0 };
+			std::uint32_t pinned{ 0 };
+			std::uint32_t dhhPlaced{ 0 };
+			bool          allTrusted{ true };
+			bool          needYield{ false };
+		};
+
+		std::mutex        g_companionMutex;
+		CompanionState    g_companion;
+		std::atomic<bool> g_companionWritesBlocked{ false };
+		std::atomic<bool> g_companionAdopting{ false };
+
+		void InspectActorNow(RE::Actor* a_actor, const char* a_reason);
+		void SchedulePlayerRefresh(const char* a_reason, bool a_clearAll);
+
+		double NowSeconds() noexcept
+		{
+			return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		}
+
+		bool IsCompanionEnabled() noexcept
+		{
+			return Settings::IsEnabled() && HeadgearInterop::IsDhhCompanionMode();
+		}
+
+		// Cheap per-frame change detector for the head slots DHH watches (worn item, displayed addon, its 3D).
+		std::uint64_t ComputeQuickHeadSignature(RE::Actor* a_actor)
+		{
+			std::uint64_t hash = 0xcbf29ce484222325ULL;
+			const auto&   biped = a_actor ? a_actor->GetBiped(false) : nullptr;
+			if (!biped) {
+				return hash;
+			}
+			auto mix = [&](std::uint64_t a_val) {
+				hash ^= a_val;
+				hash *= 0x100000001b3ULL;
+			};
+			constexpr std::array<std::uint32_t, 4> kSlots{
+				RE::BIPED_OBJECTS::kHead,
+				RE::BIPED_OBJECTS::kHair,
+				RE::BIPED_OBJECTS::kLongHair,
+				RE::BIPED_OBJECTS::kCirclet
+			};
+			for (const auto slot : kSlots) {
+				const auto& obj = biped->objects[slot];
+				auto*       clone = obj.partClone.get();
+				mix(reinterpret_cast<std::uintptr_t>(obj.item));
+				mix(reinterpret_cast<std::uintptr_t>(obj.addon));
+				mix(reinterpret_cast<std::uintptr_t>(clone));
+				mix((clone && !clone->GetAppCulled()) ? 1u : 0u);
+			}
+			return hash;
+		}
+
+		void CompanionResetLocked(CompanionState& a_c)
+		{
+			const bool enabled = a_c.enabled;
+			auto       diag = a_c.diag;
+			a_c = CompanionState{};
+			a_c.enabled = enabled;
+			a_c.diag.active = enabled;
+			a_c.diag.phase = enabled ? "Following Dynamic Helmet Hair" : "Off";
+			a_c.diag.handoffs = diag.handoffs;
+			a_c.diag.foreignWrites = diag.foreignWrites;
+			a_c.diag.dhhReapplies = diag.dhhReapplies;
+		}
+
+		// Hands the hair to DHH: stops every DHP write (and optionally puts DHP's rest pose back first so DHH
+		// captures the real hair), then waits for DHH's write to settle.
+		void CompanionBeginYield(RE::FormID a_playerID, const char* a_reason, bool a_restorePristine, double a_minWait, double a_waitForFit)
+		{
+			bool alreadyYielding = false;
+			{
+				std::scoped_lock lock(g_companionMutex);
+				if (!g_companion.enabled) {
+					return;
+				}
+				alreadyYielding = g_companion.yielding;
+			}
+
+			g_companionWritesBlocked.store(true, std::memory_order_release);
+			MeshUpdater::SetWriteSuspended(a_playerID, true);
+			if (a_restorePristine && !alreadyYielding) {
+				MeshUpdater::RestoreActorHair(a_playerID);  // confirmed rest poses only
+			}
+			const std::uint64_t hash = MeshUpdater::HashActorShapes(a_playerID);
+			const double        now = NowSeconds();
+
+			std::scoped_lock lock(g_companionMutex);
+			auto&            c = g_companion;
+			if (!c.yielding) {
+				c.yielding = true;
+				c.yieldFirstStart = now;
+				c.changedDuringYield = false;
+				c.yieldStartHash = hash;
+				c.minWait = a_minWait;
+				c.waitForFit = a_waitForFit;
+			} else {
+				c.minWait = (std::max)(c.minWait, a_minWait);
+				c.waitForFit = (std::max)(c.waitForFit, a_waitForFit);
+			}
+			c.settle.Begin(now);
+			c.yieldReason = a_reason ? a_reason : "?";
+			c.diag.phase = "Waiting for Dynamic Helmet Hair";
+			++c.diag.handoffs;
+			if (Settings::IsDebugLogging() || !alreadyYielding) {
+				logs::info(
+					"[DhhCompanion] Yielding hair to Dynamic Helmet Hair ({}; restore={}, waitForFit={:.1f}s)",
+					c.yieldReason,
+					a_restorePristine && !alreadyYielding,
+					c.waitForFit);
+			}
+		}
+
+		Physics::EllipsoidCollider MakeHelmetShell(const DhhCompat::Core::Aabb& a_aabb)
+		{
+			Physics::EllipsoidCollider shell;
+			if (!a_aabb.IsValid()) {
+				return shell;
+			}
+			shell.valid = true;
+			shell.center = a_aabb.Centroid();
+			shell.radii = {
+				(std::max)((a_aabb.max.x - a_aabb.min.x) * 0.5f, 1.0f),
+				(std::max)((a_aabb.max.y - a_aabb.min.y) * 0.5f, 1.0f),
+				(std::max)((a_aabb.max.z - a_aabb.min.z) * 0.5f, 1.0f)
+			};
+			return shell;
+		}
+
+		// Adopts DHH's fitted pose as the simulation rest pose of every simulated shape of the actor.
+		CompanionFitStats CompanionApplyFit(
+			RE::FormID                       a_actorID,
+			const DhhCompat::FitContext&     a_fit,
+			std::vector<SimulatedHairGroup>& a_groups,
+			const Physics::ColliderSet&      a_restColliders,
+			bool                             a_preferStoredFit,
+			std::uint32_t                    a_escalation)
+		{
+			CompanionFitStats stats;
+			const auto        settings = DhhCompat::GetSettings();
+			auto              params = DhhCompat::Core::MakePinParams(settings, a_fit.origin, a_fit.hoodMode, false);
+			params.surfaceSlack = kEscalationSlack[(std::min)(static_cast<std::size_t>(a_escalation), kEscalationSlack.size() - 1)];
+			const bool                     pinAll = a_escalation >= kMaxPinEscalation;
+			const auto                     shell = MakeHelmetShell(a_fit.helmetAabb);
+			const std::vector<Math::Vec3>  noRest;
+
+			auto fitShape = [&](RE::BSDynamicTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset, Physics::HairPhysicsInstance* a_solver) {
+				MeshUpdater::CompanionShapeData sd;
+				if (!a_shape ||
+				    !MeshUpdater::GetCompanionShapeData(a_actorID, a_shape, a_preferStoredFit, sd) ||
+				    sd.vertexCount != a_asset.bindings.size()) {
+					return false;
+				}
+				if (a_preferStoredFit && !sd.fromStoredFit && sd.everWritten) {
+					// No stored fit and the buffer holds DHP's own frames: DHH's fit has to be re-read.
+					stats.needYield = true;
+					return false;
+				}
+				auto pins = DhhCompat::Core::ComputeHeadgearPins(
+					a_fit.helmet,
+					a_fit.rim,
+					a_fit.helmetAabb,
+					params,
+					sd.pristineTrusted ? sd.pristineHead : noRest,
+					sd.fittedHead);
+				if (pinAll) {
+					std::fill(pins.pins.begin(), pins.pins.end(), 1.0f);
+					pins.fullyPinnedVerts = sd.vertexCount;
+				}
+				if (!MeshUpdater::SetInteropOverride(a_actorID, a_shape, sd.fittedHead, sd.fittedSkin, pins.pins, a_fit.hoodMode)) {
+					return false;
+				}
+				if (a_solver) {
+					const auto hg = Physics::BuildHeadgearOverrideFromPose(
+						a_asset,
+						sd.pristineHead,
+						sd.fittedHead,
+						pins.pins,
+						a_fit.hoodMode,
+						shell.valid,
+						shell,
+						pins.rimMinZ);
+					a_solver->SetHeadgearOverride(hg, a_restColliders);
+				}
+				++stats.shapes;
+				stats.verts += sd.vertexCount;
+				stats.pinned += pins.fullyPinnedVerts;
+				stats.dhhPlaced += pins.dhhPlacedVerts;
+				stats.allTrusted = stats.allTrusted && sd.pristineTrusted;
+				return true;
+			};
+
+			for (auto& grp : a_groups) {
+				if (!grp.primaryShape || !grp.primaryAsset) {
+					continue;
+				}
+				if (!fitShape(grp.primaryShape.get(), *grp.primaryAsset, &grp.solver)) {
+					grp.solver.ClearHeadgearOverride(a_restColliders);
+					continue;
+				}
+				for (const auto& comp : grp.companions) {
+					if (comp.shape && comp.asset) {
+						(void)fitShape(comp.shape.get(), *comp.asset, nullptr);
+					}
+				}
+			}
+			return stats;
+		}
+
+		// Takes the hair back once DHH has settled.
+		void CompanionAdopt(RE::PlayerCharacter* a_player)
+		{
+			const RE::FormID playerID = a_player->GetFormID();
+			const auto       view = DhhCompat::EvaluateActor(a_player);
+			const bool       fitted = (view.state == DhhCompat::DhhState::kFitted);
+			const auto       resolve = MeshUpdater::ResolvePristineAfterYield(playerID, fitted);
+
+			std::string reason;
+			bool        changed = false;
+			double      waited = 0.0;
+			bool        tolerate = false;
+			bool        tolerateChanged = false;
+			{
+				std::scoped_lock lock(g_companionMutex);
+				auto&            c = g_companion;
+				reason = c.yieldReason;
+				changed = c.changedDuringYield;
+				waited = NowSeconds() - c.yieldFirstStart;
+				c.yielding = false;
+				// The hair was rewritten, yet DHH's decision is the same and nothing changed while DHP waited:
+				// that writer is not DHH. Hand-offs to it would only repeat, so its writes are overwritten until
+				// DHH's decision changes.
+				const bool sameDecision = c.hasAdopted && c.adoptedSignature == view.signature;
+				if (!sameDecision) {
+					c.idleRewrites = 0;
+				} else if (reason == "HairRewritten" && !changed) {
+					++c.idleRewrites;
+				}
+				tolerate = c.idleRewrites >= kIdleRewritesBeforeTolerate;
+				tolerateChanged = (tolerate != c.toleratingForeign);
+				c.toleratingForeign = tolerate;
+				if (!c.hasAdopted || c.adoptedSignature != view.signature) {
+					c.escalation = 0;
+					c.reapplyTimes.clear();
+				}
+				c.hasAdopted = true;
+				c.adoptedSignature = view.signature;
+				c.adoptedState = view.state;
+				c.diag.dhhState = DhhCompat::StateToString(view.state);
+			}
+
+			if (tolerateChanged) {
+				MeshUpdater::SetForeignWritesTolerated(playerID, tolerate);
+				if (tolerate) {
+					logs::info(
+						"[DhhCompanion] The hair keeps being rewritten while Dynamic Helmet Hair's decision is unchanged; "
+						"overwriting those writes until DHH's decision changes");
+				}
+			}
+
+			g_companionAdopting.store(true, std::memory_order_release);
+			InspectActorNow(a_player, "DHH:HandBack");
+			g_companionAdopting.store(false, std::memory_order_release);
+
+			bool reYield = false;
+			{
+				std::scoped_lock lock(g_companionMutex);
+				reYield = g_companion.yielding;
+			}
+			if (!reYield) {
+				MeshUpdater::ResetBaselines(playerID);
+				MeshUpdater::SetWriteSuspended(playerID, false);
+				g_companionWritesBlocked.store(false, std::memory_order_release);
+			}
+
+			logs::info(
+				"[DhhCompanion] Took hair back after {:.2f}s ({}): DHH={} headgear='{}' changed={} | rest pose: {} recaptured, {} confirmed, {} unconfirmed{}",
+				waited,
+				reason,
+				DhhCompat::StateToString(view.state),
+				view.activeHeadgear ? view.activeHeadgear->GetName() : "<none>",
+				changed,
+				resolve.recaptured,
+				resolve.upgraded,
+				resolve.untrusted,
+				reYield ? " | waiting again" : "");
+		}
+
+		// Before the game's player update (and so before DHH's own per-frame check): catch a head-slot change
+		// early enough to put DHP's rest pose back before DHH captures its originals.
+		void CompanionPreUpdate(RE::PlayerCharacter* a_player)
+		{
+			if (!a_player) {
+				return;
+			}
+			bool enabled = false;
+			{
+				std::scoped_lock lock(g_companionMutex);
+				enabled = g_companion.enabled;
+			}
+			if (!enabled) {
+				return;
+			}
+
+			const std::uint64_t quick = ComputeQuickHeadSignature(a_player);
+			bool                quickChanged = false;
+			{
+				std::scoped_lock lock(g_companionMutex);
+				quickChanged = (quick != g_companion.quickSignature);
+				g_companion.quickSignature = quick;
+			}
+			if (!quickChanged) {
+				return;
+			}
+
+			const auto view = DhhCompat::EvaluateActor(a_player);
+			bool       differs = false;
+			bool       yielding = false;
+			{
+				std::scoped_lock lock(g_companionMutex);
+				differs = !g_companion.hasAdopted || view.signature != g_companion.adoptedSignature;
+				yielding = g_companion.yielding;
+			}
+			if (differs && view.state != DhhCompat::DhhState::kNotHandled) {
+				CompanionBeginYield(
+					a_player->GetFormID(),
+					"HeadSlot3DChanged",
+					!yielding,
+					kYieldMinWaitDhhChange,
+					view.state == DhhCompat::DhhState::kFitted ? kYieldWaitForFitSeconds : 0.0);
+			}
+		}
+
+		// After the game's (and DHH's) player update, before DHP simulates.
+		void CompanionPostUpdate(RE::PlayerCharacter* a_player)
+		{
+			if (!a_player) {
+				return;
+			}
+			const RE::FormID playerID = a_player->GetFormID();
+			const bool       enabled = IsCompanionEnabled();
+
+			bool wasEnabled = false;
+			{
+				std::scoped_lock lock(g_companionMutex);
+				wasEnabled = g_companion.enabled;
+				if (wasEnabled != enabled) {
+					g_companion.enabled = enabled;
+					CompanionResetLocked(g_companion);
+				}
+			}
+			if (wasEnabled != enabled) {
+				MeshUpdater::SetCompanionMode(playerID, enabled);
+				MeshUpdater::SetWriteSuspended(playerID, false);
+				g_companionWritesBlocked.store(false, std::memory_order_release);
+				logs::info("[DhhCompanion] Companion mode {}", enabled ? "on (stock Dynamic Helmet Hair)" : "off");
+				SchedulePlayerRefresh(enabled ? "DHH:CompanionOn" : "DHH:CompanionOff", false);
+				return;
+			}
+			if (!enabled) {
+				return;
+			}
+
+			const std::uint64_t frame = g_frameCounter.load(std::memory_order_relaxed);
+			const double        now = NowSeconds();
+
+			if ((frame % 60u) == 0u && DhhCompat::ReloadMcmIfChanged()) {
+				SchedulePlayerRefresh("DHH:SettingsChanged", false);
+			}
+
+			// 1. Someone rewrote the hair (normally DHH re-fitting): hand over again.
+			if (MeshUpdater::ConsumeForeignWrite(playerID)) {
+				{
+					std::scoped_lock lock(g_companionMutex);
+					++g_companion.diag.foreignWrites;
+				}
+				CompanionBeginYield(playerID, "HairRewritten", false, kYieldMinWaitForeign, 0.0);
+			}
+
+			// 2. DHH keeps re-applying its fit: its sentinel is not held. Tighten the pins.
+			if (const auto reapplies = MeshUpdater::ConsumeDhhReapplies(playerID); reapplies > 0) {
+				bool          escalate = false;
+				std::uint32_t level = 0;
+				{
+					std::scoped_lock lock(g_companionMutex);
+					auto&            c = g_companion;
+					c.diag.dhhReapplies += reapplies;
+					for (std::uint32_t i = 0; i < reapplies; ++i) {
+						c.reapplyTimes.push_back(now);
+					}
+					while (!c.reapplyTimes.empty() && (now - c.reapplyTimes.front()) > kReapplyWindowSeconds) {
+						c.reapplyTimes.pop_front();
+					}
+					if (!c.yielding && c.hasAdopted && c.adoptedState == DhhCompat::DhhState::kFitted &&
+					    c.reapplyTimes.size() >= kReapplyEscalateCount && c.escalation < kMaxPinEscalation) {
+						++c.escalation;
+						c.reapplyTimes.clear();
+						c.diag.pinEscalation = c.escalation;
+						level = c.escalation;
+						escalate = true;
+					}
+				}
+				if (escalate) {
+					logs::info(
+						"[DhhCompanion] Dynamic Helmet Hair keeps re-applying its fit; holding more hair (level {}/{})",
+						level,
+						kMaxPinEscalation);
+					InspectActorNow(a_player, "DHH:HoldMoreHair");
+				}
+			}
+
+			// 3. DHH's decision for the player changed (polled; equip events and head-slot 3D changes are caught earlier).
+			if ((frame % 15u) == 0u) {
+				const auto view = DhhCompat::EvaluateActor(a_player);
+				bool       startYield = false;
+				bool       adoptNow = false;
+				{
+					std::scoped_lock lock(g_companionMutex);
+					auto&            c = g_companion;
+					c.diag.dhhState = DhhCompat::StateToString(view.state);
+					if (!c.yielding && (!c.hasAdopted || view.signature != c.adoptedSignature)) {
+						if (!c.hasAdopted && view.state != DhhCompat::DhhState::kFitted) {
+							// Nothing for DHH to fit: follow it right away.
+							c.hasAdopted = true;
+							c.adoptedSignature = view.signature;
+							c.adoptedState = view.state;
+							adoptNow = true;
+						} else {
+							startYield = true;
+						}
+					}
+				}
+				if (startYield) {
+					CompanionBeginYield(
+						playerID,
+						"DhhStateChanged",
+						false,
+						kYieldMinWaitDhhChange,
+						view.state == DhhCompat::DhhState::kFitted ? kYieldWaitForFitSeconds : 0.0);
+				} else if (adoptNow) {
+					SchedulePlayerRefresh("DHH:Initial", false);
+				}
+			}
+
+			// 4. Waiting for DHH: take the hair back once its writes have settled.
+			bool ready = false;
+			bool yieldingNow = false;
+			{
+				std::scoped_lock lock(g_companionMutex);
+				yieldingNow = g_companion.yielding;
+			}
+			if (yieldingNow) {
+				const std::uint64_t hash = MeshUpdater::HashActorShapes(playerID);
+				std::scoped_lock    lock(g_companionMutex);
+				auto&               c = g_companion;
+				if (c.yielding) {
+					c.settle.Observe(now, hash);
+					if (hash != c.yieldStartHash) {
+						c.changedDuringYield = true;
+					}
+					const double elapsed = c.settle.Elapsed(now);
+					const bool   settled = c.settle.Ready(now, c.minWait, kYieldSettleSeconds);
+					const bool   fitWaitOver = (c.waitForFit <= 0.0) || c.changedDuringYield || elapsed >= c.waitForFit;
+					const bool   hardCap = (now - c.yieldFirstStart) >= kYieldHardCapSeconds;
+					ready = (settled && fitWaitOver) || hardCap;
+				}
+			}
+			if (ready) {
+				CompanionAdopt(a_player);
+			}
+		}
+
+		// Forgets any hand-off in progress (load, new game, mod disabled). Companion mode itself is re-evaluated
+		// every frame.
+		void CompanionReset(bool a_disable)
+		{
+			{
+				std::scoped_lock lock(g_companionMutex);
+				if (a_disable) {
+					g_companion.enabled = false;
+				}
+				CompanionResetLocked(g_companion);
+			}
+			if (a_disable) {
+				MeshUpdater::SetCompanionMode(0x14, false);
+			}
+			MeshUpdater::SetForeignWritesTolerated(0x14, false);
+			MeshUpdater::SetWriteSuspended(0x14, false);
+			g_companionWritesBlocked.store(false, std::memory_order_release);
+		}
+
+		void InspectActorNow(RE::Actor* a_actor, const char* a_reason)
+		{
+			if (!Settings::IsEnabled()) {
+				DisableAllOnMainThread();
+				CompanionReset(true);
+				return;
+			}
+			if (!a_actor) {
+				return;
+			}
+
+			const RE::FormID actorID = a_actor->GetFormID();
+			const bool       isPlayer = a_actor->IsPlayerRef();
+
+			if (!a_actor->Get3D(false) || !a_actor->GetFaceNodeSkinned()) {
+				if (!isPlayer) {
+					CleanupActorState(actorID, "InspectActorNow:No3D");
+				}
+				return;
+			}
+
+			if (!isPlayer) {
+				std::scoped_lock lock(g_trackerMutex);
+				const bool       alreadyTracked = g_trackedActors.contains(actorID);
+				const auto       maxActors = static_cast<std::size_t>((std::max)(1, Settings::GetMaxSimulatedActors()));
+				if (!alreadyTracked && g_trackedActors.size() >= maxActors) {
+					return;
+				}
+			}
+
+			auto res = HairDiscovery::InspectActor(a_actor);
+
+			// Companion mode: DHH can only fit with helmet triangles. Without them it leaves the hair alone (or,
+			// for a hood with iHoodHairMode=0, hides it), exactly like DHH's own solver outcome.
+			const bool            companion = isPlayer && res.headgearStatus.dhhCompanion && IsCompanionEnabled();
+			DhhCompat::FitContext dhhFit;
+			if (companion && res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kDhhFitted) {
+				dhhFit = DhhCompat::BuildFitContext(a_actor, res.faceNode, res.headgearStatus.dhhView);
+				if (dhhFit.degradedToHidden) {
+					res.headgearStatus.policy = HeadgearInterop::HeadgearPolicy::kHiddenUnderHeadgear;
+				} else if (!dhhFit.hasGeometry) {
+					res.headgearStatus.policy = HeadgearInterop::HeadgearPolicy::kNormal;
+				}
+			}
+			// A shape first seen while DHH fits it may already carry that fit. Under interop that happens when the
+			// hair is created with headgear on (RaceMenu hair change, load, 3D reset): DHH owns a new shape until it
+			// is claimed and fits it before the capture.
+			const bool interopActive = HeadgearInterop::GetDhhStatus() == HeadgearInterop::DhhStatus::kInteropActive;
+			const bool trustCaptures =
+				!(companion && res.headgearStatus.dhhView.state == DhhCompat::DhhState::kFitted) &&
+				!(isPlayer && interopActive && res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kInteropFitted);
+
+			// Headgear is off now: a rest pose captured under the fit would keep the hair helmet-shaped. Rebuild the
+			// hair 3D (as RaceMenu does) so the next pass captures the untouched mesh. Nothing is written back.
+			if (isPlayer && interopActive && !companion &&
+			    res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kNormal &&
+			    !g_raceSexMenuOpen.load(std::memory_order_acquire) &&
+			    MeshUpdater::HasUnconfirmedCaptures(actorID)) {
+				const auto now = std::chrono::steady_clock::now();
+				if (now - g_lastUnconfirmedRebuild > std::chrono::seconds(3)) {
+					g_lastUnconfirmedRebuild = now;
+					const std::size_t dropped = MeshUpdater::DropUnconfirmedCaptures(actorID);
+					logs::info(
+						"[MeshUpdater] Player hair captured under a Dynamic Helmet Hair fit ({} shape(s)); headgear is off, rebuilding hair 3D to re-read its rest pose",
+						dropped);
+					a_actor->DoReset3D(false);
+					return;
+				}
+			}
+			bool       newUnconfirmedCapture = false;
+			const char* companionYieldReason = nullptr;
+
+			const bool canManageHair =
+				(res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kNormal ||
+				 res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kInteropFitted ||
+				 res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kDhhFitted);
+
+			std::vector<RE::BSDynamicTriShape*> liveShapes;
+			std::unordered_map<const RE::BSDynamicTriShape*, std::shared_ptr<const Analysis::AnalyzedHairAsset>> analyzedMap;
+			std::vector<SimulatedHairGroup> newSimGroups;
+			struct ShapeAnalysisLog
+			{
+				std::string                                     shapeName;
+				std::uint32_t                                   nonHeadWeightedVerts{ 0 };
+				bool                                            cacheHit{ false };
+				std::shared_ptr<const Analysis::AnalyzedHairAsset> asset;
+			};
+			std::vector<ShapeAnalysisLog> analysisLogs;
+
+			if (canManageHair) {
+				liveShapes.reserve(res.candidateDynamicShapes.size());
+				for (const auto& s : res.candidateDynamicShapes) {
+					if (s.shape) {
+						liveShapes.push_back(s.shape);
+						bool created = false;
+						MeshUpdater::CaptureBackup(actorID, res.faceNode, s.shape, s.skinToHeadBone, trustCaptures, &created);
+						if (created && !trustCaptures) {
+							newUnconfirmedCapture = true;
+						}
+					}
+				}
+				MeshUpdater::PruneActorShapes(actorID, liveShapes);
+
+				Analysis::AnalyzerConfig cfg;
+				cfg.minHangLength = Settings::GetMinHangLength();
+				cfg.enableShortHair = Settings::IsEnableShortHair();
+				cfg.shortHairThreshold = Settings::GetShortHairThreshold();
+
+				auto makeInput = [&](const HairDiscovery::HairShapeReport& a_s) {
+					Analysis::HairMeshInput in;
+					in.shapeName = a_s.shapeName;
+					in.headVerts = a_s.headVerts;
+					in.triIndices = a_s.triIndices;
+					in.hasHeadEllipsoid = res.headEllipsoid.valid;
+					in.headCenter = res.headEllipsoid.center;
+					in.headRadii = res.headEllipsoid.radii;
+					return in;
+				};
+
+				bool actorHasNativeSmp = false;
+				for (const auto& rep : res.allShapeReports) {
+					if (rep.skipReason == HairDiscovery::SkipReason::kAlreadySmpBones ||
+					    rep.skipReason == HairDiscovery::SkipReason::kAlreadySmpExtraData) {
+						actorHasNativeSmp = true;
+						break;
+					}
+				}
+
+				std::vector<const RE::BSDynamicTriShape*> skippedShapes;
+
+				// Pass 1: Non-hairline shapes
+				for (const auto& s : res.candidateDynamicShapes) {
+					if (!s.shape || s.isLikelyHairlineCompanion) {
+						continue;
+					}
+					bool cacheHit = false;
+					auto asset = g_analysisCache.GetOrAnalyze(makeInput(s), cfg, &cacheHit);
+					analyzedMap.emplace(s.shape, asset);
+					if (asset && asset->regime != Analysis::HairRegime::kRigidSkip && !asset->chains.empty()) {
+						SimulatedHairGroup grp;
+						grp.primaryShape.reset(s.shape);
+						grp.primaryAsset = asset;
+						newSimGroups.push_back(std::move(grp));
+					} else {
+						skippedShapes.push_back(s.shape);
+					}
+					analysisLogs.push_back({ s.shapeName, s.nonHeadWeightedVerts, cacheHit, asset });
+				}
+
+				// Pass 2: Hairline companions MUST inherit from a matched active primary shape (never standalone on SMP hairlines)
+				for (const auto& s : res.candidateDynamicShapes) {
+					if (!s.shape || !s.isLikelyHairlineCompanion) {
+						continue;
+					}
+					const auto input = makeInput(s);
+					bool       cacheHit = false;
+					std::shared_ptr<const Analysis::AnalyzedHairAsset> asset;
+					std::size_t                                        matchedGroupIdx = static_cast<std::size_t>(-1);
+					for (std::size_t gi = 0; gi < newSimGroups.size(); ++gi) {
+						asset = g_analysisCache.GetOrBindCompanion(input, *newSimGroups[gi].primaryAsset, cfg, &cacheHit);
+						if (asset) {
+							matchedGroupIdx = gi;
+							break;
+						}
+					}
+					if (asset && matchedGroupIdx < newSimGroups.size()) {
+						CompanionEntry ce;
+						ce.shape.reset(s.shape);
+						ce.asset = asset;
+						newSimGroups[matchedGroupIdx].companions.push_back(std::move(ce));
+					} else {
+						auto skipAsset = std::make_shared<Analysis::AnalyzedHairAsset>();
+						skipAsset->regime = Analysis::HairRegime::kRigidSkip;
+						skipAsset->summaryReason = actorHasNativeSmp
+						                               ? "companion hairline skipped (primary hair uses native SMP)"
+						                               : (!newSimGroups.empty()
+						                                      ? "scalp/non-matching hairline (kept rigid on head)"
+						                                      : "orphan companion hairline (no active primary hair)");
+						skipAsset->bindings.resize(s.vertexCount);
+						asset = skipAsset;
+						skippedShapes.push_back(s.shape);
+					}
+					analyzedMap.emplace(s.shape, asset);
+					analysisLogs.push_back({ s.shapeName, s.nonHeadWeightedVerts, cacheHit, asset });
+				}
+
+				const bool isInteropFitted = (res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kInteropFitted);
+				const bool isDhhFitted = companion && (res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kDhhFitted);
+				if (!isInteropFitted && !isDhhFitted) {
+					MeshUpdater::ClearInteropOverride(actorID);
+				}
+
+				if (isPlayer) {
+					const float                collisionMargin = Settings::GetCollisionMargin();
+					Math::Transform            headWorld{};
+					const Physics::ColliderSet restColliders = ColliderRig::BuildNeutralRestColliders(
+						res.headEllipsoid,
+						res.bones,
+						&headWorld,
+						&res.bodySurface);
+					MeshUpdater::CalibrateActorBodyRest(actorID, restColliders, true);
+					{
+						std::scoped_lock lock(g_trackerMutex);
+						const auto       prevIt = g_trackedActors.find(actorID);
+						const bool       bodySurfaceChanged =
+							(prevIt == g_trackedActors.end()) ||
+							(prevIt->second.bodySurface.valid != res.bodySurface.valid) ||
+							(prevIt->second.bodySurface.armorFingerprint != res.bodySurface.armorFingerprint) ||
+							(std::abs(prevIt->second.bodySurface.torsoGrid.maxRadius - res.bodySurface.torsoGrid.maxRadius) > 0.15f);
+
+						for (auto& grp : newSimGroups) {
+							bool reused = false;
+							if (prevIt != g_trackedActors.end()) {
+								for (auto& oldGrp : prevIt->second.simGroups) {
+									if (oldGrp.primaryShape.get() == grp.primaryShape.get() &&
+									    oldGrp.primaryAsset && grp.primaryAsset &&
+									    oldGrp.primaryAsset->cacheKey == grp.primaryAsset->cacheKey &&
+									    oldGrp.solver.IsInitialized()) {
+										grp.solver = std::move(oldGrp.solver);
+										if (bodySurfaceChanged) {
+											grp.solver.UpdateBodyColliders(restColliders, collisionMargin);
+										} else {
+											grp.solver.Wake();
+										}
+										reused = true;
+										break;
+									}
+								}
+							}
+							if (!reused) {
+								grp.solver.Initialize(*grp.primaryAsset, restColliders, headWorld, collisionMargin);
+							}
+						}
+					}
+
+					if (isInteropFitted) {
+						for (auto& grp : newSimGroups) {
+							HeadgearInterop::CachedInteropPose primaryPose;
+							const bool hasPrimaryPose =
+								HeadgearInterop::TryGetInteropPose(actorID, grp.primaryShape.get(), primaryPose) &&
+								primaryPose.vertexCount == grp.primaryAsset->bindings.size();
+
+							if (hasPrimaryPose) {
+								MeshUpdater::SetInteropOverride(
+									actorID,
+									grp.primaryShape.get(),
+									primaryPose.fittedHeadPositions,
+									primaryPose.fittedSkinPositions,
+									primaryPose.interiorPinWeights,
+									primaryPose.isHoodMode);
+
+								std::vector<Math::Vec3> origHeadVerts;
+								(void)MeshUpdater::TryGetRestHeadPositions(actorID, grp.primaryShape.get(), origHeadVerts);
+								const auto hgOverride = Physics::BuildHeadgearOverrideFromPose(
+									*grp.primaryAsset,
+									origHeadVerts,
+									primaryPose.fittedHeadPositions,
+									primaryPose.interiorPinWeights,
+									primaryPose.isHoodMode,
+									primaryPose.hasHelmetShell,
+									primaryPose.helmetShell,
+									primaryPose.helmetRimMinZ);
+								grp.solver.SetHeadgearOverride(hgOverride, restColliders);
+								HeadgearInterop::SendInteropClaim(actorID, grp.primaryShape.get(), primaryPose.vertexCount);
+
+								for (const auto& comp : grp.companions) {
+									if (!comp.shape || !comp.asset) {
+										continue;
+									}
+									HeadgearInterop::CachedInteropPose compPose;
+									const std::uint32_t                compVerts = static_cast<std::uint32_t>(comp.asset->bindings.size());
+									if (HeadgearInterop::TryGetInteropPose(actorID, comp.shape.get(), compPose) &&
+									    compPose.vertexCount == compVerts) {
+										MeshUpdater::SetInteropOverride(
+											actorID,
+											comp.shape.get(),
+											compPose.fittedHeadPositions,
+											compPose.fittedSkinPositions,
+											compPose.interiorPinWeights,
+											compPose.isHoodMode);
+										HeadgearInterop::SendInteropClaim(actorID, comp.shape.get(), compVerts);
+									} else if (compVerts == primaryPose.vertexCount) {
+										MeshUpdater::SetInteropOverride(
+											actorID,
+											comp.shape.get(),
+											primaryPose.fittedHeadPositions,
+											primaryPose.fittedSkinPositions,
+											primaryPose.interiorPinWeights,
+											primaryPose.isHoodMode);
+										HeadgearInterop::SendInteropClaim(actorID, comp.shape.get(), compVerts);
+									} else {
+										HeadgearInterop::SendInteropRelease(actorID, comp.shape.get());
+									}
+								}
+							} else {
+								grp.solver.ClearHeadgearOverride(restColliders);
+								HeadgearInterop::SendInteropRelease(actorID, grp.primaryShape.get());
+								for (const auto& comp : grp.companions) {
+									if (comp.shape) {
+										HeadgearInterop::SendInteropRelease(actorID, comp.shape.get());
+									}
+								}
+							}
+						}
+						for (const auto* sk : skippedShapes) {
+							HeadgearInterop::SendInteropRelease(actorID, sk);
+						}
+					} else if (isDhhFitted) {
+						bool          yieldingNow = false;
+						std::uint32_t escalation = 0;
+						{
+							std::scoped_lock lock(g_companionMutex);
+							yieldingNow = g_companion.yielding;
+							escalation = g_companion.escalation;
+						}
+						if (newUnconfirmedCapture) {
+							companionYieldReason = "NewHairUnderDhhFit";
+						} else if (!yieldingNow) {
+							// While DHP waits for DHH nothing is written; the fit is taken when it hands back.
+							const bool preferStored = !g_companionAdopting.load(std::memory_order_acquire);
+							const auto stats = CompanionApplyFit(actorID, dhhFit, newSimGroups, restColliders, preferStored, escalation);
+							if (stats.needYield) {
+								companionYieldReason = "DhhFitMissing";
+							}
+							std::scoped_lock lock(g_companionMutex);
+							auto&            d = g_companion.diag;
+							d.headgear = res.headgearStatus.activeHeadgearName;
+							d.hoodMode = dhhFit.hoodMode;
+							d.pristineTrusted = stats.allTrusted;
+							d.fitShapes = stats.shapes;
+							d.fitVerts = stats.verts;
+							d.pinnedVerts = stats.pinned;
+							d.dhhPlacedVerts = stats.dhhPlaced;
+							d.pinEscalation = escalation;
+							logs::info(
+								"[DhhCompanion] Following DHH fit of '{}' ({}, {} helmet tris, origin {}): {} shape(s), {}/{} verts held, {} placed by DHH, rest pose {}{}",
+								d.headgear,
+								dhhFit.hoodMode ? "Hood Mode" : "Open Helmet",
+								dhhFit.triangleCount,
+								dhhFit.originFromHead ? "from face mesh" : "from helmet bounds",
+								stats.shapes,
+								stats.pinned,
+								stats.verts,
+								stats.dhhPlaced,
+								stats.allTrusted ? "confirmed" : "unconfirmed (contact-only pins)",
+								escalation > 0 ? std::format(", hold level {}", escalation) : std::string{});
+						}
+					} else {
+						for (auto& grp : newSimGroups) {
+							grp.solver.ClearHeadgearOverride(restColliders);
+						}
+					}
+				}
+			} else {
+				MeshUpdater::ClearInteropOverride(actorID);
+				if (res.headgearStatus.policy != HeadgearInterop::HeadgearPolicy::kDeferredToLegacyDHH &&
+				    HeadgearInterop::GetDhhStatus() == HeadgearInterop::DhhStatus::kInteropActive) {
+					HeadgearInterop::SendInteropRelease(actorID, nullptr);
+				}
+				if (res.headgearStatus.policy != HeadgearInterop::HeadgearPolicy::kInteropFitted) {
+					MeshUpdater::RestoreActorHair(actorID);
+				}
+			}
+
+			if (!isPlayer && res.candidateDynamicShapes.empty()) {
+				CleanupActorState(actorID, "InspectActorNow:NoCandidates");
+			} else {
+				std::scoped_lock lock(g_trackerMutex);
+				auto&            rec = g_trackedActors[actorID];
+				rec.policy = res.headgearStatus.policy;
+				rec.bones = res.bones;
+				rec.headEllipsoid = res.headEllipsoid;
+				rec.bodySurface = res.bodySurface;
+				rec.candidateShapeCount = res.candidateDynamicShapes.size();
+				rec.analyzedShapes = std::move(analyzedMap);
+				rec.simGroups = std::move(newSimGroups);
+				rec.canManageHair = canManageHair;
+			}
+
+			if (isPlayer) {
+				std::scoped_lock lock(g_diagMutex);
+				g_playerDiagSnapshot.hasPlayerSnapshot = true;
+				g_playerDiagSnapshot.playerHeadgearPolicy = HeadgearInterop::PolicyToString(res.headgearStatus.policy);
+				g_playerDiagSnapshot.playerActiveHeadgear = res.headgearStatus.activeHeadgearName;
+				g_playerDiagSnapshot.hasHeadEllipsoid = res.headEllipsoid.valid;
+				g_playerDiagSnapshot.headCenter = res.headEllipsoid.center;
+				g_playerDiagSnapshot.headRadii = res.headEllipsoid.radii;
+				g_playerDiagSnapshot.playerShapes.clear();
+				g_playerDiagSnapshot.playerShapes.reserve(res.allShapeReports.size());
+
+				std::unordered_map<std::string, std::shared_ptr<const Analysis::AnalyzedHairAsset>> byName;
+				for (const auto& al : analysisLogs) {
+					byName.emplace(al.shapeName, al.asset);
+				}
+
+				for (const auto& s : res.allShapeReports) {
+					DiagnosticShapeInfo info;
+					info.name = s.shapeName;
+					info.vertexCount = s.vertexCount;
+					info.triangleCount = s.triangleCount;
+					info.isMultiBone = s.isMultiBone;
+					info.boneCount = s.boneCount;
+					info.nonHeadWeightedVerts = s.nonHeadWeightedVerts;
+					info.weightSource = HairDiscovery::WeightSourceToString(s.weightSource);
+					info.roughHangDepth = s.roughHangDepth;
+					info.isLikelyHairline = s.isLikelyHairlineCompanion;
+					info.skipReason = s.skipReason;
+					if (const auto it = byName.find(s.shapeName); it != byName.end() && it->second) {
+						const auto& a = it->second;
+						info.hasAnalysis = true;
+						info.regime = a->regime;
+						info.chainCount = static_cast<std::uint32_t>(a->chains.size());
+						std::uint32_t nodes = 0;
+						for (const auto& c : a->chains) {
+							nodes += static_cast<std::uint32_t>(c.restNodes.size());
+						}
+						info.nodeCount = nodes;
+						info.activeVertCount = static_cast<std::uint32_t>(a->activeVertexIndices.size());
+						info.tornEdgeCount = a->tornEdgeCount;
+						info.analysisTimeMs = a->analysisTimeMs;
+						info.analysisSummary = a->summaryReason;
+					}
+					g_playerDiagSnapshot.playerShapes.push_back(std::move(info));
+				}
+			}
+
+			LogInspectionResult(res, a_reason);
+			if (res.isPlayer || Settings::IsDebugLogging()) {
+				for (const auto& al : analysisLogs) {
+					if (!al.asset) {
+						continue;
+					}
+					std::uint32_t totalNodes = 0;
+					for (const auto& c : al.asset->chains) {
+						totalNodes += static_cast<std::uint32_t>(c.restNodes.size());
+					}
+					logs::info(
+						"  [Analysis] '{}' regime={} | chains={} nodes={} bundleLinks={} | activeVerts={}/{} | pieces={} cards={} folds={} curls={} ropes={} wisps={} | tornEdges={} maxJump={:.2f} | nonHeadVerts={} | cacheHit={} time={:.2f}ms | {}",
+						al.shapeName,
+						Analysis::RegimeToString(al.asset->regime),
+						al.asset->chains.size(),
+						totalNodes,
+						al.asset->bundleLinks.size(),
+						al.asset->activeVertexIndices.size(),
+						al.asset->bindings.size(),
+						al.asset->pieceCount,
+						al.asset->cardCount,
+						al.asset->foldCount,
+						al.asset->curlCount,
+						al.asset->ropeCount,
+						al.asset->wispCount,
+						al.asset->tornEdgeCount,
+						al.asset->maxEdgeWeightJump,
+						al.nonHeadWeightedVerts,
+						al.cacheHit,
+						al.asset->analysisTimeMs,
+						al.asset->summaryReason);
+				}
+			}
+
+			if (companionYieldReason) {
+				CompanionBeginYield(actorID, companionYieldReason, false, kYieldMinWaitDhhChange, kYieldWaitForFitSeconds);
+			}
+		}
+
+		void ScanNearbyNPCs(RE::PlayerCharacter* a_player)
+		{
+			if (!a_player || !Settings::IsEnabled() || !Settings::IsEnableNPCs()) {
+				return;
+			}
+			auto* processLists = RE::ProcessLists::GetSingleton();
+			if (!processLists) {
+				return;
+			}
+
+			for (const auto& handle : processLists->highActorHandles) {
+				auto  actorPtr = handle.get();
+				auto* actor = actorPtr.get();
+				if (!IsEligibleNPC(actor, a_player, true)) {
+					continue;
+				}
+				const RE::FormID actorID = actor->GetFormID();
+				{
+					std::scoped_lock lock(g_trackerMutex);
+					if (g_trackedActors.contains(actorID)) {
+						continue;
+					}
+				}
+				EnqueueNPCUpdate(actorID);
+			}
+		}
+
+		void SchedulePlayerRefresh(const char* a_reason, bool a_clearAll)
+		{
+			if (a_clearAll) {
+				g_clearAllPending.store(true, std::memory_order_release);
+			}
+			if (g_playerRefreshPending.exchange(true, std::memory_order_acq_rel)) {
+				return;
+			}
+			if (auto* taskInterface = SKSE::GetTaskInterface()) {
+				taskInterface->AddTask([a_reason]() {
+					g_playerRefreshPending.store(false, std::memory_order_release);
+					if (g_clearAllPending.exchange(false, std::memory_order_acq_rel)) {
+						MeshUpdater::ClearAllBackups();
+					}
+					if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+						InspectActorNow(player, a_reason);
+					}
+				});
+			} else {
+				g_playerRefreshPending.store(false, std::memory_order_release);
+			}
+		}
+
+		REL::Relocation<void (*)(RE::BSFaceGenNiNode*, RE::NiCullingProcess&, std::int32_t)> g_origFaceGenOnVisible;
+		REL::Relocation<void (*)(RE::PlayerCharacter*, float)>                              g_origPlayerUpdate;
+		REL::Relocation<void (*)(RE::PlayerCharacter*, bool)>                               g_origPlayerOnItemEquipped;
+		REL::Relocation<void (*)(RE::Character*, RE::NiAVObject*, bool)>                    g_origCharacterSet3D;
+		REL::Relocation<void (*)(RE::Character*, bool)>                                     g_origCharacterOnItemEquipped;
+
+		void StepPlayerPhysics(RE::PlayerCharacter* a_player, float a_delta)
+		{
+			if (!a_player || !Settings::IsEnabled()) {
+				return;
+			}
+
+			auto* ui = RE::UI::GetSingleton();
+			auto* main = RE::Main::GetSingleton();
+			const bool paused =
+				(ui && (ui->GameIsPaused() || ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME))) ||
+				g_raceSexMenuOpen.load(std::memory_order_acquire) ||
+				(main && main->GetRuntimeData().freezeTime) ||
+				(a_delta <= 1e-6f);
+
+			if (paused) {
+				std::scoped_lock lock(g_diagMutex);
+				g_livePhysicsMetrics.status = "Paused";
+				return;
+			}
+
+			const RE::FormID playerID = a_player->GetFormID();
+			const float      dt = std::clamp(a_delta, 0.0f, 0.05f);
+
+			Physics::SolverConfig solverCfg;
+			solverCfg.gravity = Settings::GetGravity();
+			solverCfg.inertiaScale = Settings::GetInertiaScale();
+			solverCfg.damping = Settings::GetDamping();
+			solverCfg.stiffness = Settings::GetStiffness();
+			solverCfg.shortHairStiffness = Settings::GetShortHairStiffness();
+			solverCfg.bundleStiffness = Settings::GetBundleStiffness();
+			solverCfg.collisionMargin = Settings::GetCollisionMargin();
+			solverCfg.maxSubsteps = static_cast<std::uint32_t>((std::max)(1, Settings::GetSolverSubsteps()));
+			solverCfg.solverIterations = static_cast<std::uint32_t>((std::max)(1, Settings::GetSolverIterations()));
+			solverCfg.sleepThreshold = Settings::GetSleepThreshold();
+			solverCfg.enableCollisions = Settings::IsEnableCollisions();
+			const bool multiBoneComp = Settings::IsEnableMultiBoneComp();
+
+			const auto simStart = std::chrono::steady_clock::now();
+			double     solverMs = 0.0;
+			double     skinningMs = 0.0;
+
+			LivePhysicsMetrics metrics;
+			bool               needsRefresh = false;
+			bool               needsBodyRefresh = false;
+			const bool         checkArmorFingerprint = ((g_frameCounter.load(std::memory_order_relaxed) % 15u) == 0u);
+			const std::uint64_t liveArmorFP = checkArmorFingerprint ? HairDiscovery::ComputeBodyArmorFingerprint(a_player) : 0u;
+
+			// Companion mode: while Dynamic Helmet Hair works on the hair, keep simulating but write nothing.
+			const bool companionBlocked = g_companionWritesBlocked.load(std::memory_order_acquire);
+			bool       companionHood = false;
+			if (!companionBlocked) {
+				std::scoped_lock lock(g_companionMutex);
+				companionHood = g_companion.diag.hoodMode;
+			}
+
+			{
+				std::scoped_lock lock(g_trackerMutex);
+				const auto       it = g_trackedActors.find(playerID);
+				if (it == g_trackedActors.end() || !it->second.canManageHair || it->second.simGroups.empty()) {
+					metrics.status = "Inactive";
+				} else {
+					auto&                  rec = it->second;
+					if (checkArmorFingerprint && liveArmorFP != 0u && liveArmorFP != rec.bodySurface.armorFingerprint) {
+						needsBodyRefresh = true;
+					}
+					Math::Transform            headWorld{};
+					const Physics::ColliderSet colliders = ColliderRig::BuildHeadSpaceColliders(
+						rec.headEllipsoid,
+						rec.bones,
+						&headWorld,
+						&rec.bodySurface);
+					const auto*            headObj = rec.bones.bones[static_cast<std::size_t>(HairDiscovery::CollisionBoneId::kHead)].get();
+					const RE::NiTransform  invHeadWorld = headObj ? headObj->world.Invert() : RE::NiTransform{};
+
+					std::vector<Physics::SegmentTransform> segTransforms;
+					std::vector<std::uint32_t>             chainSegOffsets;
+					bool                                   allSleeping = true;
+
+					for (auto& grp : rec.simGroups) {
+						if (!grp.primaryShape || !grp.primaryAsset || !grp.solver.IsInitialized()) {
+							continue;
+						}
+						const auto tSolve0 = std::chrono::steady_clock::now();
+						const auto tel = grp.solver.Step(dt, headWorld, colliders, solverCfg);
+						const auto tSolve1 = std::chrono::steady_clock::now();
+						solverMs += std::chrono::duration<double, std::milli>(tSolve1 - tSolve0).count();
+
+						metrics.activeChains += tel.activeChains;
+						metrics.activeNodes += tel.activeNodes;
+						metrics.activeColliders = (std::max)(metrics.activeColliders, tel.activeColliders);
+						metrics.collisionHits += tel.collisionHits;
+						metrics.headLinearSpeed = (std::max)(metrics.headLinearSpeed, tel.headLinearSpeed);
+						metrics.headAngularSpeedDeg = (std::max)(metrics.headAngularSpeedDeg, tel.headAngularSpeedDeg);
+						metrics.maxTipDisplacement = (std::max)(metrics.maxTipDisplacement, tel.maxTipDisplacement);
+
+						if (!tel.isSleeping) {
+							allSleeping = false;
+						}
+
+						// Upload on active frames or on the transition frame into sleep
+						if (companionBlocked) {
+							// Not uploading: the next upload after the hand-back must happen even if asleep.
+							grp.wasSleeping = false;
+							continue;
+						}
+						if (!tel.isSleeping || !grp.wasSleeping || tel.teleportSnapped) {
+							const auto tSkin0 = std::chrono::steady_clock::now();
+							grp.solver.ComputeSegmentTransforms(segTransforms, chainSegOffsets);
+
+							const auto applyOne = [&](RE::BSDynamicTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset) {
+								if (!a_shape) {
+									return;
+								}
+								const auto ar = MeshUpdater::ApplySimulatedPose(
+									playerID,
+									a_shape,
+									a_asset,
+									segTransforms,
+									chainSegOffsets,
+									invHeadWorld,
+									colliders,
+									solverCfg.enableCollisions,
+									multiBoneComp,
+									solverCfg.collisionMargin);
+								if (ar.pointerMismatch) {
+									needsRefresh = true;
+								}
+								if (ar.wrote) {
+									metrics.activeVertices += ar.activeVertsWritten;
+									if (ar.interopPinnedVerts > 0 || ar.interopSimulatedVerts > 0) {
+										++metrics.interopFittedShapes;
+										metrics.interopPinnedVerts += ar.interopPinnedVerts;
+										metrics.interopSimulatedVerts += ar.interopSimulatedVerts;
+									}
+									if (ar.usedMultiBoneComp) {
+										metrics.multiBoneCompActive = true;
+									}
+								}
+							};
+
+							applyOne(grp.primaryShape.get(), *grp.primaryAsset);
+							for (const auto& comp : grp.companions) {
+								if (comp.shape && comp.asset) {
+									applyOne(comp.shape.get(), *comp.asset);
+								}
+							}
+							const auto tSkin1 = std::chrono::steady_clock::now();
+							skinningMs += std::chrono::duration<double, std::milli>(tSkin1 - tSkin0).count();
+						} else {
+							metrics.activeVertices += static_cast<std::uint32_t>(grp.primaryAsset->activeVertexIndices.size());
+							for (const auto& comp : grp.companions) {
+								if (comp.asset) {
+									metrics.activeVertices += static_cast<std::uint32_t>(comp.asset->activeVertexIndices.size());
+								}
+							}
+						}
+						if (rec.policy == HeadgearInterop::HeadgearPolicy::kInteropFitted) {
+							metrics.interopActive = true;
+							HeadgearInterop::CachedInteropPose cp;
+							if (HeadgearInterop::TryGetInteropPose(playerID, grp.primaryShape.get(), cp)) {
+								metrics.interopMode = cp.isHoodMode ? "Hood Mode" : "Open Helmet";
+							}
+						} else if (rec.policy == HeadgearInterop::HeadgearPolicy::kDhhFitted) {
+							metrics.interopActive = true;
+							metrics.interopMode = companionHood ? "DHH Hood Mode" : "DHH Open Helmet";
+						}
+						grp.wasSleeping = tel.isSleeping;
+					}
+
+					metrics.isSleeping = allSleeping;
+					metrics.status = companionBlocked ? "Waiting for Dynamic Helmet Hair" : (allSleeping ? "Sleeping" : "Simulating");
+				}
+			}
+
+			metrics.solverTimeMs = solverMs;
+			metrics.skinningTimeMs = skinningMs;
+			metrics.totalSimTimeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - simStart).count();
+
+			{
+				std::scoped_lock lock(g_diagMutex);
+				g_livePhysicsMetrics = std::move(metrics);
+			}
+
+			if (needsRefresh) {
+				SchedulePlayerRefresh("DynamicDataPointerChanged", false);
+			} else if (needsBodyRefresh) {
+				SchedulePlayerRefresh("BodyArmor3DChanged", false);
+			}
+		}
+
+		void Hook_FaceGenOnVisible(RE::BSFaceGenNiNode* a_this, RE::NiCullingProcess& a_process, std::int32_t a_alphaGroupIndex)
+		{
+			if (a_this && Settings::IsEnabled()) {
+				MeshUpdater::OnFaceNodeVisible(a_this, g_frameCounter.load(std::memory_order_relaxed));
+			}
+			g_origFaceGenOnVisible(a_this, a_process, a_alphaGroupIndex);
+		}
+
+		void Hook_PlayerUpdate(RE::PlayerCharacter* a_this, float a_delta)
+		{
+			if (a_this && Settings::IsEnabled()) {
+				CompanionPreUpdate(a_this);
+			}
+
+			g_origPlayerUpdate(a_this, a_delta);
+
+			if (!a_this || !Settings::IsEnabled()) {
+				return;
+			}
+
+			g_frameCounter.fetch_add(1, std::memory_order_relaxed);
+			CompanionPostUpdate(a_this);
+			StepPlayerPhysics(a_this, a_delta);
+			if (!Settings::IsEnableNPCs()) {
+				return;
+			}
+
+			const auto now = std::chrono::steady_clock::now();
+
+			// 1. Frame-budgeted NPC queue drain
+			for (std::size_t processed = 0; processed < kMaxNPCsPerFrame; ++processed) {
+				const double elapsedMs = std::chrono::duration<double, std::milli>(
+					std::chrono::steady_clock::now() - now).count();
+				if (processed > 0 && elapsedMs >= kMaxNPCFrameBudgetMs) {
+					break;
+				}
+
+				RE::FormID nextNPC = 0;
+				{
+					std::scoped_lock lock(g_npcQueueMutex);
+					if (g_npcPendingQueue.empty()) {
+						break;
+					}
+					nextNPC = g_npcPendingQueue.front();
+					g_npcPendingQueue.pop_front();
+					g_npcPendingSet.erase(nextNPC);
+				}
+
+				auto* actor = RE::TESForm::LookupByID<RE::Actor>(nextNPC);
+				if (IsEligibleNPC(actor, a_this, true)) {
+					InspectActorNow(actor, "NPCQueue");
+				} else {
+					CleanupActorState(nextNPC, "NPCQueue:Ineligible");
+				}
+			}
+
+			// 2. Periodic tracked-NPC maintenance (500 ms)
+			if (g_lastNPCMaintenanceTime.time_since_epoch().count() == 0 ||
+			    std::chrono::duration<double, std::milli>(now - g_lastNPCMaintenanceTime).count() >= kNPCMaintenanceIntervalMs) {
+				g_lastNPCMaintenanceTime = now;
+
+				std::vector<RE::FormID> trackedNPCs;
+				const RE::FormID        playerID = a_this->GetFormID();
+				{
+					std::scoped_lock lock(g_trackerMutex);
+					for (const auto& [id, _] : g_trackedActors) {
+						if (id != playerID) {
+							trackedNPCs.push_back(id);
+						}
+					}
+				}
+
+				const float hysteresisDist = Settings::GetMaxNPCDistance() * 1.15f;
+				const float hysteresisDistSq = hysteresisDist * hysteresisDist;
+
+				for (const auto npcID : trackedNPCs) {
+					auto* actor = RE::TESForm::LookupByID<RE::Actor>(npcID);
+					if (!IsEligibleNPC(actor, a_this, false) ||
+					    (actor->GetPosition() - a_this->GetPosition()).SqrLength() > hysteresisDistSq) {
+						CleanupActorState(npcID, "NPCMaintenance:OutOfRangeOrInvalid");
+					}
+				}
+			}
+
+			// 3. Periodic nearby NPC discovery sweep (1500 ms)
+			if (g_lastNPCDiscoveryTime.time_since_epoch().count() == 0 ||
+			    std::chrono::duration<double, std::milli>(now - g_lastNPCDiscoveryTime).count() >= kNPCDiscoveryIntervalMs) {
+				g_lastNPCDiscoveryTime = now;
+				ScanNearbyNPCs(a_this);
+			}
+		}
+
+		void Hook_PlayerOnItemEquipped(RE::PlayerCharacter* a_this, bool a_playAnim)
+		{
+			g_origPlayerOnItemEquipped(a_this, a_playAnim);
+			if (a_this && Settings::IsEnabled()) {
+				SchedulePlayerRefresh("Player:OnItemEquipped", false);
+			}
+		}
+
+		void Hook_CharacterSet3D(RE::Character* a_this, RE::NiAVObject* a_object, bool a_queue3DTasks)
+		{
+			if (a_this && a_object == nullptr && !a_this->IsPlayerRef()) {
+				CleanupActorState(a_this->GetFormID(), "Character::Set3D(null)");
+			}
+
+			g_origCharacterSet3D(a_this, a_object, a_queue3DTasks);
+
+			if (a_this && a_object != nullptr && !a_this->IsPlayerRef() &&
+			    Settings::IsEnabled() && Settings::IsEnableNPCs()) {
+				EnqueueNPCUpdate(a_this->GetFormID());
+			}
+		}
+
+		void Hook_CharacterOnItemEquipped(RE::Character* a_this, bool a_playAnim)
+		{
+			g_origCharacterOnItemEquipped(a_this, a_playAnim);
+			if (a_this && !a_this->IsPlayerRef() &&
+			    Settings::IsEnabled() && Settings::IsEnableNPCs()) {
+				EnqueueNPCUpdate(a_this->GetFormID());
+			}
+		}
+
+		void InstallHooks()
+		{
+			static std::atomic<bool> installed{ false };
+			if (installed.exchange(true, std::memory_order_acq_rel)) {
+				return;
+			}
+
+			const std::size_t faceGenOnVisibleSlot = REL::Relocate(0x34, 0x34, 0x35);
+			const std::size_t playerUpdateSlot = REL::Relocate(0x0AD, 0x0AD, 0x0AF);
+			const std::size_t onItemEquippedSlot = REL::Relocate(0x0B2, 0x0B2, 0x0B4);
+			constexpr std::size_t characterSet3DSlot = 0x06C;
+
+			REL::Relocation<std::uintptr_t> faceGenVtbl{ RE::BSFaceGenNiNode::VTABLE[0] };
+			g_origFaceGenOnVisible = faceGenVtbl.write_vfunc(faceGenOnVisibleSlot, Hook_FaceGenOnVisible);
+
+			REL::Relocation<std::uintptr_t> playerVtbl{ RE::PlayerCharacter::VTABLE[0] };
+			g_origPlayerUpdate = playerVtbl.write_vfunc(playerUpdateSlot, Hook_PlayerUpdate);
+			g_origPlayerOnItemEquipped = playerVtbl.write_vfunc(onItemEquippedSlot, Hook_PlayerOnItemEquipped);
+
+			REL::Relocation<std::uintptr_t> characterVtbl{ RE::Character::VTABLE[0] };
+			g_origCharacterSet3D = characterVtbl.write_vfunc(characterSet3DSlot, Hook_CharacterSet3D);
+			g_origCharacterOnItemEquipped = characterVtbl.write_vfunc(onItemEquippedSlot, Hook_CharacterOnItemEquipped);
+
+			logs::info(
+				"[SimulationManager] Installed vtable hooks: BSFaceGenNiNode::OnVisible(0x{:X}), PlayerCharacter::Update(0x{:X}), PlayerCharacter::OnItemEquipped(0x{:X}), Character::Set3D(0x{:X}), Character::OnItemEquipped(0x{:X})",
+				faceGenOnVisibleSlot,
+				playerUpdateSlot,
+				onItemEquippedSlot,
+				characterSet3DSlot,
+				onItemEquippedSlot);
+		}
+	}
+
+	SimulationManager* SimulationManager::GetSingleton()
+	{
+		static SimulationManager singleton;
+		return std::addressof(singleton);
+	}
+
+	void SimulationManager::Register()
+	{
+		InstallHooks();
+
+		if (auto* holder = RE::ScriptEventSourceHolder::GetSingleton()) {
+			holder->AddEventSink<RE::TESEquipEvent>(GetSingleton());
+			holder->AddEventSink<RE::TESObjectLoadedEvent>(GetSingleton());
+			holder->AddEventSink<RE::TESDeathEvent>(GetSingleton());
+			logs::info("[SimulationManager] Registered TESEquipEvent, TESObjectLoadedEvent, TESDeathEvent sinks");
+		}
+
+		if (auto* niNodeSource = SKSE::GetNiNodeUpdateEventSource()) {
+			niNodeSource->AddEventSink(GetSingleton());
+			logs::info("[SimulationManager] Registered NiNodeUpdateEvent sink");
+		}
+
+		if (auto* ui = RE::UI::GetSingleton()) {
+			ui->AddEventSink<RE::MenuOpenCloseEvent>(GetSingleton());
+			logs::info("[SimulationManager] Registered MenuOpenCloseEvent sink");
+		}
+	}
+
+	void SimulationManager::OnPostLoadGame()
+	{
+		ClearNPCQueue();
+		{
+			std::scoped_lock lock(g_trackerMutex);
+			g_trackedActors.clear();
+		}
+		g_lastNPCMaintenanceTime = {};
+		g_lastNPCDiscoveryTime = {};
+		MeshUpdater::ClearAllBackups();
+		HeadgearInterop::ClearAll();
+		CompanionReset(false);
+
+		if (Settings::IsEnabled()) {
+			SchedulePlayerRefresh("kPostLoadGame", true);
+		}
+	}
+
+	void SimulationManager::OnNewGame()
+	{
+		ClearNPCQueue();
+		{
+			std::scoped_lock lock(g_trackerMutex);
+			g_trackedActors.clear();
+		}
+		g_lastNPCMaintenanceTime = {};
+		g_lastNPCDiscoveryTime = {};
+		MeshUpdater::ClearAllBackups();
+		HeadgearInterop::ClearAll();
+		CompanionReset(false);
+
+		if (Settings::IsEnabled()) {
+			SchedulePlayerRefresh("kNewGame", true);
+		}
+	}
+
+	void SimulationManager::SetModEnabled(bool a_enabled)
+	{
+		Settings::SetEnabled(a_enabled);
+		if (auto* taskInterface = SKSE::GetTaskInterface()) {
+			taskInterface->AddTask([a_enabled]() {
+				if (!a_enabled) {
+					DisableAllOnMainThread();
+					CompanionReset(true);
+				} else if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+					if (HeadgearInterop::GetDhhStatus() == HeadgearInterop::DhhStatus::kInteropActive) {
+						HeadgearInterop::SendPoseResendRequest(player->GetFormID());
+					}
+					InspectActorNow(player, "SetModEnabled:true");
+					if (Settings::IsEnableNPCs()) {
+						ScanNearbyNPCs(player);
+					}
+				}
+			});
+		}
+	}
+
+	void SimulationManager::SetEnableNPCs(bool a_enabled)
+	{
+		Settings::SetEnableNPCs(a_enabled);
+		if (auto* taskInterface = SKSE::GetTaskInterface()) {
+			taskInterface->AddTask([a_enabled]() {
+				auto*            player = RE::PlayerCharacter::GetSingleton();
+				const RE::FormID playerID = player ? player->GetFormID() : 0x14;
+				if (!a_enabled) {
+					ClearNPCQueue();
+					CleanupAllNPCs(playerID);
+				} else if (Settings::IsEnabled() && player) {
+					g_lastNPCDiscoveryTime = {};
+					ScanNearbyNPCs(player);
+				}
+			});
+		}
+	}
+
+	void SimulationManager::SetFollowersOnly(bool a_followersOnly)
+	{
+		Settings::SetFollowersOnly(a_followersOnly);
+		if (auto* taskInterface = SKSE::GetTaskInterface()) {
+			taskInterface->AddTask([a_followersOnly]() {
+				auto*            player = RE::PlayerCharacter::GetSingleton();
+				const RE::FormID playerID = player ? player->GetFormID() : 0x14;
+				if (a_followersOnly) {
+					ClearNPCQueue();
+					std::vector<RE::FormID> toRemove;
+					{
+						std::scoped_lock lock(g_trackerMutex);
+						for (const auto& [id, _] : g_trackedActors) {
+							if (id == playerID) {
+								continue;
+							}
+							auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
+							if (!actor || !actor->IsPlayerTeammate()) {
+								toRemove.push_back(id);
+							}
+						}
+					}
+					for (const auto id : toRemove) {
+						CleanupActorState(id, "FollowersOnly:true");
+					}
+				} else if (Settings::IsEnabled() && Settings::IsEnableNPCs() && player) {
+					g_lastNPCDiscoveryTime = {};
+					ScanNearbyNPCs(player);
+				}
+			});
+		}
+	}
+
+	void SimulationManager::RequestFullRefresh()
+	{
+		if (auto* taskInterface = SKSE::GetTaskInterface()) {
+			taskInterface->AddTask([]() {
+				if (!Settings::IsEnabled()) {
+					return;
+				}
+				auto* player = RE::PlayerCharacter::GetSingleton();
+				if (player) {
+					InspectActorNow(player, "SMF:Refresh");
+				}
+				if (Settings::IsEnableNPCs() && player) {
+					std::vector<RE::FormID> npcIDs;
+					const RE::FormID        playerID = player->GetFormID();
+					{
+						std::scoped_lock lock(g_trackerMutex);
+						for (const auto& [id, _] : g_trackedActors) {
+							if (id != playerID) {
+								npcIDs.push_back(id);
+							}
+						}
+					}
+					for (const auto id : npcIDs) {
+						EnqueueNPCUpdate(id);
+					}
+					g_lastNPCDiscoveryTime = {};
+					ScanNearbyNPCs(player);
+				}
+			});
+		}
+	}
+
+	void SimulationManager::WakePlayerPhysics()
+	{
+		std::scoped_lock lock(g_trackerMutex);
+		if (const auto it = g_trackedActors.find(0x14); it != g_trackedActors.end()) {
+			for (auto& grp : it->second.simGroups) {
+				grp.solver.Wake();
+				grp.wasSleeping = false;
+			}
+		}
+	}
+
+	void SimulationManager::WakeAndResetPlayerPhysics()
+	{
+		if (auto* taskInterface = SKSE::GetTaskInterface()) {
+			taskInterface->AddTask([]() {
+				auto* player = RE::PlayerCharacter::GetSingleton();
+				if (!player) {
+					return;
+				}
+				const RE::FormID playerID = player->GetFormID();
+				MeshUpdater::RestoreActorHair(playerID);
+				std::scoped_lock lock(g_trackerMutex);
+				if (const auto it = g_trackedActors.find(playerID); it != g_trackedActors.end()) {
+					Math::Transform headWorld{};
+					if (const auto* headObj = it->second.bones.bones[static_cast<std::size_t>(HairDiscovery::CollisionBoneId::kHead)].get()) {
+						headWorld = Math::FromNi(headObj->world);
+					}
+					for (auto& grp : it->second.simGroups) {
+						grp.solver.ResetToRestPose(headWorld);
+						grp.wasSleeping = false;
+					}
+				}
+			});
+		}
+	}
+
+	void SimulationManager::OnInteropPoseUpdated(RE::FormID a_actorID)
+	{
+		if (!Settings::IsEnabled() || a_actorID == 0) {
+			return;
+		}
+		if (a_actorID == 0x14) {
+			SchedulePlayerRefresh("DHH:InteropPoseUpdate", false);
+		} else if (Settings::IsEnableNPCs()) {
+			EnqueueNPCUpdate(a_actorID);
+		}
+	}
+
+	void SimulationManager::OnInteropPoseCleared(RE::FormID a_actorID)
+	{
+		if (a_actorID == 0) {
+			return;
+		}
+		MeshUpdater::ClearInteropOverride(a_actorID);
+		if (!Settings::IsEnabled()) {
+			return;
+		}
+		if (a_actorID == 0x14) {
+			SchedulePlayerRefresh("DHH:InteropPoseCleared", false);
+		} else if (Settings::IsEnableNPCs()) {
+			EnqueueNPCUpdate(a_actorID);
+		}
+	}
+
+	void SimulationManager::DumpDiagnosticsToLog()
+	{
+		if (auto* taskInterface = SKSE::GetTaskInterface()) {
+			taskInterface->AddTask([]() {
+				if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+					InspectActorNow(player, "ManualDump");
+				}
+			});
+		}
+	}
+
+	DiagnosticSnapshot SimulationManager::GetPlayerDiagnosticSnapshot()
+	{
+		DiagnosticSnapshot snap;
+		{
+			std::scoped_lock lock(g_diagMutex);
+			snap = g_playerDiagSnapshot;
+			snap.livePhysics = g_livePhysicsMetrics;
+		}
+		const auto meshStats = MeshUpdater::GetTrackedFaceNodeStats();
+		const auto cacheStats = g_analysisCache.GetStats();
+		snap.trackedActorCount = meshStats.trackedActors;
+		snap.trackedShapeCount = meshStats.trackedShapes;
+		snap.visibleCallbacks = meshStats.totalVisibleCallbacks;
+		snap.livePhysics.overwriteGuards = meshStats.totalOverwriteGuards;
+		snap.cacheEntries = cacheStats.entries;
+		snap.cacheHits = cacheStats.hits;
+		snap.cacheMisses = cacheStats.misses;
+		{
+			std::scoped_lock lock(g_companionMutex);
+			snap.dhhCompanion = g_companion.diag;
+			snap.dhhCompanion.active = g_companion.enabled;
+		}
+		return snap;
+	}
+
+	RE::BSEventNotifyControl SimulationManager::ProcessEvent(
+		const RE::TESEquipEvent* a_event,
+		RE::BSTEventSource<RE::TESEquipEvent>*)
+	{
+		if (!Settings::IsEnabled() || !a_event || !a_event->actor) {
+			return RE::BSEventNotifyControl::kContinue;
+		}
+		auto* actor = a_event->actor->As<RE::Actor>();
+		if (!actor) {
+			return RE::BSEventNotifyControl::kContinue;
+		}
+		if (actor->IsPlayerRef()) {
+			// Companion mode: DHH reacts to head-slot equips with a queued task that captures the hair as it is
+			// then. Put DHP's rest pose back and stop writing now, before that task runs.
+			if (IsCompanionEnabled()) {
+				auto* form = RE::TESForm::LookupByID(a_event->baseObject);
+				if (DhhCompat::IsHeadgearRelevantForm(form, actor->GetRace())) {
+					const auto view = DhhCompat::EvaluateActor(actor);
+					if (view.state != DhhCompat::DhhState::kNotHandled) {
+						CompanionBeginYield(
+							actor->GetFormID(),
+							a_event->equipped ? "HeadgearEquipped" : "HeadgearUnequipped",
+							true,
+							kYieldMinWaitDhhChange,
+							view.state == DhhCompat::DhhState::kFitted ? kYieldWaitForFitSeconds : 0.0);
+					}
+				}
+			}
+			SchedulePlayerRefresh("TESEquipEvent", false);
+		} else if (Settings::IsEnableNPCs() && !actor->IsDead()) {
+			EnqueueNPCUpdate(actor->GetFormID());
+		}
+		return RE::BSEventNotifyControl::kContinue;
+	}
+
+	RE::BSEventNotifyControl SimulationManager::ProcessEvent(
+		const SKSE::NiNodeUpdateEvent* a_event,
+		RE::BSTEventSource<SKSE::NiNodeUpdateEvent>*)
+	{
+		if (!Settings::IsEnabled() || !a_event || !a_event->reference) {
+			return RE::BSEventNotifyControl::kContinue;
+		}
+		if (a_event->reference->IsPlayerRef()) {
+			SchedulePlayerRefresh("NiNodeUpdateEvent", false);
+		} else if (Settings::IsEnableNPCs()) {
+			if (auto* actor = a_event->reference->As<RE::Actor>(); actor && !actor->IsDead()) {
+				EnqueueNPCUpdate(actor->GetFormID());
+			}
+		}
+		return RE::BSEventNotifyControl::kContinue;
+	}
+
+	RE::BSEventNotifyControl SimulationManager::ProcessEvent(
+		const RE::MenuOpenCloseEvent* a_event,
+		RE::BSTEventSource<RE::MenuOpenCloseEvent>*)
+	{
+		if (!Settings::IsEnabled() || !a_event) {
+			return RE::BSEventNotifyControl::kContinue;
+		}
+		if (a_event->menuName == RE::RaceSexMenu::MENU_NAME) {
+			if (a_event->opening) {
+				g_raceSexMenuOpen.store(true, std::memory_order_release);
+				if (auto* taskInterface = SKSE::GetTaskInterface()) {
+					taskInterface->AddTask([]() {
+						MeshUpdater::RestoreActorHair(0x14);
+						HeadgearInterop::SendInteropRelease(0x14, nullptr);
+					});
+				}
+			} else {
+				g_raceSexMenuOpen.store(false, std::memory_order_release);
+				if (auto* taskInterface = SKSE::GetTaskInterface()) {
+					taskInterface->AddTask([]() {
+						if (HeadgearInterop::GetDhhStatus() == HeadgearInterop::DhhStatus::kInteropActive) {
+							HeadgearInterop::SendPoseResendRequest(0x14);
+						}
+					});
+				}
+				SchedulePlayerRefresh("RaceSexMenu:Close", true);
+			}
+		}
+		return RE::BSEventNotifyControl::kContinue;
+	}
+
+	RE::BSEventNotifyControl SimulationManager::ProcessEvent(
+		const RE::TESObjectLoadedEvent* a_event,
+		RE::BSTEventSource<RE::TESObjectLoadedEvent>*)
+	{
+		if (!a_event || a_event->formID == 0 || a_event->formID == 0x14) {
+			return RE::BSEventNotifyControl::kContinue;
+		}
+		const RE::FormID formID = a_event->formID;
+		if (!a_event->loaded) {
+			if (auto* taskInterface = SKSE::GetTaskInterface()) {
+				taskInterface->AddTask([formID]() {
+					CleanupActorState(formID, "TESObjectLoaded:Unload");
+				});
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+		if (Settings::IsEnabled() && Settings::IsEnableNPCs()) {
+			if (auto* actor = RE::TESForm::LookupByID<RE::Actor>(formID);
+			    actor && !actor->IsPlayerRef() && !actor->IsDead()) {
+				EnqueueNPCUpdate(formID);
+			}
+		}
+		return RE::BSEventNotifyControl::kContinue;
+	}
+
+	RE::BSEventNotifyControl SimulationManager::ProcessEvent(
+		const RE::TESDeathEvent* a_event,
+		RE::BSTEventSource<RE::TESDeathEvent>*)
+	{
+		if (!a_event || !a_event->actorDying || a_event->actorDying->IsPlayerRef()) {
+			return RE::BSEventNotifyControl::kContinue;
+		}
+		const RE::FormID actorID = a_event->actorDying->GetFormID();
+		if (actorID != 0) {
+			if (auto* taskInterface = SKSE::GetTaskInterface()) {
+				taskInterface->AddTask([actorID]() {
+					CleanupActorState(actorID, "TESDeathEvent");
+				});
+			}
+		}
+		return RE::BSEventNotifyControl::kContinue;
+	}
+}

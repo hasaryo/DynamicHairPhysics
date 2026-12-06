@@ -205,6 +205,33 @@ namespace DynamicSmpHair::DhhCompat::Core
 	// Largest per-vertex xyz distance between two float4 buffers.
 	[[nodiscard]] float MaxPositionDelta(const float* a_lhsVec4, const float* a_rhsVec4, std::uint32_t a_vertexCount) noexcept;
 
+	// True when a_deformedHead is predominantly an inward push of a_baseHead toward DHH's skull axis
+	// (spherical above a_skullOrigin.z, horizontal below it), distinguishing DHH's fit from a pristine
+	// reset or general physics motion.
+	[[nodiscard]] bool IsInwardDeformation(
+		const std::vector<Vec3>& a_baseHead,
+		const std::vector<Vec3>& a_deformedHead,
+		const Vec3&              a_skullOrigin) noexcept;
+
+	enum class PristineResolveAction : std::uint8_t
+	{
+		kStayUntrusted,
+		kConfirmExisting,
+		kRecaptureFromUpdate
+	};
+
+	// Decides how to resolve an unconfirmed capture after yielding to DHH, accounting for setups where
+	// the game resets dynamicData to the untouched hair during Update and DHH re-applies its fit at render.
+	[[nodiscard]] PristineResolveAction DecidePristineAfterYield(
+		bool a_dhhFitted,
+		bool a_everWritten,
+		bool a_hasRendered,
+		bool a_renderedChangedFromBaseline,
+		bool a_updateChangedFromBaseline,
+		bool a_updateDiffersFromRendered,
+		bool a_updateMatchesOriginal,
+		bool a_updateToRenderedIsInward) noexcept;
+
 	// Waits for the other writer to settle: ready once a_minWait has passed since Begin() and the content
 	// hash has not changed for a_settle. Times are in seconds from any monotonic clock.
 	class SettleTracker

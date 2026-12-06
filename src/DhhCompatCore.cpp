@@ -850,6 +850,79 @@ namespace DynamicSmpHair::DhhCompat::Core
 		return std::sqrt(maxSq);
 	}
 
+	bool IsInwardDeformation(
+		const std::vector<Vec3>& a_baseHead,
+		const std::vector<Vec3>& a_deformedHead,
+		const Vec3&              a_skullOrigin) noexcept
+	{
+		if (a_baseHead.empty() || a_baseHead.size() != a_deformedHead.size() || !a_skullOrigin.IsFinite()) {
+			return false;
+		}
+		std::size_t     moved = 0;
+		std::size_t     inward = 0;
+		double          signedRadialSum = 0.0;
+		constexpr float kMoveEpsSq = kDhhPlacedEpsilon * kDhhPlacedEpsilon;
+		for (std::size_t i = 0; i < a_baseHead.size(); ++i) {
+			const Vec3& b = a_baseHead[i];
+			const Vec3& d = a_deformedHead[i];
+			if (!b.IsFinite() || !d.IsFinite()) {
+				return false;
+			}
+			if ((d - b).LengthSq() <= kMoveEpsSq) {
+				continue;
+			}
+			++moved;
+			const Vec3  rayOrig{ a_skullOrigin.x, a_skullOrigin.y, (std::min)(a_skullOrigin.z, b.z) };
+			const float rb = (b - rayOrig).Length();
+			const float rd = (d - rayOrig).Length();
+			const float dr = rd - rb;
+			signedRadialSum += static_cast<double>(dr);
+			if (dr < -kDhhPlacedEpsilon * 0.25f) {
+				++inward;
+			}
+		}
+		if (moved == 0) {
+			return false;
+		}
+		return (inward * 10u >= moved * 7u) &&
+		       (signedRadialSum < -static_cast<double>(kDhhPlacedEpsilon) * static_cast<double>(moved));
+	}
+
+	PristineResolveAction DecidePristineAfterYield(
+		bool a_dhhFitted,
+		bool a_everWritten,
+		bool a_hasRendered,
+		bool a_renderedChangedFromBaseline,
+		bool a_updateChangedFromBaseline,
+		bool a_updateDiffersFromRendered,
+		bool a_updateMatchesOriginal,
+		bool a_updateToRenderedIsInward) noexcept
+	{
+		if (!a_dhhFitted) {
+			return (a_updateChangedFromBaseline || !a_everWritten)
+			           ? PristineResolveAction::kRecaptureFromUpdate
+			           : PristineResolveAction::kStayUntrusted;
+		}
+
+		// On setups where the game resets dynamicData to the untouched hair during Update and DHH
+		// re-applies its inward fit at render (OnVisible), Update holds the pristine mesh while
+		// renderedVec4 holds DHH's fit.
+		if (a_hasRendered && a_updateDiffersFromRendered && a_updateToRenderedIsInward) {
+			return a_updateMatchesOriginal
+			           ? PristineResolveAction::kConfirmExisting
+			           : PristineResolveAction::kRecaptureFromUpdate;
+		}
+
+		// On setups without a per-frame reset, Update and render both hold DHH's fit once it runs.
+		// If DHP never wrote and the post-yield mesh moved away from our initial capture, that capture
+		// was the untouched hair DHH fitted from.
+		if (!a_everWritten && !a_updateDiffersFromRendered && a_renderedChangedFromBaseline) {
+			return PristineResolveAction::kConfirmExisting;
+		}
+
+		return PristineResolveAction::kStayUntrusted;
+	}
+
 	void SettleTracker::Begin(double a_now) noexcept
 	{
 		_active = true;

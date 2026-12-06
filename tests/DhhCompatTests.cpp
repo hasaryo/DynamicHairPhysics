@@ -462,6 +462,98 @@ namespace
 		s.Reset();
 		Require(!s.Active() && !s.Ready(2.0, 0.0, 0.0) && s.Elapsed(2.0) == 0.0, "reset tracker is idle");
 	}
+
+	void Test_Dhh_InwardDeformationAndPristineResolve()
+	{
+		const Vec3              skullOrigin{ 0.0f, 1.5f, 3.0f };
+		const std::vector<Vec3> pristine{
+			{ 0.0f, 1.5f, 13.0f },   // crown above skull origin
+			{ 0.0f, -9.5f, 4.0f },   // upper back of head
+			{ 0.0f, 10.5f, 5.0f },   // forehead
+			{ 9.0f, 1.5f, -2.0f },   // side below skull origin (horizontal DHH ray)
+			{ -9.0f, 1.5f, -2.0f },  // opposite side below skull origin
+			{ 0.0f, -10.0f, -18.0f } // untouched lower back strand
+		};
+		// DHH pushes crown/sides inward toward the capsule axis and leaves lower strands alone
+		const std::vector<Vec3> dhhFit{
+			{ 0.0f, 1.5f, 10.5f },
+			{ 0.0f, -7.5f, 3.8f },
+			{ 0.0f, 8.5f, 4.6f },
+			{ 7.2f, 1.5f, -2.0f },
+			{ -7.2f, 1.5f, -2.0f },
+			{ 0.0f, -10.0f, -18.0f }
+		};
+		const std::vector<Vec3> gravitySag{
+			{ 0.0f, 1.5f, 13.0f },
+			{ 0.0f, -9.5f, 4.0f },
+			{ 0.0f, 10.5f, 5.0f },
+			{ 9.0f, 1.5f, -4.0f },
+			{ -9.0f, 1.5f, -4.0f },
+			{ 0.0f, -10.0f, -21.0f }
+		};
+
+		Require(IsInwardDeformation(pristine, dhhFit, skullOrigin),
+			"DHH inward helmet push must be recognized as inward deformation");
+		Require(!IsInwardDeformation(dhhFit, pristine, skullOrigin),
+			"Reversed (fitted -> pristine) must not look like an inward deformation");
+		Require(!IsInwardDeformation(pristine, pristine, skullOrigin),
+			"Identical poses have no inward deformation");
+		Require(!IsInwardDeformation(pristine, gravitySag, skullOrigin),
+			"Downward gravity sag below skull origin must not look like a DHH inward fit");
+
+		std::vector<Vec3> withNan = dhhFit;
+		withNan[0].x = std::numeric_limits<float>::quiet_NaN();
+		Require(!IsInwardDeformation(pristine, withNan, skullOrigin),
+			"Non-finite vertex must fail inward deformation check");
+
+		// 1. Save loaded with helmet, DSH captured AFTER DHH fit, per-frame reset gives pristine at Update & fit at render
+		Require(
+			DecidePristineAfterYield(true, false, true, false, true, true, false, true) ==
+				PristineResolveAction::kRecaptureFromUpdate,
+			"Captured DHH fit with per-frame pristine reset must recapture from Update");
+
+		// 2. Save loaded with helmet, DSH captured BEFORE DHH fit, per-frame reset keeps pristine at Update & fit at render
+		Require(
+			DecidePristineAfterYield(true, false, true, true, false, true, true, true) ==
+				PristineResolveAction::kConfirmExisting,
+			"Captured pristine before DHH fit on per-frame reset setup must confirm existing capture");
+
+		// 3. Helmet swapped before first write (original was old fit, Update is pristine, render is new fit)
+		Require(
+			DecidePristineAfterYield(true, false, true, true, true, true, false, true) ==
+				PristineResolveAction::kRecaptureFromUpdate,
+			"Mismatched original with pristine Update and inward rendered fit must recapture instead of confirming old fit");
+
+		// 4. Non-reset setup: captured before DHH fit, then DHH writes fit to both Update and render
+		Require(
+			DecidePristineAfterYield(true, false, true, true, true, false, false, false) ==
+				PristineResolveAction::kConfirmExisting,
+			"Non-reset setup where DHH changed mesh after pristine capture must confirm existing capture");
+
+		// 5. Non-reset setup: captured after DHH fit (Update == render == baseline)
+		Require(
+			DecidePristineAfterYield(true, false, true, false, false, false, true, false) ==
+				PristineResolveAction::kStayUntrusted,
+			"Non-reset setup captured after DHH fit must stay untrusted until helmet is removed");
+
+		// 6. Unexplained non-inward difference between Update and render must not trust or recapture
+		Require(
+			DecidePristineAfterYield(true, false, true, false, true, true, false, false) ==
+				PristineResolveAction::kStayUntrusted,
+			"Non-inward delta between Update and render must stay untrusted");
+
+		// 7. Helmet removed after DHH/game restored the hair (even if DSH previously wrote)
+		Require(
+			DecidePristineAfterYield(false, true, true, true, true, false, false, false) ==
+				PristineResolveAction::kRecaptureFromUpdate,
+			"Helmet removal with restored Update buffer must recapture pristine");
+
+		// 8. Helmet removed while DSH previously wrote and nothing restored the buffer yet
+		Require(
+			DecidePristineAfterYield(false, true, false, false, false, false, false, false) ==
+				PristineResolveAction::kStayUntrusted,
+			"Helmet removal without buffer change after prior DSH write must not recapture DSH's own frame");
+	}
 }
 
 int RunDhhCompatTests()
@@ -484,7 +576,8 @@ int RunDhhCompatTests()
 		{ "Dhh_SurfaceSlackEscalation", Test_Dhh_SurfaceSlackEscalation },
 		{ "Dhh_HoodModeTrimAndFalloff", Test_Dhh_HoodModeTrimAndFalloff },
 		{ "Dhh_HashAndDelta", Test_Dhh_HashAndDelta },
-		{ "Dhh_SettleTracker", Test_Dhh_SettleTracker }
+		{ "Dhh_SettleTracker", Test_Dhh_SettleTracker },
+		{ "Dhh_InwardDeformationAndPristineResolve", Test_Dhh_InwardDeformationAndPristineResolve }
 	};
 
 	int failed = 0;

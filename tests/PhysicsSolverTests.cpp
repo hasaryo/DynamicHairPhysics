@@ -33,6 +33,17 @@ namespace
 		} };
 	}
 
+	Mat3 RotY(float a_rad) noexcept
+	{
+		const float c = std::cos(a_rad);
+		const float s = std::sin(a_rad);
+		return { {
+			{  c, 0.0f, s },
+			{ 0.0f, 1.0f, 0.0f },
+			{ -s, 0.0f, c }
+		} };
+	}
+
 	Mat3 RotZ(float a_rad) noexcept
 	{
 		const float c = std::cos(a_rad);
@@ -1541,6 +1552,61 @@ namespace
 			"Sanity: chaining through the anchor rotation must visibly misplace the Neck");
 	}
 
+	void Test_RestFrame_ReconstructBindNeckFromSpine2()
+	{
+		namespace RF = DynamicSmpHair::RestFrame;
+
+		// Matches CBBE/vanilla femalebody_1.nif bind geometry (missing NPC Neck [Neck]):
+		// Spine2->Spine1 leans ~6.2 deg backward while true Neck->Spine2 leans ~7.7 deg forward (~14 deg error).
+		const Vec3 spine1Bind{ 0.0f, -4.77f, 80.22f };
+		const Vec3 spine2Bind{ 0.0f, -5.94f, 91.02f };
+		const Vec3 trueNeckBind{ 0.0f, -2.96f, 113.09f };
+
+		Transform spine2BoneToSkin;
+		spine2BoneToSkin.rot = RotZ(0.18f).MulMat(RotX(-0.11f)).MulMat(RotY(0.07f));
+		spine2BoneToSkin.pos = spine2Bind;
+		const Transform spine2SkinToBone = spine2BoneToSkin.Inverse();
+
+		// Local Neck offset in Spine2 bone space is invariant under arbitrary live animation of Spine2.
+		const Vec3 neckLocalInSpine2 = spine2SkinToBone.ApplyPoint(trueNeckBind);
+		Transform  liveSpine2World;
+		liveSpine2World.rot = RotZ(1.15f).MulMat(RotX(0.35f)).MulMat(RotY(-0.22f));
+		liveSpine2World.pos = { 420.0f, -180.0f, 95.0f };
+		const Vec3 liveNeckWorldPos = liveSpine2World.ApplyPoint(neckLocalInSpine2);
+		const Vec3 liveNeckInSpine2 = liveSpine2World.Inverse().ApplyPoint(liveNeckWorldPos);
+
+		Vec3 predNeck{};
+		Require(
+			RF::ReconstructBindNeckFromSpine2(spine2SkinToBone, liveNeckInSpine2, spine1Bind, true, predNeck),
+			"ReconstructBindNeckFromSpine2 must succeed on a valid humanoid Spine2->Neck offset");
+		Require(
+			(predNeck - trueNeckBind).Length() < 1e-4f,
+			"Reconstructed bind Neck must match true bind Neck regardless of live Spine2 pose");
+
+		const Vec3  reconstructedUp = (predNeck - spine2Bind).Normalized();
+		const float reconstructedLeanDeg = std::atan2(reconstructedUp.y, reconstructedUp.z) * 57.29578f;
+		const Vec3  fallbackUp = (spine2Bind - spine1Bind).Normalized();
+		const float fallbackLeanDeg = std::atan2(fallbackUp.y, fallbackUp.z) * 57.29578f;
+		Require(reconstructedLeanDeg > 7.0f && reconstructedLeanDeg < 8.5f,
+			"Reconstructed bind torso up must lean ~7.7 deg forward like live Neck-Spine2");
+		Require(reconstructedLeanDeg - fallbackLeanDeg > 13.0f,
+			"Sanity: fallback Spine2-Spine1 must differ by >13 deg from true Neck-Spine2");
+
+		// Reject implausible offsets (too short, too long, inverted downward, or NaN)
+		Vec3       bad{};
+		const Vec3 shortLocal = spine2SkinToBone.ApplyPoint(spine2Bind + Vec3{ 0.0f, 0.0f, 5.0f });
+		Require(!RF::ReconstructBindNeckFromSpine2(spine2SkinToBone, shortLocal, spine1Bind, true, bad),
+			"Too-short Spine2->Neck (<10u) must be rejected");
+		const Vec3 longLocal = spine2SkinToBone.ApplyPoint(spine2Bind + Vec3{ 0.0f, 0.0f, 45.0f });
+		Require(!RF::ReconstructBindNeckFromSpine2(spine2SkinToBone, longLocal, spine1Bind, true, bad),
+			"Too-long Spine2->Neck (>38u) must be rejected");
+		const Vec3 invertedLocal = spine2SkinToBone.ApplyPoint(spine2Bind + Vec3{ 0.0f, 0.0f, -20.0f });
+		Require(!RF::ReconstructBindNeckFromSpine2(spine2SkinToBone, invertedLocal, spine1Bind, true, bad),
+			"Inverted Spine2->Neck opposite Spine1->Spine2 must be rejected");
+		Require(!RF::ReconstructBindNeckFromSpine2(spine2SkinToBone, { std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f }, spine1Bind, true, bad),
+			"Non-finite Spine2->Neck offset must be rejected");
+	}
+
 	void Test_Physics_CollarLiftOnlyForBackHairOverArmorCollars()
 	{
 		namespace P = DynamicSmpHair::Physics;
@@ -1724,6 +1790,7 @@ int RunPhysicsSolverTests()
 		{ "Physics_CenteredTorsoWalkingLeanBackNoClipping", Test_Physics_CenteredTorsoWalkingLeanBackNoClipping },
 		{ "RestFrame_BindLeanMappingAndPlausibility", Test_RestFrame_BindLeanMappingAndPlausibility },
 		{ "RestFrame_HeadFromPartMeshUsesPositionsNotAnchorRotation", Test_RestFrame_HeadFromPartMeshUsesPositionsNotAnchorRotation },
+		{ "RestFrame_ReconstructBindNeckFromSpine2", Test_RestFrame_ReconstructBindNeckFromSpine2 },
 		{ "Physics_CollarLiftOnlyForBackHairOverArmorCollars", Test_Physics_CollarLiftOnlyForBackHairOverArmorCollars },
 		{ "Physics_BackHairExtraMarginOnlyBehindAndSmooth", Test_Physics_BackHairExtraMarginOnlyBehindAndSmooth },
 		{ "Physics_TorsoBackMotionOnlyWhileTheBodyMoves", Test_Physics_TorsoBackMotionOnlyWhileTheBodyMoves },

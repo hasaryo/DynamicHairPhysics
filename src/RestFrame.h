@@ -117,4 +117,42 @@ namespace DynamicSmpHair::RestFrame
 		const float      leanDeg = std::atan2(torsoUpInHead.y, torsoUpInHead.z) * 57.29577951308232f;
 		return std::isfinite(leanDeg) && leanDeg >= 0.0f && leanDeg <= 20.0f;
 	}
+
+	// Recovers a body/armor mesh's missing bind-pose Neck position in its own skin space from the live
+	// Spine2->Neck offset (Neck is a rigid child of Spine2 in the skeleton, so inv(Spine2.world) * Neck.pos
+	// is animation-invariant, and applying skinToBone[Spine2]^-1 gives the exact point that GPU skinning maps
+	// onto the live Neck bone). Avoids falling back to Spine2-Spine1, which leans ~6 deg backward instead of
+	// ~8 deg forward (~14 deg / ~4-5u upper-back error).
+	[[nodiscard]] inline bool ReconstructBindNeckFromSpine2(
+		const Math::Transform& a_spine2SkinToBone,
+		const Math::Vec3&      a_liveNeckInSpine2,
+		const Math::Vec3&      a_spine1SkinPos,
+		bool                   a_hasSpine1,
+		Math::Vec3&            a_outBindNeckSkin) noexcept
+	{
+		if (!a_liveNeckInSpine2.IsFinite()) {
+			return false;
+		}
+		const Math::Transform spine2ToSkin = a_spine2SkinToBone.Inverse();
+		const Math::Vec3      sp2Skin = spine2ToSkin.pos;
+		const Math::Vec3      neckSkin = spine2ToSkin.ApplyPoint(a_liveNeckInSpine2);
+		if (!sp2Skin.IsFinite() || !neckSkin.IsFinite()) {
+			return false;
+		}
+		const Math::Vec3 up = neckSkin - sp2Skin;
+		const float      len = up.Length();
+		if (!std::isfinite(len) || len < 10.0f || len > 38.0f) {
+			return false;
+		}
+		if (a_hasSpine1 && a_spine1SkinPos.IsFinite()) {
+			const Math::Vec3 lower = sp2Skin - a_spine1SkinPos;
+			if (lower.LengthSq() > 1e-4f && up.Dot(lower) <= 0.0f) {
+				return false;
+			}
+		} else if (up.z < 5.0f) {
+			return false;
+		}
+		a_outBindNeckSkin = neckSkin;
+		return true;
+	}
 }

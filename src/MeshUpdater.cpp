@@ -80,12 +80,6 @@ namespace DynamicSmpHair::MeshUpdater
 			std::memcpy(a_backup.baselineVec4.data(), a_data, static_cast<std::size_t>(a_backup.vertexCount) * 16u);
 		}
 
-		[[nodiscard]] bool DataMatchesBaselineLocked(const void* a_data, const DynamicHairBackup& a_backup)
-		{
-			return a_backup.baselineVec4.size() == a_backup.vertexCount &&
-			       std::memcmp(a_data, a_backup.baselineVec4.data(), static_cast<std::size_t>(a_backup.vertexCount) * 16u) == 0;
-		}
-
 		// Positions only, like HashPositions and DataMatchesFittedLocked: a change to .w alone is not a rewrite.
 		[[nodiscard]] bool DataMatchesBaselineXyzLocked(const float* a_floats, const DynamicHairBackup& a_backup)
 		{
@@ -315,14 +309,14 @@ namespace DynamicSmpHair::MeshUpdater
 
 				if (!backup.pristineTrusted) {
 					// Companion mode: the captured "original" may be a DHH fit. Never write it back; DHH restores
-					// its own originals and DHP re-reads the hair once it settles.
+					// its own originals and DHP re-reads the hair once it settles. Keep baselineVec4 intact so
+					// ResolvePristineAfterYield still sees restores that already landed before yield began.
 					RE::BSSpinLockGuard locker(dynData.lock);
 					if (HasLiveData(shape, backup)) {
 						const auto* floats = static_cast<const float*>(dynData.dynamicData);
 						for (std::uint32_t i = 0; i < vertCount && i < backup.latestVec4.size(); ++i) {
 							backup.latestVec4[i] = { floats[i * 4 + 0], floats[i * 4 + 1], floats[i * 4 + 2], floats[i * 4 + 3] };
 						}
-						CopyDataToBaselineLocked(dynData.dynamicData, backup);
 					}
 					backup.isModified = false;
 					backup.hasActiveSimulation = false;
@@ -799,12 +793,12 @@ namespace DynamicSmpHair::MeshUpdater
 			RE::BSSpinLockGuard locker(dynData.lock);
 			const auto*         floats = static_cast<const float*>(dynData.dynamicData);
 			if (HasLiveData(a_shape, backup) && !DataMatchesBaselineXyzLocked(floats, backup)) {
-				if (DataMatchesFittedLocked(floats, backup)) {
+				if (DataMatchesPristineLocked(floats, backup)) {
+					// The game put the hair's own pose back; DHH re-fits it at render. Keep writing.
+				} else if (DataMatchesFittedLocked(floats, backup)) {
 					// DHH re-applied the fit DHP adopted: harmless, but counted so the pins can be tightened.
 					res.dhhReapplied = true;
 					signals->dhhReapplies.fetch_add(1, std::memory_order_acq_rel);
-				} else if (DataMatchesPristineLocked(floats, backup)) {
-					// The game put the hair's own pose back; DHH re-fits it at render. Keep writing.
 				} else if (!signals->foreignTolerated.load(std::memory_order_acquire)) {
 					// Someone (normally DHH re-fitting) rewrote the hair: never overwrite that, hand over instead.
 					static std::atomic<std::uint32_t> s_logged{ 0 };
@@ -939,9 +933,10 @@ namespace DynamicSmpHair::MeshUpdater
 				const float       tBodyZ = std::clamp((ztVert - collarLift - (-1.5f)) / 3.0f, 0.0f, 1.0f);
 				const float       zoneMask = 1.0f - tBodyZ * tBodyZ * (3.0f - 2.0f * tBodyZ);
 				const float       bodyMask = zoneMask * (1.0f - std::clamp(a_pin, 0.0f, 1.0f));
-				// Below the neck the torso is never optional: hair held to its authored skinning (pinned roots that
-				// run down the nape, rigid cards riding Spine2) still sinks into bodies and armor thicker than the
-				// one it was made on. Capsules keep their pin-relative floors.
+				// Below the neck the torso and fitted limb/armor colliders are never optional: hair held to its
+				// authored skinning (pinned roots running down the nape, rigid cards riding Spine2) still sinks
+				// into bodies and armor thicker than the one it was made on. The neck capsule (c == 0) keeps its
+				// pin-relative floor near scalp roots.
 				const float       torsoMask = a_torsoIgnoresPin ? zoneMask : bodyMask;
 
 				for (int pass = 0; pass < 2; ++pass) {
@@ -972,10 +967,11 @@ namespace DynamicSmpHair::MeshUpdater
 						const float rsd = static_cast<float>(sdRow[c]) * 0.01f;
 						float       safeFloor = 0.0f;
 						if (cap.isFitted) {
+							const float capMask = (a_torsoIgnoresPin && c != 0) ? torsoMask : bodyMask;
 							const float baseFloor = (rsd >= 0.0f)
 							                            ? std::clamp(rsd - 0.02f, 0.0f, vertFittedCapMargin)
 							                            : (rsd - 0.02f);
-							safeFloor = baseFloor + (vertFittedCapMargin - baseFloor) * bodyMask;
+							safeFloor = baseFloor + (vertFittedCapMargin - baseFloor) * capMask;
 						} else if (hasTorsoSurface) {
 							// Inner safety core only when exact torso surface is active
 							safeFloor = (rsd >= 0.0f) ? (std::min)(rsd - 0.02f, 0.0f) : (rsd - 0.02f);
@@ -1402,9 +1398,11 @@ namespace DynamicSmpHair::MeshUpdater
 				const float         dz = floats[si * 4 + 2] - exp[2];
 				if ((dx * dx + dy * dy + dz * dz) > 0.001f) {
 					if (companionMode && backup.interopActive && !signals->foreignTolerated.load(std::memory_order_acquire)) {
-						if (DataMatchesFittedLocked(floats, backup)) {
+						if (DataMatchesPristineLocked(floats, backup)) {
+							// The game put the hair's own pose back; overwrite guard restores DHP's pose.
+						} else if (DataMatchesFittedLocked(floats, backup)) {
 							signals->dhhReapplies.fetch_add(1, std::memory_order_acq_rel);
-						} else if (!DataMatchesPristineLocked(floats, backup)) {
+						} else {
 							// Unknown content (normally a new DHH fit): leave it and let the update loop hand over.
 							signals->foreignPending.store(true, std::memory_order_release);
 							continue;
@@ -1608,36 +1606,90 @@ namespace DynamicSmpHair::MeshUpdater
 			if (!HasLiveData(shape, backup)) {
 				continue;
 			}
-			const auto* floats = static_cast<const float*>(dynData.dynamicData);
-			const bool  changed = !DataMatchesBaselineLocked(dynData.dynamicData, backup);
+			const auto*  floats = static_cast<const float*>(dynData.dynamicData);
+			const bool   hasRendered = backup.vertexCount > 0 && backup.renderedValid && backup.renderedVec4.size() == backup.vertexCount;
+			const float* renderedFloats = hasRendered ? backup.renderedVec4.front().data() : floats;
+
+			const bool updateChangedFromBaseline = !DataMatchesBaselineXyzLocked(floats, backup);
+			const bool renderedChangedFromBaseline =
+				hasRendered ? !DataMatchesBaselineXyzLocked(renderedFloats, backup) : updateChangedFromBaseline;
+			const bool updateDiffersFromRendered =
+				hasRendered && (DhhCompat::Core::MaxPositionDelta(floats, renderedFloats, backup.vertexCount) > 1e-4f);
 
 			if (!backup.pristineTrusted) {
-				if (a_dhhFitted) {
-					// DHP never touched this capture and DHH has since rewritten it: the capture was the
-					// untouched hair, i.e. exactly what DHH fitted from.
-					if (!backup.everWritten && changed) {
-						backup.pristineTrusted = true;
-						++stats.upgraded;
-					}
-				} else if (changed || !backup.everWritten) {
-					// DHH is not fitting: what the hair holds now is what DHH restored (or never changed).
+				bool updateMatchesOriginal = false;
+				bool updateToRenderedIsInward = false;
+				if (a_dhhFitted && hasRendered && updateDiffersFromRendered) {
+					updateMatchesOriginal = (backup.originalPositions.size() == backup.vertexCount);
+					std::vector<Math::Vec3> updateHead(backup.vertexCount);
+					std::vector<Math::Vec3> renderedHead(backup.vertexCount);
+					constexpr float         kTol = 1e-4f;
 					for (std::uint32_t i = 0; i < backup.vertexCount; ++i) {
-						const float x = floats[i * 4 + 0];
-						const float y = floats[i * 4 + 1];
-						const float z = floats[i * 4 + 2];
-						const float w = floats[i * 4 + 3];
-						backup.originalPositions[i] = { x, y, z };
-						backup.restHeadPositions[i] = backup.skinToHead.ApplyPoint({ x, y, z });
-						backup.originalW[i] = w;
-						backup.latestVec4[i] = { x, y, z, w };
+						const Math::Vec3 u{ floats[i * 4 + 0], floats[i * 4 + 1], floats[i * 4 + 2] };
+						const auto&      rv = backup.renderedVec4[i];
+						const Math::Vec3 r{ rv[0], rv[1], rv[2] };
+						if (updateMatchesOriginal) {
+							const auto& o = backup.originalPositions[i];
+							if (std::abs(u.x - o.x) > kTol || std::abs(u.y - o.y) > kTol || std::abs(u.z - o.z) > kTol) {
+								updateMatchesOriginal = false;
+							}
+						}
+						updateHead[i] = backup.skinToHead.ApplyPoint(u);
+						renderedHead[i] = backup.skinToHead.ApplyPoint(r);
 					}
-					backup.hasSkullCache = false;
-					backup.restSkullSignedDist.clear();
-					backup.hasBodyCache = false;
-					backup.isModified = false;
-					backup.hasActiveSimulation = false;
+					const Math::Vec3 skullOrigin = backup.hasSkullCache
+					                                   ? backup.cachedHeadCenter
+					                                   : Math::Vec3{ 0.0f, 1.5f, 3.0f };
+					updateToRenderedIsInward = DhhCompat::Core::IsInwardDeformation(updateHead, renderedHead, skullOrigin);
+				}
+
+				const auto action = DhhCompat::Core::DecidePristineAfterYield(
+					a_dhhFitted,
+					backup.everWritten,
+					hasRendered,
+					renderedChangedFromBaseline,
+					updateChangedFromBaseline,
+					updateDiffersFromRendered,
+					updateMatchesOriginal,
+					updateToRenderedIsInward);
+
+				if (action == DhhCompat::Core::PristineResolveAction::kConfirmExisting) {
 					backup.pristineTrusted = true;
-					++stats.recaptured;
+					++stats.upgraded;
+				} else if (action == DhhCompat::Core::PristineResolveAction::kRecaptureFromUpdate) {
+					bool allFinite = true;
+					for (std::uint32_t i = 0; i < backup.vertexCount; ++i) {
+						if (!std::isfinite(floats[i * 4 + 0]) ||
+						    !std::isfinite(floats[i * 4 + 1]) ||
+						    !std::isfinite(floats[i * 4 + 2])) {
+							allFinite = false;
+							break;
+						}
+					}
+					if (allFinite) {
+						// Recapture the pristine rest pose from Update while preserving renderedVec4 so
+						// CompanionApplyFit immediately diffs pristine vs DHH's rendered fit.
+						for (std::uint32_t i = 0; i < backup.vertexCount; ++i) {
+							const float x = floats[i * 4 + 0];
+							const float y = floats[i * 4 + 1];
+							const float z = floats[i * 4 + 2];
+							const float w = floats[i * 4 + 3];
+							backup.originalPositions[i] = { x, y, z };
+							backup.restHeadPositions[i] = backup.skinToHead.ApplyPoint({ x, y, z });
+							backup.originalW[i] = w;
+							backup.latestVec4[i] = { x, y, z, w };
+						}
+						backup.hasSkullCache = false;
+						backup.restSkullSignedDist.clear();
+						backup.hasBodyCache = false;
+						backup.rigidZoneAsset = nullptr;
+						backup.rigidZoneVerts.clear();
+						backup.rigidZoneWritten = false;
+						backup.isModified = false;
+						backup.hasActiveSimulation = false;
+						backup.pristineTrusted = true;
+						++stats.recaptured;
+					}
 				}
 			}
 			if (!backup.pristineTrusted) {

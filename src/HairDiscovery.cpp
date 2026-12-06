@@ -690,6 +690,45 @@ namespace DynamicSmpHair::HairDiscovery
 				}
 			}
 
+			// Body meshes (CBBE/3BA/vanilla) and open-collar armors rarely skin to NPC Neck [Neck]. Reconstruct
+			// its exact bind position in refSM's skin space from the live Spine2->Neck offset (or a secondary
+			// shape that carries both) so Bind Torso Space matches the live Neck->Spine2 frame instead of tilting
+			// backward along Spine2->Spine1 (~14 deg / ~4-5u inward error across the upper back and shoulder blades).
+			if (!bindValid[kNeck] && refSM.hasBone[kSpine2] && bindValid[kSpine2]) {
+				const auto* liveSp2 = a_bones.bones[kSpine2].get();
+				const auto* liveNk = a_bones.bones[kNeck].get();
+				if (liveSp2 && liveNk) {
+					const Math::Vec3 liveNeckInSp2 = Math::FromNi(liveSp2->world.Invert() * liveNk->world.translate);
+					Math::Vec3       predNeck{};
+					if (RestFrame::ReconstructBindNeckFromSpine2(
+							refSM.skinToBone[kSpine2],
+							liveNeckInSp2,
+							bindSkinPos[kSpine1],
+							bindValid[kSpine1],
+							predNeck)) {
+						bindSkinPos[kNeck] = predNeck;
+						bindValid[kNeck] = true;
+					}
+				}
+				if (!bindValid[kNeck]) {
+					for (const auto& sm : shapeMaps) {
+						if (sm.hasBone[kNeck] && sm.hasBone[kSpine2]) {
+							const Math::Transform smToRef = refSM.skinToBone[kSpine2].Inverse().Compose(sm.skinToBone[kSpine2]);
+							const Math::Vec3      cand = smToRef.ApplyPoint(sm.skinToBone[kNeck].Inverse().pos);
+							if (cand.IsFinite()) {
+								const float len = (cand - bindSkinPos[kSpine2]).Length();
+								if (len >= 10.0f && len <= 38.0f &&
+								    (!bindValid[kSpine1] || (cand - bindSkinPos[kSpine2]).Dot(bindSkinPos[kSpine2] - bindSkinPos[kSpine1]) > 0.0f)) {
+									bindSkinPos[kNeck] = cand;
+									bindValid[kNeck] = true;
+									break;
+								}
+							}
+						}
+					}
+				}
+			}
+
 			Math::Vec3 bindUp{ 0.0f, 0.0f, 1.0f };
 			if (bindValid[kNeck] && bindValid[kSpine2]) {
 				const Math::Vec3 u = (bindSkinPos[kNeck] - bindSkinPos[kSpine2]).Normalized();
@@ -755,6 +794,11 @@ namespace DynamicSmpHair::HairDiscovery
 					hasBoneToBind[i] = true;
 				}
 			}
+			// Keep the reconstructed Neck position available for spine knots, liveScale, and head-frame anchoring
+			// without exposing a fake boneToBindTorso rotation for secondary shape alignment.
+			if (!hasBoneToBind[kNeck] && bindValid[kNeck]) {
+				bindBonePos[kNeck] = refSkinToBindTorso.ApplyPoint(bindSkinPos[kNeck]);
+			}
 			if (refSM.hasLHand) {
 				const Math::Vec3 p = refSkinToBindTorso.ApplyPoint(refSM.lHandSkinToBone.Inverse().pos);
 				if (p.IsFinite()) {
@@ -813,7 +857,8 @@ namespace DynamicSmpHair::HairDiscovery
 				}
 			}
 
-			if (hasBoneToBind[kNeck] && hasBoneToBind[kSpine2]) {
+			const bool hasNeckBindPos = hasBoneToBind[kNeck] || bindValid[kNeck];
+			if (hasNeckBindPos && hasBoneToBind[kSpine2]) {
 				profile.bindNeckToSpine2Len = std::clamp((bindBonePos[kNeck] - bindBonePos[kSpine2]).Length(), 14.0f, 34.0f);
 			}
 
@@ -822,7 +867,7 @@ namespace DynamicSmpHair::HairDiscovery
 			// have to assume the torso stands straight under the head, which it never does in Skyrim's bind pose.
 			{
 				constexpr auto kHead = static_cast<std::size_t>(CollisionBoneId::kHead);
-				const Math::Vec3 neckInTorso = hasBoneToBind[kNeck] ? bindBonePos[kNeck] : Math::Vec3{};
+				const Math::Vec3 neckInTorso = hasNeckBindPos ? bindBonePos[kNeck] : Math::Vec3{};
 
 				// Only when the reference mesh itself carries the Head bone: a Head propagated from a secondary shape was
 				// chained through an anchor bone's rotation, which drifts between meshes.
@@ -866,7 +911,8 @@ namespace DynamicSmpHair::HairDiscovery
 						const std::string_view geomName = SafeStr(a_geom->name.c_str());
 						for (std::size_t ai = 0; ai < kHeadAnchors.size(); ++ai) {
 							const std::size_t aid = kHeadAnchors[ai];
-							if (!hasBone[aid] || !hasBoneToBind[aid]) {
+							const bool        hasAnchorPos = hasBoneToBind[aid] || (aid == kNeck && hasNeckBindPos);
+							if (!hasBone[aid] || !hasAnchorPos) {
 								continue;
 							}
 							const int score = static_cast<int>(kHeadAnchors.size() - ai) * 10 +
@@ -907,7 +953,7 @@ namespace DynamicSmpHair::HairDiscovery
 			std::vector<SpineKnot> bindSpineKnots;
 			bindSpineKnots.reserve(5);
 			auto addKnot = [&](std::size_t a_id) {
-				if (hasBoneToBind[a_id]) {
+				if (hasBoneToBind[a_id] || (a_id == kNeck && hasNeckBindPos)) {
 					bindSpineKnots.push_back({ bindBonePos[a_id].z, bindBonePos[a_id].x, bindBonePos[a_id].y });
 				}
 			};

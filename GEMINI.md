@@ -27,3 +27,13 @@ xmake build -y DynamicSmpHairTests && xmake run DynamicSmpHairTests
 
 - Package release archives from `final/` (containing `SKSE/`) as `.7z` (e.g. `DynamicSmpHair.7z`).
 - Give test/uncommitted builds a `_Test` suffix before the extension (e.g. `DynamicSmpHair_Test.7z`). Only builds from committed/release code keep the plain name.
+
+## DHH Compatibility Goals
+
+DSH must work alongside **stock Dynamic Helmet Hair (DHH) 1.3.4**, with no changes to DHH and no interop handshake ("companion mode").
+- **No helmet:** DSH owns the hair and runs physics.
+- **Helmet on:** DHH fits the hair under the helmet. DSH keeps physics running on top of DHH's fit: pins hold DHH's shape, loose strands still move. Never move DHH's sentinel vertices (they must stay within sqrt(0.001) of DHH's write, or DHH re-applies its fit every frame and the hair flickers).
+- **Helmet removed:** physics come back right away, with no deformed leftover fit.
+- **No hand-off loops:** the game's per-frame reset to the original pose is not a foreign write. Keep the loop breaker (tolerated writes) so DSH and DHH never fight over the buffer.
+- **Collisions:** hair must not clip into the body, armor, or neck, whether standing, walking, or naked; this includes stiff, spine-weighted strands. Collision pushes never apply to DHH-fitted vertices.
+- **Known open issue:** loading a save with a helmet on can make DSH treat DHH's fit as the hair's rest pose ("0 placed by DHH" in the log).

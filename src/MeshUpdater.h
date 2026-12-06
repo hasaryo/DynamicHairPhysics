@@ -50,6 +50,11 @@ namespace DynamicSmpHair::MeshUpdater
 		std::vector<float>                                                        restVertTorsoFwd;
 		Physics::TorsoFrame                                                       prevTorsoFrame{};  // last write's torso frame
 		float                                                                     walkMargin{ 0.0f }; // back clearance from body motion
+		// Vertices the analyzer keeps rigid (authored skinning) whose rest pose is below the jaw; refreshed per asset
+		std::vector<std::uint32_t>                                                rigidZoneVerts;
+		const void*                                                               rigidZoneAsset{ nullptr };
+		std::size_t                                                               rigidZoneActiveCount{ 0 };
+		bool                                                                      rigidZoneWritten{ false };
 
 		// Phase 4 DynamicHelmetHair interop fitted pose + interior pin mask
 		bool                    interopActive{ false };

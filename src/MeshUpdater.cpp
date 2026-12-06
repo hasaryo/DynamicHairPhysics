@@ -186,6 +186,28 @@ namespace DynamicSmpHair::MeshUpdater
 			}
 		}
 
+		void RefreshRigidBodyZoneLocked(DynamicHairBackup& a_backup, const Analysis::AnalyzedHairAsset& a_asset)
+		{
+			if (a_backup.rigidZoneAsset == &a_asset && a_backup.rigidZoneActiveCount == a_asset.activeVertexIndices.size()) {
+				return;
+			}
+			a_backup.rigidZoneAsset = &a_asset;
+			a_backup.rigidZoneActiveCount = a_asset.activeVertexIndices.size();
+			a_backup.rigidZoneVerts.clear();
+			std::vector<std::uint8_t> active(a_backup.vertexCount, 0);
+			for (const std::uint32_t v : a_asset.activeVertexIndices) {
+				if (v < a_backup.vertexCount) {
+					active[v] = 1;
+				}
+			}
+			for (std::uint32_t v = 0; v < a_backup.vertexCount && v < a_backup.restHeadPositions.size(); ++v) {
+				// Below the jaw (the Neck sits at z=-7.3; collar lift reaches z_t=+4 plus the 1.5 fade).
+				if (!active[v] && a_backup.restHeadPositions[v].z < -1.5f) {
+					a_backup.rigidZoneVerts.push_back(v);
+				}
+			}
+		}
+
 		void CalibrateBodyDistancesLocked(
 			DynamicHairBackup&          a_backup,
 			const Physics::ColliderSet& a_restColliders)
@@ -904,7 +926,7 @@ namespace DynamicSmpHair::MeshUpdater
 		float         maxDispSq = 0.0f;
 		std::uint32_t maxIdx = 0;
 
-		const auto clampBodyAndSkullTarget = [&](std::uint32_t a_v, Math::Vec3& a_headTarget, float a_pin, const std::vector<float>& a_restSkullSD) {
+		const auto clampBodyAndSkullTarget = [&](std::uint32_t a_v, Math::Vec3& a_headTarget, float a_pin, const std::vector<float>& a_restSkullSD, bool a_torsoIgnoresPin) {
 			if (a_enableCollisions && (anyBodyCapsule || hasTorsoSurface) && backup.hasBodyCache && a_v < backup.restBodySDCenti.size()) {
 				const auto&       sdRow = backup.restBodySDCenti[a_v];
 				const float       sideStr = backup.restVertSideStrength[a_v];
@@ -915,16 +937,21 @@ namespace DynamicSmpHair::MeshUpdater
 				                               : (a_headTarget.z + 7.3f);
 				const float       collarLift = Physics::CollarMaskLift(a_colliders.torsoSurface, side);
 				const float       tBodyZ = std::clamp((ztVert - collarLift - (-1.5f)) / 3.0f, 0.0f, 1.0f);
-				const float       bodyMask = (1.0f - tBodyZ * tBodyZ * (3.0f - 2.0f * tBodyZ)) * (1.0f - std::clamp(a_pin, 0.0f, 1.0f));
+				const float       zoneMask = 1.0f - tBodyZ * tBodyZ * (3.0f - 2.0f * tBodyZ);
+				const float       bodyMask = zoneMask * (1.0f - std::clamp(a_pin, 0.0f, 1.0f));
+				// Below the neck the torso is never optional: hair held to its authored skinning (pinned roots that
+				// run down the nape, rigid cards riding Spine2) still sinks into bodies and armor thicker than the
+				// one it was made on. Capsules keep their pin-relative floors.
+				const float       torsoMask = a_torsoIgnoresPin ? zoneMask : bodyMask;
 
 				for (int pass = 0; pass < 2; ++pass) {
 					bool hitPass = false;
 
-					if (hasTorsoSurface && bodyMask > 1e-3f) {
+					if (hasTorsoSurface && torsoMask > 1e-3f) {
 						if (Physics::ProjectPointOutsideTorsoSurfaceDirectional(
 								a_headTarget,
 								a_colliders,
-								(vertSurfMargin + Physics::BackHairExtraMargin(sideStr, backup.walkMargin)) * bodyMask,
+								(vertSurfMargin + Physics::BackHairExtraMargin(sideStr, backup.walkMargin)) * torsoMask,
 								side,
 								inBodyZone)) {
 							hitPass = true;
@@ -1033,7 +1060,7 @@ namespace DynamicSmpHair::MeshUpdater
 						}
 						const Math::Vec3 pHeadBase = L.MulVec(backup.fittedSkinPositions[v]) + t;
 						Math::Vec3       pHeadTarget = pHeadBase * effectivePin + pSim * (1.0f - effectivePin);
-						clampBodyAndSkullTarget(v, pHeadTarget, effectivePin, backup.fittedSkullSignedDist);
+						clampBodyAndSkullTarget(v, pHeadTarget, effectivePin, backup.fittedSkullSignedDist, false);
 
 						Math::Mat3 invL{};
 						if (L.TryInvert(invL, 0.05f)) {
@@ -1043,7 +1070,7 @@ namespace DynamicSmpHair::MeshUpdater
 						}
 					} else {
 						Math::Vec3 pHeadTarget = pRestHead * effectivePin + pSim * (1.0f - effectivePin);
-						clampBodyAndSkullTarget(v, pHeadTarget, effectivePin, backup.fittedSkullSignedDist);
+						clampBodyAndSkullTarget(v, pHeadTarget, effectivePin, backup.fittedSkullSignedDist, false);
 						pDyn = backup.headToSkin.ApplyPoint(pHeadTarget);
 					}
 				}
@@ -1090,7 +1117,7 @@ namespace DynamicSmpHair::MeshUpdater
 					}
 					const Math::Vec3 pHeadBase = L.MulVec(backup.originalPositions[v]) + t;
 					Math::Vec3       pHeadTarget = pHeadBase * pin + pSim * (1.0f - pin);
-					clampBodyAndSkullTarget(v, pHeadTarget, pin, backup.restSkullSignedDist);
+					clampBodyAndSkullTarget(v, pHeadTarget, pin, backup.restSkullSignedDist, true);
 
 					Math::Mat3 invL{};
 					if (L.TryInvert(invL, 0.05f)) {
@@ -1100,7 +1127,7 @@ namespace DynamicSmpHair::MeshUpdater
 					}
 				} else {
 					Math::Vec3 pHeadTarget = backup.restHeadPositions[v] * pin + pSim * (1.0f - pin);
-					clampBodyAndSkullTarget(v, pHeadTarget, pin, backup.restSkullSignedDist);
+					clampBodyAndSkullTarget(v, pHeadTarget, pin, backup.restSkullSignedDist, true);
 					pDyn = backup.headToSkin.ApplyPoint(pHeadTarget);
 				}
 
@@ -1119,6 +1146,60 @@ namespace DynamicSmpHair::MeshUpdater
 				}
 			}
 			res.activeVertsWritten = static_cast<std::uint32_t>(a_asset.activeVertexIndices.size());
+
+			// Rigid vertices below the jaw ride their authored skinning; nothing else moves them, so push the ones
+			// the body or armor swallowed back out (and give the rest their own pose back).
+			if (a_enableCollisions && (anyBodyCapsule || hasTorsoSurface) && backup.hasBodyCache) {
+				RefreshRigidBodyZoneLocked(backup, a_asset);
+				for (const std::uint32_t v : backup.rigidZoneVerts) {
+					Math::Vec3 pDyn = backup.originalPositions[v];
+					if (useMultiBone && v < backup.skinWeights.size() && backup.skinWeights[v].hasNonHead) {
+						const auto& sw = backup.skinWeights[v];
+						Math::Mat3  L = Math::Mat3::Zero();
+						Math::Vec3  t{};
+						for (std::uint8_t k = 0; k < sw.count; ++k) {
+							L += boneLin[sw.boneIdx[k]] * sw.weight[k];
+							t += boneTrans[sw.boneIdx[k]] * sw.weight[k];
+						}
+						const Math::Vec3 pBase = L.MulVec(backup.originalPositions[v]) + t;
+						Math::Vec3       pTarget = pBase;
+						clampBodyAndSkullTarget(v, pTarget, 1.0f, backup.restSkullSignedDist, true);
+						if ((pTarget - pBase).LengthSq() > 1e-8f) {
+							Math::Mat3 invL{};
+							pDyn = L.TryInvert(invL, 0.05f) ? invL.MulVec(pTarget - t) : backup.headToSkin.ApplyPoint(pTarget);
+						}
+					} else {
+						Math::Vec3 pTarget = backup.restHeadPositions[v];
+						clampBodyAndSkullTarget(v, pTarget, 1.0f, backup.restSkullSignedDist, true);
+						if ((pTarget - backup.restHeadPositions[v]).LengthSq() > 1e-8f) {
+							pDyn = backup.headToSkin.ApplyPoint(pTarget);
+						}
+					}
+					if (!pDyn.IsFinite()) {
+						pDyn = backup.originalPositions[v];
+					}
+					backup.latestVec4[v][0] = pDyn.x;
+					backup.latestVec4[v][1] = pDyn.y;
+					backup.latestVec4[v][2] = pDyn.z;
+
+					const float dSq = (pDyn - backup.originalPositions[v]).LengthSq();
+					if (dSq > maxDispSq) {
+						maxDispSq = dSq;
+						maxIdx = v;
+					}
+				}
+				backup.rigidZoneWritten = true;
+			} else if (backup.rigidZoneWritten) {
+				// Collisions went away: hand the rigid vertices their authored pose back.
+				for (const std::uint32_t v : backup.rigidZoneVerts) {
+					if (v < backup.latestVec4.size() && v < backup.originalPositions.size()) {
+						backup.latestVec4[v][0] = backup.originalPositions[v].x;
+						backup.latestVec4[v][1] = backup.originalPositions[v].y;
+						backup.latestVec4[v][2] = backup.originalPositions[v].z;
+					}
+				}
+				backup.rigidZoneWritten = false;
+			}
 		}
 
 		PadBoundsIfNeededLocked(a_shape, backup, a_asset.regime);

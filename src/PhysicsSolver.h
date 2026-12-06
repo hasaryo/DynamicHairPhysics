@@ -47,14 +47,51 @@ namespace DynamicSmpHair::Physics
 	};
 
 	// How far the body collision zone extends above the Neck for back-side hair (side < 0). Armor collars that
-	// rise past the Neck fill grid rows above z_t = 0; a bare body stops at 0 through the nape taper, so it gets
-	// no lift. Front and undecided hair keep the bare-neck fade, so collar fills never push bangs off the throat.
+	// rise past the Neck fill grid rows above z_t = 0 (up to the grid top); a bare body stops at 0 through the
+	// nape taper, so it gets no lift. Front and undecided hair keep the bare-neck fade, so collar fills never push
+	// bangs off the throat.
 	[[nodiscard]] inline float CollarMaskLift(const TorsoSurfaceGrid& a_grid, std::int8_t a_side) noexcept
 	{
 		if (a_side >= 0 || !a_grid.valid) {
 			return 0.0f;
 		}
-		return std::clamp(a_grid.activeZMax, 0.0f, 2.0f);
+		return std::clamp(a_grid.activeZMax, 0.0f, TorsoSurfaceGrid::kZMax);
+	}
+
+	// Extra torso clearance for back hair (side strength -1 back .. +1 front). Card faces bridge the back between
+	// vertices and the fitted envelope keeps a robust, not absolute, maximum, so back strands sit a little further
+	// out; while walking the body also moves under the hair (a_walkMotion, see TorsoBackMotion), capped at 0.8.
+	// Smooth in the side strength so there is no seam where the side hint flips.
+	[[nodiscard]] inline float BackHairExtraMargin(float a_sideStrength, float a_walkMotion = 0.0f) noexcept
+	{
+		return (0.25f + std::clamp(a_walkMotion, 0.0f, 0.8f)) * std::clamp(-a_sideStrength, 0.0f, 1.0f);
+	}
+
+	// The torso frame of a collider set (head space), kept from one frame to the next.
+	struct TorsoFrame
+	{
+		bool       valid{ false };
+		Math::Vec3 origin{};
+		Math::Vec3 right{ 1.0f, 0.0f, 0.0f };
+		Math::Vec3 fwd{ 0.0f, 1.0f, 0.0f };
+		Math::Vec3 up{ 0.0f, 0.0f, 1.0f };
+	};
+	// How far the back (points 10 units behind the spine, Neck to lower back) moved relative to the head since the
+	// last frame. Zero while standing still; walking makes it grow. A jump over 3 units is a teleport or a resumed
+	// upload, not motion, and reads as 0.
+	[[nodiscard]] inline float TorsoBackMotion(const TorsoFrame& a_prev, const TorsoFrame& a_now) noexcept
+	{
+		if (!a_prev.valid || !a_now.valid) {
+			return 0.0f;
+		}
+		constexpr std::array<float, 4> kProbeZ{ -6.0f, -18.0f, -30.0f, -42.0f };
+		float                          motion = 0.0f;
+		for (const float z : kProbeZ) {
+			const Math::Vec3 pNow = a_now.origin + a_now.fwd * -10.0f + a_now.up * z;
+			const Math::Vec3 pPrev = a_prev.origin + a_prev.fwd * -10.0f + a_prev.up * z;
+			motion = (std::max)(motion, (pNow - pPrev).Length());
+		}
+		return motion > 3.0f ? 0.0f : motion;
 	}
 
 	struct ColliderSet
@@ -72,6 +109,11 @@ namespace DynamicSmpHair::Physics
 		Math::Vec3 torsoFwd{ 0.0f, 1.0f, 0.0f };
 		Math::Vec3 torsoUp{ 0.0f, 0.0f, 1.0f };
 	};
+
+	[[nodiscard]] inline TorsoFrame TorsoFrameOf(const ColliderSet& a_colliders) noexcept
+	{
+		return { a_colliders.torsoValid, a_colliders.torsoOrigin, a_colliders.torsoRight, a_colliders.torsoFwd, a_colliders.torsoUp };
+	}
 
 	void EvalEllipsoidSignedDist(
 		const Math::Vec3&        a_p,

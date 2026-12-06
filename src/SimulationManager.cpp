@@ -388,7 +388,7 @@ namespace DynamicSmpHair
 			std::uint32_t                  escalation{ 0 };
 			std::deque<double>             reapplyTimes;
 			std::uint64_t                  quickSignature{ 0 };
-			std::uint32_t                  idleRewrites{ 0 };  // HairRewritten hand-offs in a row DHH did nothing in
+			std::uint32_t                  idleRewrites{ 0 };  // HairRewritten hand-offs in a row under one DHH decision
 			bool                           toleratingForeign{ false };
 			DhhCompanionDiag               diag;
 		};
@@ -626,13 +626,13 @@ namespace DynamicSmpHair
 				changed = c.changedDuringYield;
 				waited = NowSeconds() - c.yieldFirstStart;
 				c.yielding = false;
-				// The hair was rewritten, yet DHH's decision is the same and nothing changed while DHP waited:
-				// that writer is not DHH. Hand-offs to it would only repeat, so its writes are overwritten until
-				// DHH's decision changes.
+				// The hair keeps being rewritten while DHH's decision stays the same: DHH only re-fits when that
+				// decision changes, so the writer is not DHH. Hand-offs to it would only repeat, so its writes are
+				// overwritten until DHH's decision changes.
 				const bool sameDecision = c.hasAdopted && c.adoptedSignature == view.signature;
-				if (!sameDecision) {
+				if (!sameDecision || reason != "HairRewritten") {
 					c.idleRewrites = 0;
-				} else if (reason == "HairRewritten" && !changed) {
+				} else {
 					++c.idleRewrites;
 				}
 				tolerate = c.idleRewrites >= kIdleRewritesBeforeTolerate;
@@ -817,6 +817,9 @@ namespace DynamicSmpHair
 					std::scoped_lock lock(g_companionMutex);
 					auto&            c = g_companion;
 					c.diag.dhhState = DhhCompat::StateToString(view.state);
+					if (c.yielding && view.state != DhhCompat::DhhState::kFitted) {
+						c.waitForFit = 0.0;  // the helmet is off: DHH has no fit to write
+					}
 					if (!c.yielding && (!c.hasAdopted || view.signature != c.adoptedSignature)) {
 						if (!c.hasAdopted && view.state != DhhCompat::DhhState::kFitted) {
 							// Nothing for DHH to fit: follow it right away.
@@ -1601,10 +1604,15 @@ namespace DynamicSmpHair
 
 		void Hook_FaceGenOnVisible(RE::BSFaceGenNiNode* a_this, RE::NiCullingProcess& a_process, std::int32_t a_alphaGroupIndex)
 		{
-			if (a_this && Settings::IsEnabled()) {
+			const bool enabled = a_this && Settings::IsEnabled();
+			if (enabled) {
 				MeshUpdater::OnFaceNodeVisible(a_this, g_frameCounter.load(std::memory_order_relaxed));
 			}
 			g_origFaceGenOnVisible(a_this, a_process, a_alphaGroupIndex);
+			if (enabled) {
+				// DHH's re-apply runs inside this chain: what the hair holds now is what DHH wants rendered.
+				MeshUpdater::OnFaceNodeRendered(a_this, g_frameCounter.load(std::memory_order_relaxed));
+			}
 		}
 
 		void Hook_PlayerUpdate(RE::PlayerCharacter* a_this, float a_delta)
@@ -2047,7 +2055,7 @@ namespace DynamicSmpHair
 							a_event->equipped ? "HeadgearEquipped" : "HeadgearUnequipped",
 							true,
 							kYieldMinWaitDhhChange,
-							view.state == DhhCompat::DhhState::kFitted ? kYieldWaitForFitSeconds : 0.0);
+							(a_event->equipped && view.state == DhhCompat::DhhState::kFitted) ? kYieldWaitForFitSeconds : 0.0);
 					}
 				}
 			}

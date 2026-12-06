@@ -21,6 +21,7 @@ namespace DynamicSmpHair::MeshUpdater
 		{
 			RE::BSFaceGenNiNode*                                                faceNode{ nullptr };
 			std::uint64_t                                                       lastVisibleFrame{ 0 };
+			std::uint64_t                                                       lastRenderedFrame{ ~0ULL };
 			std::unordered_map<const RE::BSDynamicTriShape*, DynamicHairBackup> backups;
 		};
 
@@ -97,6 +98,25 @@ namespace DynamicSmpHair::MeshUpdater
 				if (std::abs(a_floats[i * 4 + 0] - b[0]) > kTol ||
 				    std::abs(a_floats[i * 4 + 1] - b[1]) > kTol ||
 				    std::abs(a_floats[i * 4 + 2] - b[2]) > kTol) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		// True when the buffer holds the hair's own rest pose: the game re-sets it during its update on some setups
+		// (every frame), and DHH re-fits at render. Not a new DHH fit, so DHP keeps writing.
+		[[nodiscard]] bool DataMatchesPristineLocked(const float* a_floats, const DynamicHairBackup& a_backup)
+		{
+			if (!a_backup.pristineTrusted || a_backup.originalPositions.size() != a_backup.vertexCount) {
+				return false;
+			}
+			constexpr float kTol = 0.02f;
+			for (std::uint32_t i = 0; i < a_backup.vertexCount; ++i) {
+				const auto& o = a_backup.originalPositions[i];
+				if (std::abs(a_floats[i * 4 + 0] - o.x) > kTol ||
+				    std::abs(a_floats[i * 4 + 1] - o.y) > kTol ||
+				    std::abs(a_floats[i * 4 + 2] - o.z) > kTol) {
 					return false;
 				}
 			}
@@ -761,6 +781,8 @@ namespace DynamicSmpHair::MeshUpdater
 					// DHH re-applied the fit DHP adopted: harmless, but counted so the pins can be tightened.
 					res.dhhReapplied = true;
 					signals->dhhReapplies.fetch_add(1, std::memory_order_acq_rel);
+				} else if (DataMatchesPristineLocked(floats, backup)) {
+					// The game put the hair's own pose back; DHH re-fits it at render. Keep writing.
 				} else if (!signals->foreignTolerated.load(std::memory_order_acquire)) {
 					// Someone (normally DHH re-fitting) rewrote the hair: never overwrite that, hand over instead.
 					static std::atomic<std::uint32_t> s_logged{ 0 };
@@ -798,6 +820,13 @@ namespace DynamicSmpHair::MeshUpdater
 		}
 
 		const float vertSurfMargin = std::clamp(a_collisionMargin * 1.00f + 0.05f, 0.32f, 0.95f);
+		// Walking moves the body under the hair from one frame to the next: back hair gets that much more room,
+		// rising at once and easing off over ~0.3 s, so standing still adds nothing.
+		{
+			const Physics::TorsoFrame torsoNow = Physics::TorsoFrameOf(a_colliders);
+			backup.walkMargin = (std::max)(Physics::TorsoBackMotion(backup.prevTorsoFrame, torsoNow), backup.walkMargin * 0.85f);
+			backup.prevTorsoFrame = torsoNow;
+		}
 		const float vertFittedCapMargin = std::clamp(a_collisionMargin * 0.50f, 0.16f, 0.55f);
 		const float vertParamMargin = std::clamp(a_collisionMargin, 0.25f, 0.95f);
 		const bool  hasTorsoSurface = a_enableCollisions && a_colliders.torsoValid && a_colliders.torsoSurface.valid;
@@ -895,7 +924,7 @@ namespace DynamicSmpHair::MeshUpdater
 						if (Physics::ProjectPointOutsideTorsoSurfaceDirectional(
 								a_headTarget,
 								a_colliders,
-								vertSurfMargin * bodyMask,
+								(vertSurfMargin + Physics::BackHairExtraMargin(sideStr, backup.walkMargin)) * bodyMask,
 								side,
 								inBodyZone)) {
 							hitPass = true;
@@ -1294,7 +1323,7 @@ namespace DynamicSmpHair::MeshUpdater
 					if (companionMode && backup.interopActive && !signals->foreignTolerated.load(std::memory_order_acquire)) {
 						if (DataMatchesFittedLocked(floats, backup)) {
 							signals->dhhReapplies.fetch_add(1, std::memory_order_acq_rel);
-						} else {
+						} else if (!DataMatchesPristineLocked(floats, backup)) {
 							// Unknown content (normally a new DHH fit): leave it and let the update loop hand over.
 							signals->foreignPending.store(true, std::memory_order_release);
 							continue;
@@ -1308,6 +1337,53 @@ namespace DynamicSmpHair::MeshUpdater
 					g_totalOverwriteGuards.fetch_add(1, std::memory_order_relaxed);
 				}
 			}
+		}
+	}
+
+	void OnFaceNodeRendered(const RE::BSFaceGenNiNode* a_faceNode, std::uint64_t a_frame)
+	{
+		if (!a_faceNode) {
+			return;
+		}
+		RE::FormID actorID = 0;
+		{
+			std::shared_lock lock(g_meshMutex);
+			const auto       faceIt = g_faceNodeToActor.find(a_faceNode);
+			if (faceIt == g_faceNodeToActor.end()) {
+				return;
+			}
+			const ActorSignals* signals = FindSignalsLocked(faceIt->second);
+			if (!signals ||
+			    !signals->companionMode.load(std::memory_order_acquire) ||
+			    !signals->writeSuspended.load(std::memory_order_acquire)) {
+				return;
+			}
+			const auto actorIt = g_actorStates.find(faceIt->second);
+			if (actorIt == g_actorStates.end() || actorIt->second.lastRenderedFrame == a_frame) {
+				return;
+			}
+			actorID = faceIt->second;
+		}
+
+		std::unique_lock lock(g_meshMutex);
+		const auto       actorIt = g_actorStates.find(actorID);
+		if (actorIt == g_actorStates.end() || actorIt->second.lastRenderedFrame == a_frame) {
+			return;
+		}
+		actorIt->second.lastRenderedFrame = a_frame;
+		for (auto& [shapePtr, backup] : actorIt->second.backups) {
+			if (!backup.shapeRef || backup.shapeRef.get() != shapePtr) {
+				continue;
+			}
+			auto*               shape = const_cast<RE::BSDynamicTriShape*>(shapePtr);
+			auto&               dynData = shape->GetDynamicTrishapeRuntimeData();
+			RE::BSSpinLockGuard locker(dynData.lock);
+			if (!HasLiveData(shape, backup)) {
+				continue;
+			}
+			backup.renderedVec4.resize(backup.vertexCount);
+			std::memcpy(backup.renderedVec4.data(), dynData.dynamicData, static_cast<std::size_t>(backup.vertexCount) * 16u);
+			backup.renderedValid = true;
 		}
 	}
 
@@ -1364,7 +1440,16 @@ namespace DynamicSmpHair::MeshUpdater
 			return;
 		}
 		std::unique_lock lock(g_meshMutex);
-		GetSignalsLocked(a_actorID).writeSuspended.store(a_suspended, std::memory_order_release);
+		const bool       was = GetSignalsLocked(a_actorID).writeSuspended.exchange(a_suspended, std::memory_order_acq_rel);
+		if (was != a_suspended) {
+			// A new wait starts from a fresh render copy; resumed writes make the old one stale.
+			if (auto it = g_actorStates.find(a_actorID); it != g_actorStates.end()) {
+				it->second.lastRenderedFrame = ~0ULL;
+				for (auto& [_, backup] : it->second.backups) {
+					backup.renderedValid = false;
+				}
+			}
+		}
 	}
 
 	void SetForeignWritesTolerated(RE::FormID a_actorID, bool a_tolerated)
@@ -1406,7 +1491,10 @@ namespace DynamicSmpHair::MeshUpdater
 			auto&               dynData = shape->GetDynamicTrishapeRuntimeData();
 			std::uint64_t       shapeHash = 0;
 			bool                live = false;
-			{
+			if (backup.renderedValid && backup.renderedVec4.size() == backup.vertexCount) {
+				shapeHash = DhhCompat::Core::HashPositions(backup.renderedVec4.front().data(), backup.vertexCount);
+				live = true;
+			} else {
 				RE::BSSpinLockGuard locker(dynData.lock);
 				if (HasLiveData(shape, backup)) {
 					shapeHash = DhhCompat::Core::HashPositions(static_cast<const float*>(dynData.dynamicData), backup.vertexCount);
@@ -1536,6 +1624,12 @@ namespace DynamicSmpHair::MeshUpdater
 		if (a_preferStoredFit && backup.interopActive && backup.fittedSkinPositions.size() == backup.vertexCount) {
 			a_out.fittedSkin = backup.fittedSkinPositions;
 			a_out.fromStoredFit = true;
+		} else if (backup.renderedValid && backup.renderedVec4.size() == backup.vertexCount) {
+			a_out.fittedSkin.resize(backup.vertexCount);
+			for (std::uint32_t i = 0; i < backup.vertexCount; ++i) {
+				const auto& r = backup.renderedVec4[i];
+				a_out.fittedSkin[i] = { r[0], r[1], r[2] };
+			}
 		} else {
 			auto*               shape = const_cast<RE::BSDynamicTriShape*>(a_shape);
 			auto&               dynData = shape->GetDynamicTrishapeRuntimeData();

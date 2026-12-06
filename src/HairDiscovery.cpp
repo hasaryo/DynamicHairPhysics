@@ -1909,7 +1909,8 @@ namespace DynamicSmpHair::HairDiscovery
 				}
 
 				// 3. Two horizontal-only angular smoothing passes (preserves sharp vertical collarbone/neck taper
-				//    so bust & wide shoulders NEVER bleed upward into the neck-to-shoulder area!)
+				//    so bust & wide shoulders NEVER bleed upward into the neck-to-shoulder area!). They only fill
+				//    dips: shaving ridges (spine plates, straps) let back hair sink into the armor.
 				for (int pass = 0; pass < 2; ++pass) {
 					const auto prev = grid.radii;
 					for (std::size_t r = minPopRow; r <= maxPopRow; ++r) {
@@ -1925,7 +1926,7 @@ namespace DynamicSmpHair::HairDiscovery
 							if (left > 0.5f) { valSum += left * 0.20f; wSum += 0.20f; }
 							if (right > 0.5f) { valSum += right * 0.20f; wSum += 0.20f; }
 							const float avg = valSum / wSum;
-							grid.radii[r * kCols + c] = (std::max)(cur * 0.97f, avg);
+							grid.radii[r * kCols + c] = (std::max)(cur, avg);
 						}
 					}
 				}

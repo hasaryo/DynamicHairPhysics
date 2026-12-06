@@ -48,6 +48,8 @@ namespace DynamicSmpHair::MeshUpdater
 		std::vector<std::array<std::int16_t, Physics::ColliderSet::kMaxCapsules>> restBodySDCenti;
 		std::vector<float>                                                        restVertSideStrength; // smooth [-1 back .. +1 front]
 		std::vector<float>                                                        restVertTorsoFwd;
+		Physics::TorsoFrame                                                       prevTorsoFrame{};  // last write's torso frame
+		float                                                                     walkMargin{ 0.0f }; // back clearance from body motion
 
 		// Phase 4 DynamicHelmetHair interop fitted pose + interior pin mask
 		bool                    interopActive{ false };
@@ -73,6 +75,11 @@ namespace DynamicSmpHair::MeshUpdater
 		bool                              pristineTrusted{ true };  // originalPositions are the hair's own rest pose, not a DHH fit
 		bool                              everWritten{ false };     // DHP has written this shape since it was captured
 		std::vector<std::array<float, 4>> baselineVec4;             // dynamicData as DHP last left it (write, restore, adoption)
+		// The hair as it went to render while DHP waited, after every OnVisible fix-up (DHH re-applies its fit
+		// there). The game can reset the hair to its own pose during its update, so the buffer read then is not
+		// what DHH fitted.
+		std::vector<std::array<float, 4>> renderedVec4;
+		bool                              renderedValid{ false };
 	};
 
 	struct CompanionShapeData
@@ -180,6 +187,9 @@ namespace DynamicSmpHair::MeshUpdater
 	void ClearAllBackups();
 
 	void                        OnFaceNodeVisible(const RE::BSFaceGenNiNode* a_faceNode, std::uint64_t a_frame);
+	// After the rest of the OnVisible chain (DHH's re-apply included): while companion mode waits, keeps a copy
+	// of the hair as it renders. Hand-back reads DHH's fit from it.
+	void                        OnFaceNodeRendered(const RE::BSFaceGenNiNode* a_faceNode, std::uint64_t a_frame);
 	[[nodiscard]] FaceNodeStats GetTrackedFaceNodeStats();
 
 	// ---------------------------------------------------------------------------------------------

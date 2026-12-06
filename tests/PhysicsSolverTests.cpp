@@ -1554,12 +1554,56 @@ namespace
 
 		Require(P::CollarMaskLift(bare, -1) == 0.0f, "A bare neck must not lift the body zone");
 		Require(std::abs(P::CollarMaskLift(collar, -1) - 2.0f) < 1e-5f, "Back hair must follow a collar rim at z_t=2");
-		Require(std::abs(P::CollarMaskLift(tall, -1) - 2.0f) < 1e-5f, "The collar lift must stay capped at 2 units");
+		Require(std::abs(P::CollarMaskLift(tall, -1) - 4.0f) < 1e-5f, "A collar reaching the grid top must lift the zone all the way");
+		P::TorsoSurfaceGrid beyond = bare;
+		beyond.activeZMax = 9.0f;
+		Require(std::abs(P::CollarMaskLift(beyond, -1) - P::TorsoSurfaceGrid::kZMax) < 1e-5f,
+			"The collar lift must stay capped at the grid top");
 		Require(P::CollarMaskLift(collar, 0) == 0.0f && P::CollarMaskLift(collar, 1) == 0.0f,
 			"Front and undecided hair must keep the bare-neck fade");
 		P::TorsoSurfaceGrid invalid = collar;
 		invalid.valid = false;
 		Require(P::CollarMaskLift(invalid, -1) == 0.0f, "No grid, no lift");
+	}
+
+	void Test_Physics_BackHairExtraMarginOnlyBehindAndSmooth()
+	{
+		namespace P = DynamicSmpHair::Physics;
+		Require(P::BackHairExtraMargin(1.0f) == 0.0f && P::BackHairExtraMargin(0.0f) == 0.0f,
+			"Front and side hair must keep the plain torso margin");
+		Require(std::abs(P::BackHairExtraMargin(-1.0f) - 0.25f) < 1e-6f, "Back hair gets the full extra clearance");
+		Require(std::abs(P::BackHairExtraMargin(-0.5f) - 0.125f) < 1e-6f, "The extra clearance ramps with the side strength");
+		Require(std::abs(P::BackHairExtraMargin(-0.36f) - P::BackHairExtraMargin(-0.34f)) < 0.01f,
+			"No seam where the back side hint switches on (-0.35)");
+		Require(std::abs(P::BackHairExtraMargin(-1.0f, 0.5f) - 0.75f) < 1e-6f, "Walking adds its motion to back hair");
+		Require(std::abs(P::BackHairExtraMargin(-1.0f, 5.0f) - 1.05f) < 1e-6f, "Walking clearance is capped at 0.8");
+		Require(P::BackHairExtraMargin(1.0f, 0.5f) == 0.0f, "Walking never pushes front hair");
+	}
+
+	void Test_Physics_TorsoBackMotionOnlyWhileTheBodyMoves()
+	{
+		namespace P = DynamicSmpHair::Physics;
+		P::TorsoFrame still;
+		still.valid = true;
+		still.origin = { 0.0f, -1.4f, -7.3f };
+		Require(P::TorsoBackMotion(still, still) == 0.0f, "Standing still adds no clearance");
+		Require(P::TorsoBackMotion(P::TorsoFrame{}, still) == 0.0f, "No previous frame, no motion");
+
+		P::TorsoFrame stepped = still;
+		stepped.origin = still.origin + Vec3{ 0.0f, 0.4f, 0.0f };
+		Require(std::abs(P::TorsoBackMotion(still, stepped) - 0.4f) < 1e-4f, "A torso shift under the head reads as motion");
+
+		// The torso pitches 1 degree about the Neck: the lower back swings furthest (42 units down, 10 back).
+		const float a = 1.0f * 0.01745329f;
+		P::TorsoFrame pitched = still;
+		pitched.fwd = { 0.0f, std::cos(a), std::sin(a) };
+		pitched.up = { 0.0f, -std::sin(a), std::cos(a) };
+		const float expected = a * std::sqrt(42.0f * 42.0f + 10.0f * 10.0f);
+		Require(std::abs(P::TorsoBackMotion(still, pitched) - expected) < 0.01f, "A torso pitch is measured at the lower back");
+
+		P::TorsoFrame teleported = still;
+		teleported.origin = still.origin + Vec3{ 0.0f, 0.0f, 50.0f };
+		Require(P::TorsoBackMotion(still, teleported) == 0.0f, "A teleport is not walking");
 	}
 
 	void Test_Physics_RestDrapeInBindFrameNoFrontFloatOrBackClip()
@@ -1681,6 +1725,8 @@ int RunPhysicsSolverTests()
 		{ "RestFrame_BindLeanMappingAndPlausibility", Test_RestFrame_BindLeanMappingAndPlausibility },
 		{ "RestFrame_HeadFromPartMeshUsesPositionsNotAnchorRotation", Test_RestFrame_HeadFromPartMeshUsesPositionsNotAnchorRotation },
 		{ "Physics_CollarLiftOnlyForBackHairOverArmorCollars", Test_Physics_CollarLiftOnlyForBackHairOverArmorCollars },
+		{ "Physics_BackHairExtraMarginOnlyBehindAndSmooth", Test_Physics_BackHairExtraMarginOnlyBehindAndSmooth },
+		{ "Physics_TorsoBackMotionOnlyWhileTheBodyMoves", Test_Physics_TorsoBackMotionOnlyWhileTheBodyMoves },
 		{ "Physics_RestDrapeInBindFrameNoFrontFloatOrBackClip", Test_Physics_RestDrapeInBindFrameNoFrontFloatOrBackClip }
 	};
 

@@ -165,15 +165,35 @@ namespace DynamicHairPhysics::Physics
 
 	struct EdgeRelaxScratch
 	{
-		std::vector<std::uint8_t>  ringCurr;
-		std::vector<std::uint8_t>  ringNext;
+		// Vertex -> incident edges (CSR), built once per edge list, so a relax only visits the edges around the
+		// collided vertices instead of every edge of the mesh.
+		const void*                adjEdgesKey{ nullptr };
+		std::size_t                adjEdgeCount{ 0 };
+		std::size_t                adjVertCount{ 0 };
+		std::uint64_t              adjSignature{ 0 };
+		std::vector<std::uint32_t> adjStart;
+		std::vector<std::uint32_t> adjList;
+		// Generation marks: a vertex is in the current relax when its mark equals markStamp (no clearing).
+		std::vector<std::uint32_t> vertMark;
+		std::uint32_t              markStamp{ 0 };
+		std::vector<std::uint32_t> seeds;
+		std::vector<std::uint32_t> ringVerts;
 		std::vector<std::uint8_t>  movedFlag;
-		std::vector<std::uint32_t> activeEdges;
+		// One bit per edge: the edges this relax works on, and those to measure in this pass and the next.
+		std::vector<std::uint64_t> activeBits;
+		std::vector<std::uint64_t> curBits;
+		std::vector<std::uint64_t> nextBits;
 		std::vector<std::uint32_t> activeVerts;
 		std::vector<std::uint32_t> movedVerts;
 		std::vector<float>         restZt;
 		std::vector<float>         arcNudge;
 		std::vector<Math::Vec3>    arcDir;
+		std::vector<std::uint32_t> nudged;  // ring vertices with an arc nudge in the current pass
+		// The vertices moved in the current pass (marked with its stamp), which are put back outside the colliders.
+		std::vector<std::uint32_t> passMark;
+		std::vector<std::uint32_t> passMoved;
+		std::vector<std::uint8_t>  reprojChanged;
+		std::uint32_t              passStamp{ 0 };
 	};
 
 	using ReprojectVertexFn = void (*)(void* a_ctx, std::uint32_t a_vertIdx, Math::Vec3& a_ioHeadPos);
@@ -213,6 +233,12 @@ namespace DynamicHairPhysics::Physics
 		float         damping{ 0.50f };
 		float         stiffness{ 0.55f };
 		float         shortHairStiffness{ 0.82f };
+		// How freely short/medium (shape-hold) hair moves: 0 = old shape-hold tuning (barely moves),
+		// 1 = three quarters of the way to long-hair motion (default), 2 = moves like long hair.
+		float         shortHairMotion{ 1.0f };
+		// Idle sway: a slow gusting breeze that keeps resting hair moving (0 = off and hair can sleep, 2 = strong).
+		// Off here so solver tests keep exact rest behaviour; the plugin passes fIdleMotion (default 1.0).
+		float         idleMotion{ 0.0f };
 		float         bundleStiffness{ 0.50f };
 		float         collisionMargin{ 0.40f };
 		std::uint32_t maxSubsteps{ 4 };
@@ -289,6 +315,8 @@ namespace DynamicHairPhysics::Physics
 
 		void ResetToRestPose(const Math::Transform& a_headWorld);
 		void Wake() noexcept;
+		// Offsets the idle breeze timing (0..1) so actors with the same hair do not sway in lockstep.
+		void SetIdlePhase(float a_phase) noexcept { _idlePhase = a_phase - static_cast<float>(static_cast<int>(a_phase)); }
 
 		[[nodiscard]] bool          IsInitialized() const noexcept { return _initialized; }
 		[[nodiscard]] bool          IsSleeping() const noexcept { return _isSleeping; }
@@ -383,6 +411,8 @@ namespace DynamicHairPhysics::Physics
 		ColliderSet     _prevColliders{};
 		float           _accumulator{ 0.0f };
 		float           _stillTimer{ 0.0f };
+		float           _idleTime{ 0.0f };
+		float           _idlePhase{ 0.0f };
 		bool            _isSleeping{ false };
 		bool            _forceDirty{ true };
 	};

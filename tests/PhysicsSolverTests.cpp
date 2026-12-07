@@ -277,6 +277,220 @@ namespace
 		Require(maxDisp > 0.2f && maxDisp < 4.5f, "Short hair should have gentle, bounded shape-preserving motion");
 	}
 
+	// Vanilla-length hair (rough hang ~15 units): three shape-hold chains from the crown down past the nape.
+	AnalyzedHairAsset MakeVanillaShortAsset()
+	{
+		AnalyzedHairAsset asset;
+		asset.cacheKey = 140;
+		asset.regime = HairRegime::kShortStrand;
+		const float xs[3] = { -5.5f, 0.0f, 5.5f };
+		for (std::uint32_t i = 0; i < 3; ++i) {
+			GuideChain c;
+			c.id = static_cast<std::uint16_t>(i);
+			c.isShortShapeHold = true;
+			const float x = xs[i];
+			c.restNodes = {
+				{ x, -7.8f, 7.0f },
+				{ x * 1.05f, -8.9f, 2.0f },
+				{ x * 1.10f, -9.4f, -3.0f },
+				{ x * 1.12f, -9.6f, -8.0f }
+			};
+			for (std::size_t k = 0; k + 1 < c.restNodes.size(); ++k) {
+				c.segmentLengths.push_back((c.restNodes[k + 1] - c.restNodes[k]).Length());
+			}
+			c.nodeStiffness = { 1.0f, 0.95f, 0.78f, 0.60f };
+			c.nodeRadius.assign(c.restNodes.size(), 0.6f);
+			asset.chains.push_back(std::move(c));
+		}
+		return asset;
+	}
+
+	struct ShortResponse
+	{
+		float turnPeak{ 0.0f };
+		float walkPeak{ 0.0f };
+		float idleLateStep{ 0.0f };
+		bool  sleptAfterTurn{ false };
+		bool  finite{ true };
+	};
+
+	ShortResponse MeasureVanillaShortResponse(float a_motion)
+	{
+		ShortResponse r;
+		const auto        asset = MakeVanillaShortAsset();
+		const ColliderSet col = MakeDefaultColliders();
+		SolverConfig      cfg;
+		cfg.shortHairMotion = a_motion;
+
+		{
+			// 50-degree yaw turn over 12 frames, then hold
+			Transform           headWorld{};
+			HairPhysicsInstance sim;
+			sim.Initialize(asset, col, headWorld);
+			StepTelemetry last{};
+			for (int f = 1; f <= 12; ++f) {
+				headWorld.rot = RotZ((50.0f * kPi / 180.0f) * (static_cast<float>(f) / 12.0f));
+				last = sim.Step(1.0f / 60.0f, headWorld, col, cfg);
+				r.turnPeak = (std::max)(r.turnPeak, last.maxTipDisplacement);
+			}
+			for (int f = 0; f < 240; ++f) {
+				last = sim.Step(1.0f / 60.0f, headWorld, col, cfg);
+				r.turnPeak = (std::max)(r.turnPeak, last.maxTipDisplacement);
+				for (std::uint32_t c = 0; c < 3; ++c) {
+					for (const auto& n : sim.GetChainCurrentNodes(c)) {
+						r.finite = r.finite && n.IsFinite();
+					}
+				}
+			}
+			r.sleptAfterTurn = last.isSleeping;
+		}
+		{
+			// Walk start: accelerate forward to 110 u/s with a light vertical bob
+			Transform           headWorld{};
+			HairPhysicsInstance sim;
+			sim.Initialize(asset, col, headWorld);
+			float speed = 0.0f;
+			for (int f = 1; f <= 90; ++f) {
+				const float dt = 1.0f / 60.0f;
+				speed = (std::min)(110.0f, speed + 330.0f * dt);
+				headWorld.pos.y += speed * dt;
+				headWorld.pos.z = 0.6f * std::sin(static_cast<float>(f) * 0.42f);
+				const auto tel = sim.Step(dt, headWorld, col, cfg);
+				r.walkPeak = (std::max)(r.walkPeak, tel.maxTipDisplacement);
+			}
+		}
+		{
+			// Standing idle with breathing sway: hair must stay calm
+			Transform           headWorld{};
+			HairPhysicsInstance sim;
+			sim.Initialize(asset, col, headWorld);
+			std::vector<Vec3> prevTips(3);
+			for (int f = 0; f < 240; ++f) {
+				const float t = static_cast<float>(f) / 60.0f;
+				headWorld.pos.z = 0.10f * std::sin(t * 2.0f * kPi * 0.25f);
+				headWorld.rot = RotX(0.004f * std::sin(t * 2.0f * kPi * 0.25f));
+				sim.Step(1.0f / 60.0f, headWorld, col, cfg);
+				for (std::uint32_t c = 0; c < 3; ++c) {
+					const Vec3 tip = sim.GetChainCurrentNodes(c).back();
+					if (f >= 120) {
+						r.idleLateStep = (std::max)(r.idleLateStep, (tip - prevTips[c]).Length());
+					}
+					prevTips[c] = tip;
+				}
+			}
+		}
+		return r;
+	}
+
+	void Test_Physics_VanillaShortHairVisibleMotion()
+	{
+		const ShortResponse hold = MeasureVanillaShortResponse(0.0f);
+		const ShortResponse def = MeasureVanillaShortResponse(1.0f);
+		const ShortResponse loose = MeasureVanillaShortResponse(2.0f);
+		std::printf(
+			"    vanilla short hair tip peak (turn/walk) | motion 0: %.2f/%.2f | motion 1: %.2f/%.2f | motion 2: %.2f/%.2f | idle step %.3f/%.3f/%.3f\n",
+			hold.turnPeak, hold.walkPeak, def.turnPeak, def.walkPeak, loose.turnPeak, loose.walkPeak,
+			hold.idleLateStep, def.idleLateStep, loose.idleLateStep);
+
+		for (const ShortResponse* r : { &hold, &def, &loose }) {
+			Require(r->finite, "Short hair nodes must stay finite at every fShortHairMotion");
+			Require(r->sleptAfterTurn, "Short hair must settle and sleep after a head turn at every fShortHairMotion");
+			Require(r->idleLateStep < 0.05f, "Short hair must stay calm while standing idle at every fShortHairMotion");
+		}
+		Require(def.turnPeak >= hold.turnPeak * 2.5f, "Default short-hair motion must visibly exceed the old shape hold on head turns");
+		Require(def.walkPeak >= hold.walkPeak * 2.5f, "Default short-hair motion must visibly exceed the old shape hold when walking");
+		Require(loose.turnPeak > def.turnPeak && loose.walkPeak > def.walkPeak, "fShortHairMotion 2 must move more than the default");
+		Require(loose.turnPeak < 9.0f && loose.walkPeak < 9.0f, "Even the loosest short-hair motion must stay bounded");
+	}
+
+	struct IdleSway
+	{
+		float peak{ 0.0f };      // largest render-node offset from rest
+		float meanTip{ 0.0f };   // average tip offset from rest
+		float maxStep{ 0.0f };   // largest per-frame tip move (smoothness)
+		float minSkullSD{ 1e9f };
+		bool  finite{ true };
+		bool  slept{ false };
+	};
+
+	IdleSway MeasureIdleSway(const AnalyzedHairAsset& a_asset, float a_idle, float a_shortMotion = 1.0f)
+	{
+		IdleSway          r;
+		const ColliderSet col = MakeDefaultColliders();
+		SolverConfig      cfg;
+		cfg.idleMotion = a_idle;
+		cfg.shortHairMotion = a_shortMotion;
+		Transform           headWorld{};
+		HairPhysicsInstance sim;
+		sim.Initialize(a_asset, col, headWorld);
+		const std::size_t nChains = a_asset.chains.size();
+		std::vector<Vec3> prevTips(nChains);
+		double            tipSum = 0.0;
+		int               tipCount = 0;
+		for (int f = 0; f < 60 * 12; ++f) {
+			const float t = static_cast<float>(f) / 60.0f;
+			headWorld.pos.z = 0.10f * std::sin(t * 2.0f * kPi * 0.25f);  // breathing
+			const auto tel = sim.Step(1.0f / 60.0f, headWorld, col, cfg);
+			if (f == 60 * 12 - 1) {
+				r.slept = tel.isSleeping;
+			}
+			for (std::size_t c = 0; c < nChains; ++c) {
+				const auto& nodes = sim.GetChainCurrentNodes(c);
+				const auto& rest = a_asset.chains[c].restNodes;
+				for (std::size_t j = 0; j < nodes.size(); ++j) {
+					r.finite = r.finite && nodes[j].IsFinite();
+					float sd = 0.0f;
+					Vec3  n{};
+					EvalEllipsoidSignedDist(nodes[j], col.head, sd, n);
+					if (j > 0) {
+						r.minSkullSD = (std::min)(r.minSkullSD, sd);
+					}
+				}
+				if (f >= 120) {
+					const Vec3 tip = nodes.back();
+					r.peak = (std::max)(r.peak, (tip - rest.back()).Length());
+					tipSum += (tip - rest.back()).Length();
+					++tipCount;
+					r.maxStep = (std::max)(r.maxStep, (tip - prevTips[c]).Length());
+				}
+				prevTips[c] = nodes.back();
+			}
+		}
+		r.meanTip = tipCount ? static_cast<float>(tipSum / tipCount) : 0.0f;
+		return r;
+	}
+
+	void Test_Physics_IdleSwayKeepsRestingHairAlive()
+	{
+		const auto shortAsset = MakeVanillaShortAsset();
+		const auto longAsset = MakeLongChainAsset();
+		const IdleSway s0 = MeasureIdleSway(shortAsset, 0.0f);
+		const IdleSway s1 = MeasureIdleSway(shortAsset, 1.0f);
+		const IdleSway s2 = MeasureIdleSway(shortAsset, 2.0f);
+		const IdleSway l1 = MeasureIdleSway(longAsset, 1.0f);
+		const IdleSway l2 = MeasureIdleSway(longAsset, 2.0f);
+		std::printf(
+			"    idle sway tip (mean/peak/maxStep/minSkullSD) | short 0: %.2f/%.2f | short 1: %.2f/%.2f/%.3f/%.2f | short 2: %.2f/%.2f/%.3f | long 1: %.2f/%.2f/%.3f/%.2f | long 2: %.2f/%.2f/%.3f\n",
+			s0.meanTip, s0.peak,
+			s1.meanTip, s1.peak, s1.maxStep, s1.minSkullSD,
+			s2.meanTip, s2.peak, s2.maxStep,
+			l1.meanTip, l1.peak, l1.maxStep, l1.minSkullSD,
+			l2.meanTip, l2.peak, l2.maxStep);
+
+		Require(s0.meanTip < 0.02f, "With idle sway off, resting hair must stay put");
+		for (const IdleSway* r : { &s1, &s2, &l1, &l2 }) {
+			Require(r->finite, "Idle sway must keep every node finite");
+			Require(!r->slept, "Idle sway must keep resting hair awake");
+			Require(r->maxStep < 0.08f, "Idle sway must be smooth (no per-frame jitter)");
+			Require(r->minSkullSD > 0.0f, "Idle sway must never push hair into the head");
+		}
+		Require(s1.meanTip >= 0.5f, "Default idle sway must visibly move vanilla-length hair");
+		Require(l1.meanTip >= 0.5f, "Default idle sway must visibly move long hair");
+		Require(s2.meanTip > s1.meanTip && l2.meanTip > l1.meanTip, "Stronger fIdleMotion must sway more");
+		Require(s1.peak < 4.0f && l1.peak < 4.0f, "Default idle sway must stay subtle");
+		Require(s2.peak < 6.0f && l2.peak < 6.0f, "Even the strongest idle sway must stay bounded");
+	}
+
 	void Test_Physics_MultiBoneInverseSkinningExactness()
 	{
 		// Verify L * pDyn + t == pHeadTarget holds for arbitrary weighted Spine2 + Head transforms
@@ -1963,6 +2177,8 @@ int RunPhysicsSolverTests()
 		{ "Physics_CapsuleAndEllipsoidCollisionProjection", Test_Physics_CapsuleAndEllipsoidCollisionProjection },
 		{ "Physics_BundleLinksMaintainCohesion", Test_Physics_BundleLinksMaintainCohesion },
 		{ "Physics_ShortHairShapeHold", Test_Physics_ShortHairShapeHold },
+		{ "Physics_VanillaShortHairVisibleMotion", Test_Physics_VanillaShortHairVisibleMotion },
+		{ "Physics_IdleSwayKeepsRestingHairAlive", Test_Physics_IdleSwayKeepsRestingHairAlive },
 		{ "Physics_MultiBoneInverseSkinningExactness", Test_Physics_MultiBoneInverseSkinningExactness },
 		{ "Physics_CurledChainStabilityAndNoOscillation", Test_Physics_CurledChainStabilityAndNoOscillation },
 		{ "Physics_JumpVerticalImpulseAndSkullClamp", Test_Physics_JumpVerticalImpulseAndSkullClamp },

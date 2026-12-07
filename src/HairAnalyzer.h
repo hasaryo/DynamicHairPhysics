@@ -115,6 +115,8 @@ namespace DynamicHairPhysics::Analysis
 		std::vector<std::uint32_t> activeVertexIndices;
 		std::vector<Math::Vec3>    referenceHeadVerts;
 		std::vector<MeshEdge>      meshEdges;
+		// Companion hairline that is a vertex-for-vertex copy of its primary (same count, same order, shared bindings).
+		bool                       indexDuplicate{ false };
 	};
 
 	[[nodiscard]] const char* RegimeToString(HairRegime a_regime) noexcept;

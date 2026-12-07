@@ -318,6 +318,7 @@ namespace
 		Require(hlAsset != nullptr, "Companion hairline within duplicatePartMaxDist should bind");
 		Require(hlAsset->regime == HairRegime::kCompanionInherited, "Companion hairline should have kCompanionInherited regime");
 		Require(hlAsset->activeVertexIndices.size() == mainAsset->activeVertexIndices.size(), "Companion should mirror active vertex count");
+		Require(hlAsset->indexDuplicate, "A vertex-for-vertex hairline copy must be tagged so its motion can be mirrored");
 	}
 
 	void Test_PerformanceAndCacheBenchmark()
@@ -435,6 +436,7 @@ namespace
 		const auto compAsset = TryBindCompanionHairline(compH.Build("CurlMainHL", true), *mainAsset);
 		Require(compAsset != nullptr, "1:1 companion hairline should bind cleanly");
 		Require(compAsset->bindings.size() == mainAsset->bindings.size(), "1:1 companion binding count mismatch");
+		Require(compAsset->indexDuplicate, "1:1 companion must be tagged as an index duplicate");
 
 		std::size_t exactMatches = 0;
 		for (std::size_t i = 0; i < mainAsset->bindings.size(); ++i) {

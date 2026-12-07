@@ -134,6 +134,16 @@ namespace DynamicHairPhysics::MeshUpdater
 		bool          suspended{ false };     // companion mode: writes are paused while DHH works
 		bool          foreignWrite{ false };  // companion mode: someone else rewrote the hair; nothing written
 		bool          dhhReapplied{ false };  // companion mode: DHH re-applied its fit over the last frame
+		bool          mirrorUnsupported{ false };  // MirrorSimulatedPose: use ApplySimulatedPose for this shape
+		bool          missingBackup{ false };      // nothing captured for this actor/shape (state was cleared): re-inspect
+		bool          mirrored{ false };           // written by MirrorSimulatedPose
+		bool          relaxRan{ false };           // the collision edge relax moved vertices this frame
+		std::uint32_t rigidVerts{ 0 };             // rigid below-the-jaw vertices given collision this frame
+		// Per-phase cost of this write, for the periodic performance line in the log.
+		float activeMs{ 0.0f };
+		float rigidMs{ 0.0f };
+		float relaxMs{ 0.0f };
+		float uploadMs{ 0.0f };
 	};
 
 	// a_trustAsPristine: false when the hair may already carry a DHH fit (only used for a newly created backup).
@@ -185,6 +195,16 @@ namespace DynamicHairPhysics::MeshUpdater
 		bool                                          a_enableMultiBoneComp,
 		float                                         a_collisionMargin = 0.40f);
 
+	// A 1:1 duplicate hairline (AnalyzedHairAsset::indexDuplicate) takes the motion just written to its primary
+	// (a_source) instead of skinning and colliding every vertex again: each vertex moves by its primary vertex's
+	// offset. Sets mirrorUnsupported when the shapes do not line up (or a DHH fit is held): call
+	// ApplySimulatedPose then.
+	ApplyResult MirrorSimulatedPose(
+		RE::FormID                         a_actorID,
+		const RE::BSDynamicTriShape*       a_source,
+		RE::BSDynamicTriShape*             a_shape,
+		const Analysis::AnalyzedHairAsset& a_asset);
+
 	void PruneActorShapes(
 		RE::FormID                                 a_actorID,
 		const std::vector<RE::BSDynamicTriShape*>& a_liveShapes);
@@ -199,6 +219,14 @@ namespace DynamicHairPhysics::MeshUpdater
 	void CleanupActor(RE::FormID a_actorID);
 	void CleanupAllNPCs(RE::FormID a_playerFormID);
 	void ClearAllBackups();
+
+	enum class ActorVisibility
+	{
+		kNoMeshState,  // nothing captured for this actor (cleared or never captured): it needs a fresh inspection
+		kVisible,      // face node went through OnVisible within the window, or never reported at all
+		kHidden        // face node reported before, but not within the window (off screen)
+	};
+	[[nodiscard]] ActorVisibility GetActorVisibility(RE::FormID a_actorID, std::uint64_t a_frame, std::uint64_t a_window);
 
 	void                        OnFaceNodeVisible(const RE::BSFaceGenNiNode* a_faceNode, std::uint64_t a_frame);
 	// After the rest of the OnVisible chain (DHH's re-apply included): while companion mode waits, keeps a copy

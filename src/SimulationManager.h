@@ -55,6 +55,10 @@ namespace DynamicHairPhysics
 		std::uint32_t interopFittedShapes{ 0 };
 		std::uint32_t interopPinnedVerts{ 0 };
 		std::uint32_t interopSimulatedVerts{ 0 };
+		// NPC hair physics (last frame)
+		std::uint32_t npcTracked{ 0 };
+		std::uint32_t npcSimulated{ 0 };
+		double        npcSimTimeMs{ 0.0 };
 	};
 
 	// Dynamic Helmet Hair companion mode (stock DHH, no handshake): player status.

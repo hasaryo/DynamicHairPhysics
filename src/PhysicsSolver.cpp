@@ -1,7 +1,9 @@
 #include "PhysicsSolver.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <execution>
 #include <limits>
 
 namespace DynamicHairPhysics::Physics
@@ -11,6 +13,10 @@ namespace DynamicHairPhysics::Physics
 		constexpr float kFixedDt = 1.0f / 120.0f;
 		constexpr float kRadToDeg = 57.29577951308232f;
 		constexpr float kLockPinThreshold = 0.90f;
+		// Idle breeze acceleration (head-space units/s^2 at fIdleMotion 1) and per-hair-type gains.
+		constexpr float kIdleWindAccel = 100.0f;
+		constexpr float kIdleShortGain = 2.0f;
+		constexpr float kIdleLongGain = 1.1f;
 
 		[[nodiscard]] Math::Mat3 BuildSegmentFrame(
 			const Math::Vec3& a_tangent,
@@ -170,6 +176,46 @@ namespace DynamicHairPhysics::Physics
 			const float rTop = r00 + (r01 - r00) * tt;
 			const float rBot = r10 + (r11 - r10) * tt;
 			a_outR = rTop + (rBot - rTop) * tz;
+		}
+
+		// The radius at a_theta and one column either side of it (the theta finite difference below steps by
+		// exactly one column), sharing the row and column lookup that three SampleTorsoGridBilinear calls repeat.
+		void SampleTorsoRadiusWithNeighbours(
+			const TorsoSurfaceGrid& a_grid,
+			float                   a_ztClamped,
+			float                   a_theta,
+			float&                  a_outR,
+			float&                  a_outRPlus,
+			float&                  a_outRMinus) noexcept
+		{
+			constexpr float       kPi = 3.14159265358979323846f;
+			constexpr float       kTwoPi = 6.28318530717958647692f;
+			constexpr std::size_t kRows = TorsoSurfaceGrid::kZRows;
+			constexpr std::size_t kCols = TorsoSurfaceGrid::kThetaCols;
+
+			const float fz = std::clamp((a_ztClamped - TorsoSurfaceGrid::kZMin) / TorsoSurfaceGrid::kZStep, 0.0f, static_cast<float>(kRows - 1));
+			const auto  r0 = (std::min)(static_cast<std::size_t>(fz), kRows - 1);
+			const auto  r1 = (std::min)(r0 + 1, kRows - 1);
+			const float tz = fz - static_cast<float>(r0);
+
+			float u = (a_theta + kPi) * (static_cast<float>(kCols) / kTwoPi);
+			u = u - std::floor(u / static_cast<float>(kCols)) * static_cast<float>(kCols);
+			const auto  c0 = static_cast<std::size_t>(u) % kCols;
+			const float tt = u - std::floor(u);
+
+			const float* row0 = a_grid.radii.data() + r0 * kCols;
+			const float* row1 = a_grid.radii.data() + r1 * kCols;
+			const auto   blend = [&](std::size_t a_ca, std::size_t a_cb) noexcept {
+                const float rTop = row0[a_ca] + (row0[a_cb] - row0[a_ca]) * tt;
+                const float rBot = row1[a_ca] + (row1[a_cb] - row1[a_ca]) * tt;
+                return rTop + (rBot - rTop) * tz;
+			};
+			const std::size_t cMinus = (c0 + kCols - 1) % kCols;
+			const std::size_t c1 = (c0 + 1) % kCols;
+			const std::size_t c2 = (c0 + 2) % kCols;
+			a_outR = blend(c0, c1);
+			a_outRPlus = blend(c1, c2);
+			a_outRMinus = blend(cMinus, c0);
 		}
 
 		void BuildChainFrames(
@@ -382,7 +428,8 @@ namespace DynamicHairPhysics::Physics
 		const float dx = xt - cx;
 		const float dy = yt - cy;
 		const float maxBound = grid.maxRadius + pad;
-		if (dx * dx + dy * dy > maxBound * maxBound) {
+		const float rSq = dx * dx + dy * dy;
+		if (rSq > maxBound * maxBound) {
 			return false;
 		}
 
@@ -406,19 +453,16 @@ namespace DynamicHairPhysics::Physics
 
 		// Inside active Z band [activeZMin..activeZMax]: exact horizontal radial projection
 		// (guarantees full clearance on steep backs/shoulder blades/chests with zero Z-drift or upward bunching)
-		const float r = std::hypot(dx, dy);
+		const float r = std::sqrt(rSq);
 		const float theta = (r > 1e-4f) ? std::atan2(dy, dx) : ((a_sideHint > 0) ? 1.5707963f : -1.5707963f);
-		float       R = 0.0f, dummyCX = 0.0f, dummyCY = 0.0f;
-		SampleTorsoGridBilinear(grid, zClamped, theta, R, dummyCX, dummyCY);
+		float       R = 0.0f, rPlusT = 0.0f, rMinusT = 0.0f;
+		SampleTorsoRadiusWithNeighbours(grid, zClamped, theta, R, rPlusT, rMinusT);
 		if (R < 0.5f) {
 			return false;
 		}
 
 		constexpr float kDTheta = 6.28318530717958647692f / static_cast<float>(TorsoSurfaceGrid::kThetaCols);
-		float           rPlusT = R, rMinusT = R;
-		SampleTorsoGridBilinear(grid, zClamped, theta + kDTheta, rPlusT, dummyCX, dummyCY);
-		SampleTorsoGridBilinear(grid, zClamped, theta - kDTheta, rMinusT, dummyCX, dummyCY);
-		const float dRdTheta = (rPlusT - rMinusT) / (2.0f * kDTheta);
+		const float     dRdTheta = (rPlusT - rMinusT) / (2.0f * kDTheta);
 
 		const float erX = (r > 1e-4f) ? (dx / r) : 0.0f;
 		const float erY = (r > 1e-4f) ? (dy / r) : ((a_sideHint > 0) ? 1.0f : -1.0f);
@@ -671,71 +715,254 @@ namespace DynamicHairPhysics::Physics
 			return false;
 		}
 
-		a_scratch.ringCurr.assign(a_collidedFlags.begin(), a_collidedFlags.end());
-		a_scratch.ringNext.resize(n);
-		for (int ring = 0; ring < 3; ++ring) {
-			std::copy(a_scratch.ringCurr.begin(), a_scratch.ringCurr.end(), a_scratch.ringNext.begin());
+		const std::size_t edgeCount = a_edges.size();
+		auto&             S = a_scratch;
+
+		// Vertex -> incident edge lists, rebuilt only when the edge list changes.
+		const auto edgeSignature = [&]() noexcept {
+			std::uint64_t h = 1469598103934665603ull;
+			const std::size_t probes[3] = { 0, edgeCount / 2, edgeCount - 1 };
+			for (const std::size_t p : probes) {
+				h = (h ^ a_edges[p].u) * 1099511628211ull;
+				h = (h ^ a_edges[p].v) * 1099511628211ull;
+			}
+			return h;
+		};
+		const std::uint64_t sig = edgeSignature();
+		if (S.adjEdgesKey != a_edges.data() || S.adjEdgeCount != edgeCount || S.adjVertCount != n || S.adjSignature != sig) {
+			S.adjEdgesKey = a_edges.data();
+			S.adjEdgeCount = edgeCount;
+			S.adjVertCount = n;
+			S.adjSignature = sig;
+			S.adjStart.assign(n + 1, 0);
 			for (const auto& e : a_edges) {
-				if (e.u < n && e.v < n && (a_scratch.ringCurr[e.u] || a_scratch.ringCurr[e.v])) {
-					a_scratch.ringNext[e.u] = 1;
-					a_scratch.ringNext[e.v] = 1;
+				if (e.u < n && e.v < n) {
+					++S.adjStart[e.u + 1];
+					if (e.v != e.u) {
+						++S.adjStart[e.v + 1];
+					}
 				}
 			}
-			a_scratch.ringCurr.swap(a_scratch.ringNext);
+			for (std::size_t i = 0; i < n; ++i) {
+				S.adjStart[i + 1] += S.adjStart[i];
+			}
+			S.adjList.resize(S.adjStart[n]);
+			std::vector<std::uint32_t> fill(S.adjStart.begin(), S.adjStart.end() - 1);
+			for (std::uint32_t ei = 0; ei < static_cast<std::uint32_t>(edgeCount); ++ei) {
+				const auto& e = a_edges[ei];
+				if (e.u < n && e.v < n) {
+					S.adjList[fill[e.u]++] = ei;
+					if (e.v != e.u) {
+						S.adjList[fill[e.v]++] = ei;
+					}
+				}
+			}
+			S.vertMark.assign(n, 0);
+			S.markStamp = 0;
+		}
+		if (S.vertMark.size() != n) {
+			S.vertMark.assign(n, 0);
+			S.markStamp = 0;
+		}
+		if (++S.markStamp == 0) {
+			std::fill(S.vertMark.begin(), S.vertMark.end(), 0u);
+			S.markStamp = 1;
+		}
+		const std::uint32_t stamp = S.markStamp;
+
+		S.seeds.clear();
+		for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(n); ++i) {
+			if (a_collidedFlags[i]) {
+				S.seeds.push_back(i);
+			}
 		}
 
-		a_scratch.activeEdges.clear();
+		// A collision push stretches the edges at the pushed vertices before any other. When none of those is
+		// over-stretched there is nothing to relax.
+		{
+			bool directStretch = false;
+			for (const std::uint32_t s : S.seeds) {
+				for (std::uint32_t k = S.adjStart[s]; k < S.adjStart[s + 1] && !directStretch; ++k) {
+					const auto& e = a_edges[S.adjList[k]];
+					const float curSq = (a_ioHeadPos[e.v] - a_ioHeadPos[e.u]).LengthSq();
+					const float thresh = e.restLen * 1.25f;
+					if (curSq > thresh * thresh) {
+						directStretch = true;
+					}
+				}
+				if (directStretch) {
+					break;
+				}
+			}
+			if (!directStretch) {
+				S.movedVerts.clear();
+				return false;
+			}
+		}
+
+		// Three rings of neighbours around the collided vertices (breadth-first: only the new ring expands).
+		S.ringVerts.clear();
+		for (const std::uint32_t s : S.seeds) {
+			S.vertMark[s] = stamp;
+			S.ringVerts.push_back(s);
+		}
+		std::size_t frontierBegin = 0;
+		for (int ring = 0; ring < 3; ++ring) {
+			const std::size_t frontierEnd = S.ringVerts.size();
+			for (std::size_t k = frontierBegin; k < frontierEnd; ++k) {
+				const std::uint32_t v = S.ringVerts[k];
+				for (std::uint32_t a = S.adjStart[v]; a < S.adjStart[v + 1]; ++a) {
+					const auto& e = a_edges[S.adjList[a]];
+					if (S.vertMark[e.u] != stamp) {
+						S.vertMark[e.u] = stamp;
+						S.ringVerts.push_back(e.u);
+					}
+					if (S.vertMark[e.v] != stamp) {
+						S.vertMark[e.v] = stamp;
+						S.ringVerts.push_back(e.v);
+					}
+				}
+			}
+			frontierBegin = frontierEnd;
+		}
+
+		// Edges touching the rings with at least one movable end, as a bitset over the edge list: walking its set
+		// bits visits them in mesh order (the passes below are order-dependent, like a full sweep of the list).
+		const std::size_t words = (edgeCount + 63) / 64;
+		S.activeBits.assign(words, 0);
+		bool anyActive = false;
+		for (const std::uint32_t v : S.ringVerts) {
+			for (std::uint32_t a = S.adjStart[v]; a < S.adjStart[v + 1]; ++a) {
+				const std::uint32_t ei = S.adjList[a];
+				const std::uint64_t bit = 1ull << (ei & 63u);
+				if (S.activeBits[ei >> 6] & bit) {
+					continue;
+				}
+				const auto& e = a_edges[ei];
+				if (a_mobility[e.u] <= 1e-4f && a_mobility[e.v] <= 1e-4f) {
+					continue;
+				}
+				S.activeBits[ei >> 6] |= bit;
+				anyActive = true;
+			}
+		}
+
 		bool anyStretched = false;
-		for (std::uint32_t ei = 0; ei < static_cast<std::uint32_t>(a_edges.size()); ++ei) {
-			const auto& e = a_edges[ei];
-			if (e.u >= n || e.v >= n) {
-				continue;
-			}
-			if (!a_scratch.ringCurr[e.u] && !a_scratch.ringCurr[e.v]) {
-				continue;
-			}
-			if (a_mobility[e.u] <= 1e-4f && a_mobility[e.v] <= 1e-4f) {
-				continue;
-			}
-			a_scratch.activeEdges.push_back(ei);
-			if (!anyStretched) {
+		for (std::size_t w = 0; w < words && !anyStretched; ++w) {
+			for (std::uint64_t bits = S.activeBits[w]; bits != 0; bits &= bits - 1) {
+				const auto& e = a_edges[(w << 6) + static_cast<std::size_t>(std::countr_zero(bits))];
 				const float curSq = (a_ioHeadPos[e.v] - a_ioHeadPos[e.u]).LengthSq();
 				const float thresh = e.restLen * 1.30f;
 				if (curSq > thresh * thresh) {
 					anyStretched = true;
+					break;
 				}
 			}
 		}
 
-		a_scratch.movedVerts.clear();
-		if (!anyStretched || a_scratch.activeEdges.empty()) {
+		S.movedVerts.clear();
+		if (!anyStretched || !anyActive) {
 			return false;
 		}
 
-		a_scratch.activeVerts.clear();
-		a_scratch.movedFlag.assign(n, 0);
-		a_scratch.restZt.resize(n);
-		for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(n); ++i) {
-			if (a_scratch.ringCurr[i] && a_mobility[i] > 1e-4f) {
-				a_scratch.activeVerts.push_back(i);
-				a_scratch.restZt[i] = (a_restHeadPos[i] - a_torsoOrigin).Dot(a_torsoUp);
-			}
-		}
-
-		const bool hasSide = (a_sideStrength.size() == n);
-		a_scratch.arcNudge.assign(n, 0.0f);
-		a_scratch.arcDir.assign(n, Math::Vec3{});
-
-		for (int pass = 0; pass < a_maxPasses; ++pass) {
-			bool passStretched = false;
-			bool anyArcNudge = false;
-			if (pass + 1 < a_maxPasses) {
-				for (const std::uint32_t v : a_scratch.activeVerts) {
-					a_scratch.arcNudge[v] = 0.0f;
+		// Movable ring vertices in ascending order (a scan of the marks when the rings cover much of the mesh).
+		S.activeVerts.clear();
+		if (S.ringVerts.size() * 8 > n) {
+			for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(n); ++i) {
+				if (S.vertMark[i] == stamp && a_mobility[i] > 1e-4f) {
+					S.activeVerts.push_back(i);
 				}
 			}
+		} else {
+			for (const std::uint32_t v : S.ringVerts) {
+				if (a_mobility[v] > 1e-4f) {
+					S.activeVerts.push_back(v);
+				}
+			}
+			std::sort(S.activeVerts.begin(), S.activeVerts.end());
+		}
 
-			for (const std::uint32_t ei : a_scratch.activeEdges) {
+		// Per-vertex scratch is sized once; only the entries this relax can touch are reset.
+		if (S.movedFlag.size() != n) {
+			S.movedFlag.assign(n, 0);
+		}
+		if (S.restZt.size() != n) {
+			S.restZt.resize(n, 0.0f);
+		}
+		if (S.arcNudge.size() != n) {
+			S.arcNudge.assign(n, 0.0f);
+		}
+		if (S.arcDir.size() != n) {
+			S.arcDir.assign(n, Math::Vec3{});
+		}
+		for (std::size_t w = 0; w < words; ++w) {
+			for (std::uint64_t bits = S.activeBits[w]; bits != 0; bits &= bits - 1) {
+				const auto& e = a_edges[(w << 6) + static_cast<std::size_t>(std::countr_zero(bits))];
+				S.movedFlag[e.u] = 0;
+				S.movedFlag[e.v] = 0;
+				S.arcNudge[e.u] = 0.0f;
+				S.arcNudge[e.v] = 0.0f;
+			}
+		}
+		for (const std::uint32_t i : S.activeVerts) {
+			S.movedFlag[i] = 0;
+			S.arcNudge[i] = 0.0f;
+			S.restZt[i] = (a_restHeadPos[i] - a_torsoOrigin).Dot(a_torsoUp);
+		}
+
+		// Pass bookkeeping. Pass 0 measures every active edge. A later pass measures an edge only when it was still
+		// stretched last time, or when one of its vertices moved after it was measured: any other edge has the
+		// length it had then, which was within bounds, so skipping it changes nothing.
+		if (S.passMark.size() != n || S.passStamp > 0xFFFF0000u) {
+			S.passMark.assign(n, 0);
+			S.passStamp = 0;
+		}
+		if (S.reprojChanged.size() != n) {
+			S.reprojChanged.assign(n, 0);
+		}
+		S.curBits.assign(words, 0);
+		S.nextBits.assign(words, 0);
+		const std::uint32_t passBase = S.passStamp + 1;
+		S.passStamp += static_cast<std::uint32_t>(a_maxPasses) + 1;
+		constexpr std::uint32_t kEndOfPass = 0xFFFFFFFFu;
+
+		const bool hasSide = (a_sideStrength.size() == n);
+
+		for (int pass = 0; pass < a_maxPasses; ++pass) {
+			bool                passStretched = false;
+			bool                anyArcNudge = false;
+			const std::uint32_t curStamp = passBase + static_cast<std::uint32_t>(pass);
+			// A vertex moved while edge a_at was handled: its edges later in this sweep are measured in this pass
+			// (pass 0 measures them all anyway), the ones already behind, and all of them when the move comes
+			// after the sweep, in the next pass.
+			const auto touchVertex = [&](std::uint32_t a_v, std::uint32_t a_at) noexcept {
+				for (std::uint32_t a = S.adjStart[a_v]; a < S.adjStart[a_v + 1]; ++a) {
+					const std::uint32_t j = S.adjList[a];
+					const std::uint64_t bit = 1ull << (j & 63u);
+					if (a_at != kEndOfPass && j > a_at) {
+						if (pass > 0) {
+							S.curBits[j >> 6] |= bit;
+						}
+					} else {
+						S.nextBits[j >> 6] |= bit;
+					}
+				}
+			};
+			// Only ring vertices are put back and reported (an edge's far end outside the rings moves, but is
+			// neither re-projected nor written).
+			const auto markPassMoved = [&](std::uint32_t a_v) {
+				if (S.vertMark[a_v] == stamp && S.passMark[a_v] != curStamp) {
+					S.passMark[a_v] = curStamp;
+					S.passMoved.push_back(a_v);
+				}
+			};
+			S.passMoved.clear();
+			for (const std::uint32_t v : S.nudged) {
+				S.arcNudge[v] = 0.0f;
+			}
+			S.nudged.clear();
+
+			const auto relaxEdge = [&](std::uint32_t ei) {
 				const auto&      e = a_edges[ei];
 				const Math::Vec3 pu = a_ioHeadPos[e.u];
 				const Math::Vec3 pw = a_ioHeadPos[e.v];
@@ -743,9 +970,10 @@ namespace DynamicHairPhysics::Physics
 				const float      ln = d.Length();
 				const float      maxL = e.restLen * 1.25f;
 				if (ln <= maxL || ln <= 1e-5f) {
-					continue;
+					return;
 				}
 				passStretched = true;
+				S.nextBits[ei >> 6] |= 1ull << (ei & 63u);  // a correction only takes 85% of the excess
 
 				const float sAvg = hasSide ? (0.5f * (a_sideStrength[e.u] + a_sideStrength[e.v])) : 0.0f;
 				const float dz = a_scratch.restZt[e.u] - a_scratch.restZt[e.v];
@@ -767,7 +995,7 @@ namespace DynamicHairPhysics::Physics
 				const float ww = a_mobility[e.v] * (0.50f + bias);
 				const float wSum = wu + ww;
 				if (wSum <= 1e-4f) {
-					continue;
+					return;
 				}
 
 				const float      corr = (ln - maxL) * 0.85f / (ln * wSum);
@@ -775,6 +1003,8 @@ namespace DynamicHairPhysics::Physics
 				const Math::Vec3 dw = d * (corr * ww);
 				a_ioHeadPos[e.u] += du;
 				a_ioHeadPos[e.v] -= dw;
+				touchVertex(e.u, ei);
+				touchVertex(e.v, ei);
 
 				if (severeAntipodal && pass + 1 < a_maxPasses) {
 					// Record a single capped per-vertex arc lift (MAX, never summed across incident edges!)
@@ -784,23 +1014,46 @@ namespace DynamicHairPhysics::Physics
 					const Math::Vec3 arcRaw = a_torsoFwd * (sAvg * 0.85f) + a_torsoRight * (latSign * 0.55f) + a_torsoUp * 0.25f;
 					const Math::Vec3 arcDir = (arcRaw.LengthSq() > 1e-6f) ? arcRaw.Normalized() : a_torsoUp;
 					const float      nudge = (std::min)(2.8f, (ln - maxL) * 0.30f);
-					if (a_mobility[e.u] > 1e-4f && nudge > a_scratch.arcNudge[e.u]) {
-						a_scratch.arcNudge[e.u] = nudge;
-						a_scratch.arcDir[e.u] = arcDir;
-						anyArcNudge = true;
-					}
-					if (a_mobility[e.v] > 1e-4f && nudge > a_scratch.arcNudge[e.v]) {
-						a_scratch.arcNudge[e.v] = nudge;
-						a_scratch.arcDir[e.v] = arcDir;
-						anyArcNudge = true;
-					}
+					const auto recordNudge = [&](std::uint32_t a_v) {
+						if (a_mobility[a_v] > 1e-4f && nudge > a_scratch.arcNudge[a_v]) {
+							if (a_scratch.arcNudge[a_v] == 0.0f && S.vertMark[a_v] == stamp) {
+								S.nudged.push_back(a_v);
+							}
+							a_scratch.arcNudge[a_v] = nudge;
+							a_scratch.arcDir[a_v] = arcDir;
+							anyArcNudge = true;
+						}
+					};
+					recordNudge(e.u);
+					recordNudge(e.v);
 				}
 
 				if (wu > 1e-4f) {
 					a_scratch.movedFlag[e.u] = 1;
+					markPassMoved(e.u);
 				}
 				if (ww > 1e-4f) {
 					a_scratch.movedFlag[e.v] = 1;
+					markPassMoved(e.v);
+				}
+			};
+
+			if (pass == 0) {
+				for (std::size_t w = 0; w < words; ++w) {
+					for (std::uint64_t bits = S.activeBits[w]; bits != 0; bits &= bits - 1) {
+						relaxEdge(static_cast<std::uint32_t>((w << 6) + static_cast<std::size_t>(std::countr_zero(bits))));
+					}
+				}
+			} else {
+				// Edges flagged for this pass, in order; one handled here can flag a later one in the same word.
+				for (std::size_t w = 0; w < words; ++w) {
+					std::uint64_t bits = S.curBits[w] & S.activeBits[w];
+					while (bits != 0) {
+						const int b = std::countr_zero(bits);
+						relaxEdge(static_cast<std::uint32_t>((w << 6) + static_cast<std::size_t>(b)));
+						const std::uint64_t above = (b == 63) ? 0ull : (~0ull << (b + 1));
+						bits = S.curBits[w] & S.activeBits[w] & above;
+					}
 				}
 			}
 
@@ -809,22 +1062,44 @@ namespace DynamicHairPhysics::Physics
 			}
 
 			if (anyArcNudge) {
-				for (const std::uint32_t v : a_scratch.activeVerts) {
+				for (const std::uint32_t v : S.nudged) {
 					const float nudge = a_scratch.arcNudge[v];
 					if (nudge > 1e-4f) {
 						a_ioHeadPos[v] += a_scratch.arcDir[v] * (nudge * a_mobility[v]);
 						a_scratch.movedFlag[v] = 1;
+						markPassMoved(v);
+						touchVertex(v, kEndOfPass);
 					}
 				}
 			}
 
-			if (a_reprojectFn) {
-				for (const std::uint32_t v : a_scratch.activeVerts) {
-					if (a_scratch.movedFlag[v]) {
-						a_reprojectFn(a_reprojectCtx, v, a_ioHeadPos[v]);
+			// Put the vertices this pass moved back outside the colliders (one put back earlier and not moved since
+			// is still outside). Each only reads the colliders and writes its own position, so many run across cores.
+			if (a_reprojectFn && !S.passMoved.empty()) {
+				const auto reprojectOne = [&](std::uint32_t a_v) {
+					const Math::Vec3 before = a_ioHeadPos[a_v];
+					a_reprojectFn(a_reprojectCtx, a_v, a_ioHeadPos[a_v]);
+					const Math::Vec3& after = a_ioHeadPos[a_v];
+					S.reprojChanged[a_v] = (after.x != before.x || after.y != before.y || after.z != before.z) ? 1 : 0;
+				};
+				constexpr std::size_t kParallelReprojectFrom = 512;
+				if (S.passMoved.size() >= kParallelReprojectFrom) {
+					std::for_each(std::execution::par, S.passMoved.begin(), S.passMoved.end(), reprojectOne);
+				} else {
+					for (const std::uint32_t v : S.passMoved) {
+						reprojectOne(v);
+					}
+				}
+				for (const std::uint32_t v : S.passMoved) {
+					if (S.reprojChanged[v]) {
+						touchVertex(v, kEndOfPass);
 					}
 				}
 			}
+
+			// The next pass measures what this one flagged.
+			std::swap(S.curBits, S.nextBits);
+			std::fill(S.nextBits.begin(), S.nextBits.end(), 0ull);
 		}
 
 		for (const std::uint32_t v : a_scratch.activeVerts) {
@@ -1246,6 +1521,8 @@ namespace DynamicHairPhysics::Physics
 		_assetCacheKey = a_asset.cacheKey;
 		_lastCollisionMargin = a_collisionMargin;
 		_totalNodes = 0;
+		_idleTime = 0.0f;
+		_idlePhase = static_cast<float>((a_asset.cacheKey * 0x9E3779B97F4A7C15ULL) >> 40) / static_cast<float>(1ULL << 24);
 		_totalSegments = 0;
 		_hasHeadgearOverride = false;
 		_overrideIsHoodMode = false;
@@ -1460,6 +1737,12 @@ namespace DynamicHairPhysics::Physics
 		tel.activeNodes = _totalNodes;
 		tel.activeColliders = CountActiveColliders(a_colliders);
 
+		// Short/medium (shape-hold) hair blends from the old hold tuning (motion 0) toward long-hair motion (motion 2).
+		// Eased so the default (1.0) sits seven eighths of the way: vanilla-length hair clearly moves.
+		const float shortU = 1.0f - std::clamp(a_cfg.shortHairMotion, 0.0f, 2.0f) * 0.5f;
+		const float shortW = 1.0f - shortU * shortU * shortU;
+		const auto  shortMix = [shortW](float a_hold, float a_long) noexcept { return a_hold + (a_long - a_hold) * shortW; };
+
 		const float           safeDt = (std::max)(a_dt, 1e-4f);
 		const Math::Vec3      prevHeadPos = _prevHeadWorld.pos;
 		const Math::Transform T_rel = a_currHeadWorld.Inverse().Compose(_prevHeadWorld);
@@ -1480,8 +1763,9 @@ namespace DynamicHairPhysics::Physics
 		}
 
 		// Sleep wake check (keep _prevHeadWorld / _prevColliders anchored while asleep so slow drift wakes cleanly)
+		const float idleAmt = std::clamp(a_cfg.idleMotion, 0.0f, 2.0f);
 		if (a_cfg.sleepThreshold > 0.0f && _isSleeping) {
-			if (transJump >= 0.015f || rotJumpRad >= 0.0015f || maxColliderShift >= 0.05f || _forceDirty) {
+			if (transJump >= 0.015f || rotJumpRad >= 0.0015f || maxColliderShift >= 0.05f || _forceDirty || idleAmt > 1e-3f) {
 				_isSleeping = false;
 				_stillTimer = 0.0f;
 			} else {
@@ -1540,7 +1824,7 @@ namespace DynamicHairPhysics::Physics
 		};
 
 		for (auto& sc : _chains) {
-			const float chainInertiaScale = sc.isShortShapeHold ? 0.90f : 1.0f;
+			const float chainInertiaScale = sc.isShortShapeHold ? shortMix(0.90f, 1.0f) : 1.0f;
 			for (std::size_t j = 1; j < sc.currNodes.size(); ++j) {
 				const float pin = nodePin(sc, j);
 				if (pin >= kLockPinThreshold) {
@@ -1553,7 +1837,7 @@ namespace DynamicHairPhysics::Physics
 				const std::int8_t side = (j < sc.nodeRestSide.size()) ? sc.nodeRestSide[j] : 0;
 				sc.vel[j] = T_rel.rot.MulVec(sc.vel[j]) * mobility;
 
-				const float nodeInertiaRamp = (j == 1) ? (sc.isShortShapeHold ? 0.65f : 0.78f) : 1.0f;
+				const float nodeInertiaRamp = (j == 1) ? (sc.isShortShapeHold ? shortMix(0.65f, 0.78f) : 0.78f) : 1.0f;
 				Math::Vec3  dvNode = (linInertiaDv + angInertiaDw.Cross(sc.currNodes[j])) * (chainInertiaScale * nodeInertiaRamp);
 				const float zScale = (j == 1) ? 0.22f : 0.42f;
 				dvNode.z = std::clamp(dvNode.z * zScale, -55.0f, 55.0f);
@@ -1579,11 +1863,26 @@ namespace DynamicHairPhysics::Physics
 		const float      uprightFactor = (a_cfg.gravity > 1e-4f)
 		                                     ? std::clamp(-gHead.z / a_cfg.gravity, 0.0f, 1.0f)
 		                                     : 0.0f;
+
+		// Idle sway: a slow gusting breeze, fixed in the world (turning changes how it lands on the hair). Short
+		// hair holds its shape harder, so it gets a stronger push to show about as much life as long hair.
+		_idleTime += (std::min)(safeDt, 0.1f);
+		if (_idleTime > 4096.0f) {
+			_idleTime -= 4096.0f;
+		}
+		Math::Vec3 windHead{};
+		if (idleAmt > 1e-3f) {
+			const float t = _idleTime + _idlePhase * 97.0f;
+			const float dirAng = _idlePhase * 6.2831853f + 0.85f * std::sin(t * 0.071f) + 0.45f * std::sin(t * 0.163f + 1.3f);
+			const float gust = 0.60f + 0.28f * std::sin(t * 0.37f + 0.7f) + 0.12f * std::sin(t * 0.91f + 2.1f);
+			const Math::Vec3 windWorld{ std::cos(dirAng) * gust, std::sin(dirAng) * gust, 0.12f * std::sin(t * 0.29f + 0.4f) };
+			windHead = a_currHeadWorld.rot.Transpose().MulVec(windWorld) * (kIdleWindAccel * idleAmt);
+		}
 		const float      baseDampRate = 1.0f + std::clamp(a_cfg.damping, 0.0f, 1.0f) * 14.0f;
 		const float      normalDamp = std::exp(-baseDampRate * kFixedDt);
 		const float      curledDamp = std::exp(-(baseDampRate * 1.30f) * kFixedDt);
-		const float      shortDamp = std::exp(-(baseDampRate * 1.55f) * kFixedDt);
-		const float      shortCurledDamp = std::exp(-(baseDampRate * 1.85f) * kFixedDt);
+		const float      shortDamp = std::exp(-(baseDampRate * shortMix(1.55f, 1.0f)) * kFixedDt);
+		const float      shortCurledDamp = std::exp(-(baseDampRate * shortMix(1.85f, 1.30f)) * kFixedDt);
 
 		// Resolve live torso frame (use explicit torso basis when present, else head-space fallback if torso capsules exist)
 		const bool hasTorsoFrame = a_colliders.torsoValid || a_colliders.capsules[0].valid || a_colliders.capsules[1].valid;
@@ -1633,7 +1932,7 @@ namespace DynamicHairPhysics::Physics
 				syncChildRoot(sc);
 				sc.prevNodes[0] = sc.currNodes[0];
 
-				const float      gravScale = sc.isShortShapeHold ? 0.25f : (sc.isRope ? 0.80f : 0.55f);
+				const float      gravScale = sc.isShortShapeHold ? shortMix(0.25f, 0.55f) : (sc.isRope ? 0.80f : 0.55f);
 				const Math::Vec3 gEff = gHead * gravScale;
 				const float      dampFactor = sc.isShortShapeHold
 				                                  ? (sc.isCurled ? shortCurledDamp : shortDamp)
@@ -1653,12 +1952,12 @@ namespace DynamicHairPhysics::Physics
 
 					const Math::Vec3 centAccel = Math::ClampLength(
 						-(headAngVelLoc.Cross(headAngVelLoc.Cross(sc.currNodes[j]))),
-						220.0f) * (a_cfg.inertiaScale * (sc.isShortShapeHold ? 0.35f : 0.75f));
+						220.0f) * (a_cfg.inertiaScale * (sc.isShortShapeHold ? shortMix(0.35f, 0.75f) : 0.75f));
 
 					const Math::Vec3 vAir = headLinVelLoc + headAngVelLoc.Cross(sc.currNodes[j]);
 					const Math::Vec3 vAirHoriz{ vAir.x, vAir.y, 0.0f };
 					const float      horizSpeed = vAirHoriz.Length();
-					const float      dragScale = std::clamp(a_cfg.inertiaScale, 0.0f, 1.5f) * (sc.isShortShapeHold ? 0.45f : 1.0f);
+					const float      dragScale = std::clamp(a_cfg.inertiaScale, 0.0f, 1.5f) * (sc.isShortShapeHold ? shortMix(0.45f, 1.0f) : 1.0f);
 					Math::Vec3       dragAccel{};
 					if (horizSpeed > 1e-4f) {
 						const float dragMag = (std::min)(0.18f * horizSpeed + 0.00050f * horizSpeed * horizSpeed, 240.0f) * dragScale;
@@ -1669,6 +1968,19 @@ namespace DynamicHairPhysics::Physics
 						dragAccel.y *= (j == 1) ? 0.15f : 0.22f;
 					} else if ((sc.isBackChain || side < 0) && dragAccel.y > 0.0f) {
 						dragAccel.y *= (j == 1) ? 0.15f : 0.22f;
+					}
+
+					Math::Vec3 windAccel{};
+					if (idleAmt > 1e-3f) {
+						const Math::Vec3& root = sc.restNodes[0];
+						const float       chainPhase = root.x * 0.55f + root.y * 0.35f + root.z * 0.20f;
+						const float       flutter = 1.0f + 0.35f * std::sin(_idleTime * 1.9f + chainPhase + static_cast<float>(j) * 0.8f);
+						windAccel = windHead * (flutter * (sc.isShortShapeHold ? kIdleShortGain : kIdleLongGain));
+						if ((sc.isFrontChain || side > 0) && windAccel.y < 0.0f) {
+							windAccel.y *= 0.25f;  // never blow bangs into the face
+						} else if ((sc.isBackChain || side < 0) && windAccel.y > 0.0f) {
+							windAccel.y *= 0.25f;  // nor back hair into the neck and shoulders
+						}
 					}
 
 					// Exact upright gravitational equilibrium (zero residual force at rest; restores downward when lifted)
@@ -1687,7 +1999,7 @@ namespace DynamicHairPhysics::Physics
 						gNet.y *= 0.20f;
 					}
 
-					sc.vel[j] += (gNet + centAccel + dragAccel) * (kFixedDt * mobility);
+					sc.vel[j] += (gNet + centAccel + dragAccel + windAccel) * (kFixedDt * mobility);
 					sc.vel[j] *= dampFactor;
 					sc.currNodes[j] += sc.vel[j] * kFixedDt;
 
@@ -1715,10 +2027,14 @@ namespace DynamicHairPhysics::Physics
 
 					// 2a. Rest-pose shape-holding + headgear rim pinning springs
 					const float S = std::clamp(sc.isShortShapeHold ? a_cfg.shortHairStiffness : a_cfg.stiffness, 0.0f, 1.0f);
+					const float holdRawK = 0.006f + 0.085f * S * S;
 					const float rawBaseK = sc.isShortShapeHold
-					                           ? (0.006f + 0.085f * S * S)
+					                           ? shortMix(holdRawK, 0.0025f + 0.045f * S * S)
 					                           : (0.0025f + 0.045f * S * S);
 					const float baseK = (S > 1e-4f) ? (rawBaseK * invIters) : 0.0f;
+					// Short hair keeps the scalp-side node at the full hold so the crown never deforms; only the
+					// strand below it loosens with fShortHairMotion.
+					const float holdBaseK = (S > 1e-4f) ? (holdRawK * invIters) : 0.0f;
 					const float invDen = 1.0f / static_cast<float>((std::max<std::size_t>)(1, n - 1));
 					for (std::size_t j = 1; j < n; ++j) {
 						const float hPin = nodePin(sc, j);
@@ -1727,11 +2043,12 @@ namespace DynamicHairPhysics::Physics
 							continue;
 						}
 						const float frac = static_cast<float>(j) * invDen;
+						const bool  shortRootNode = sc.isShortShapeHold && j == 1;
 						const float taper = sc.isShortShapeHold
-						                        ? (1.0f - 0.50f * frac)
+						                        ? (1.0f - (shortRootNode ? 0.50f : shortMix(0.50f, 0.85f)) * frac)
 						                        : (1.0f - 0.85f * frac);
 						const float nodeFactor = (j < sc.nodeStiffness.size()) ? sc.nodeStiffness[j] : 1.0f;
-						const float restK = baseK * taper * (0.5f + 0.5f * nodeFactor) * (1.0f - hPin);
+						const float restK = (shortRootNode ? holdBaseK : baseK) * taper * (0.5f + 0.5f * nodeFactor) * (1.0f - hPin);
 						const float hgK = hPin * 0.65f * invIters;
 						const float k = std::clamp(restK + hgK, 0.0f, 0.95f);
 						if (k > 1e-5f) {
@@ -1743,7 +2060,7 @@ namespace DynamicHairPhysics::Physics
 					}
 
 					// 2b. Skip-1 bending constraints (moderated on short/curled chains to avoid stiffness fighting)
-					const float bendAlpha = (sc.isShortShapeHold ? 0.35f : 0.25f) *
+					const float bendAlpha = (sc.isShortShapeHold ? shortMix(0.35f, 0.25f) : 0.25f) *
 					                        (sc.isCurled ? 0.50f : 1.0f) * invIters;
 					for (std::size_t j = 2; j < n; ++j) {
 						const float pinB = nodePin(sc, j);
@@ -1814,7 +2131,7 @@ namespace DynamicHairPhysics::Physics
 						continue;
 					}
 					const float baseMaxAng = sc.isShortShapeHold
-					                             ? 0.28f
+					                             ? shortMix(0.28f, sc.isFrontChain ? 0.35f : 0.48f)
 					                             : (sc.isRope ? 0.55f : (sc.isFrontChain ? 0.35f : 0.48f));
 					for (std::size_t s = 0; s + 1 < n; ++s) {
 						const std::size_t j = s + 1;
@@ -1854,7 +2171,7 @@ namespace DynamicHairPhysics::Physics
 							perp = perp.Normalized();
 							const Math::Vec3 clampedDir = (refDir * cosMax + perp * std::sin(maxAng)).Normalized();
 							const Math::Vec3 targetPos = sc.currNodes[s] + clampedDir * sc.segmentLengths[s];
-							const float      coneAlpha = (sc.isShortShapeHold ? 0.55f : 0.70f) * invIters * (1.0f - pin);
+							const float      coneAlpha = (sc.isShortShapeHold ? shortMix(0.55f, 0.70f) : 0.70f) * invIters * (1.0f - pin);
 							sc.currNodes[j] += (targetPos - sc.currNodes[j]) * coneAlpha;
 						}
 					}
@@ -2048,11 +2365,11 @@ namespace DynamicHairPhysics::Physics
 					}
 
 					if (newVel.Dot(sc.prevVel[j]) < 0.0f) {
-						newVel *= (sc.isCurled || sc.isShortShapeHold) ? 0.35f : 0.55f;
+						newVel *= sc.isCurled ? 0.35f : (sc.isShortShapeHold ? shortMix(0.35f, 0.55f) : 0.55f);
 					}
 
 					if (headNearlyStill && newVel.LengthSq() < 2.25f) {
-						newVel *= (sc.isShortShapeHold || sc.isCurled) ? 0.78f : 0.88f;
+						newVel *= sc.isCurled ? 0.78f : (sc.isShortShapeHold ? shortMix(0.78f, 0.88f) : 0.88f);
 					}
 
 					sc.prevVel[j] = sc.vel[j];
@@ -2062,13 +2379,14 @@ namespace DynamicHairPhysics::Physics
 		}
 
 		// Exponentially smooth rendered positions (stronger on short/curled chains to prevent TAA shimmer)
-		const float renderAlphaShortCurled = 1.0f - std::exp(-safeDt * 50.0f);
+		const float renderAlphaCurled = 1.0f - std::exp(-safeDt * 50.0f);
+		const float renderAlphaShort = 1.0f - std::exp(-safeDt * shortMix(50.0f, 85.0f));
 		const float renderAlphaNormal = 1.0f - std::exp(-safeDt * 85.0f);
 
 		float maxSpeedSq = 0.0f;
 		float maxDispSq = 0.0f;
 		for (auto& sc : _chains) {
-			const float alpha = (sc.isCurled || sc.isShortShapeHold) ? renderAlphaShortCurled : renderAlphaNormal;
+			const float alpha = sc.isCurled ? renderAlphaCurled : (sc.isShortShapeHold ? renderAlphaShort : renderAlphaNormal);
 			for (std::size_t j = 0; j < sc.currNodes.size(); ++j) {
 				if (j >= 1 && nodePin(sc, j) >= kLockPinThreshold) {
 					sc.renderNodes[j] = sc.restNodes[j];
@@ -2085,6 +2403,7 @@ namespace DynamicHairPhysics::Physics
 		tel.maxTipDisplacement = std::sqrt(maxDispSq);
 
 		if (a_cfg.sleepThreshold > 0.0f &&
+		    idleAmt <= 1e-3f &&
 		    !wasForceDirty &&
 		    transJump < 0.015f &&
 		    rotJumpRad < 0.0015f &&

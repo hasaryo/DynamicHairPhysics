@@ -10,8 +10,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <format>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -26,6 +28,28 @@ namespace DynamicHairPhysics
 		constexpr std::size_t kMaxNPCQueueSize = 256;
 		constexpr double      kNPCMaintenanceIntervalMs = 500.0;
 		constexpr double      kNPCDiscoveryIntervalMs = 1500.0;
+		// NPC hair simulation: only on-screen NPCs are stepped, within a per-frame time budget.
+		constexpr double        kNPCStepBudgetMs = 3.0;
+		constexpr std::uint64_t kNPCVisibleWindowFrames = 30;
+		// An NPC whose solver missed this many frames (off screen, budget) restarts from rest instead of whipping.
+		constexpr std::uint64_t kNPCResetAfterFrames = 20;
+		// A tracked NPC whose hair capture is gone (cleared) is re-inspected, at most this often.
+		constexpr double kNPCRecaptureRetrySeconds = 2.0;
+		// After an NPC head-slot equip change, DHH captures and fits the hair on a queued task: hand it the rest
+		// pose and wait before taking the hair back (or re-reading its rest pose once the helmet is off).
+		constexpr double kNPCHeadgearHoldSeconds = 0.75;
+		// NPC idle sway: full strength up close, gone by kNPCIdleZeroDistance (game units from the player).
+		constexpr float kNPCIdleFullDistance = 400.0f;
+		constexpr float kNPCIdleZeroDistance = 900.0f;
+		// Skinning dense hair is the costly part of a frame. When neither the guide pose nor the body under the
+		// hair has moved more than this (units, under a millimetre) since the last upload, the upload waits,
+		// for at most kMaxSkippedUploads frames in a row: slow idle sway then costs a fraction of a full frame.
+		constexpr float         kUploadSkipEpsilon = 0.03f;
+		constexpr std::uint32_t kMaxSkippedUploads = 2;
+		// Player hair performance line in the log: averaged over this window, written when it is costly.
+		constexpr double kPerfWindowSeconds = 10.0;
+		constexpr double kPerfLogMinMs = 1.0;
+		constexpr double kPerfLogIntervalSeconds = 60.0;
 
 		struct CompanionEntry
 		{
@@ -40,6 +64,14 @@ namespace DynamicHairPhysics
 			std::vector<CompanionEntry>                        companions;
 			Physics::HairPhysicsInstance                       solver;
 			bool                                               wasSleeping{ false };
+			std::uint64_t                                      lastStepFrame{ 0 };  // NPCs: last frame the solver ran
+			// Pose of the last upload (guide segments, torso frame in head space), for the skip check.
+			std::vector<Physics::SegmentTransform>             uploadedSegs;
+			Math::Vec3                                         uploadedTorsoOrigin{};
+			Math::Vec3                                         uploadedTorsoUp{};
+			Math::Vec3                                         uploadedTorsoFwd{};
+			std::uint32_t                                      skippedUploads{ 0 };
+			float                                              poseLever{ 0.0f };  // farthest guide node from the head origin
 		};
 
 		struct TrackedActorRecord
@@ -52,7 +84,93 @@ namespace DynamicHairPhysics
 			std::unordered_map<const RE::BSDynamicTriShape*, std::shared_ptr<const Analysis::AnalyzedHairAsset>> analyzedShapes;
 			std::vector<SimulatedHairGroup>    simGroups;
 			bool                               canManageHair{ false };
+			float                              npcPendingDt{ 0.0f };  // NPCs: game time since the solver last ran
 		};
+
+		// How far (units) the hair could have moved since the group's last upload: guide segments (rotation
+		// taken at the farthest guide node) and the torso frame the collisions and Spine2 skinning follow.
+		float PoseChangeSinceUpload(
+			SimulatedHairGroup&                           a_grp,
+			const std::vector<Physics::SegmentTransform>& a_segs,
+			const Physics::ColliderSet&                   a_colliders)
+		{
+			if (a_grp.uploadedSegs.size() != a_segs.size() || a_segs.empty()) {
+				return (std::numeric_limits<float>::max)();
+			}
+			if (a_grp.poseLever <= 0.0f && a_grp.primaryAsset) {
+				float lever = 1.0f;
+				for (const auto& chain : a_grp.primaryAsset->chains) {
+					for (const auto& node : chain.restNodes) {
+						lever = (std::max)(lever, node.Length());
+					}
+				}
+				a_grp.poseLever = lever + 2.0f;
+			}
+			float change = 0.0f;
+			for (std::size_t i = 0; i < a_segs.size(); ++i) {
+				const auto& a = a_segs[i];
+				const auto& b = a_grp.uploadedSegs[i];
+				float rotSq = 0.0f;
+				for (int r = 0; r < 3; ++r) {
+					for (int c = 0; c < 3; ++c) {
+						const float d = a.rot.m[r][c] - b.rot.m[r][c];
+						rotSq += d * d;
+					}
+				}
+				change = (std::max)(change, (a.trans - b.trans).Length() + std::sqrt(rotSq) * a_grp.poseLever);
+			}
+			if (a_colliders.torsoValid) {
+				constexpr float kTorsoLever = 20.0f;
+				change = (std::max)(change,
+					(a_colliders.torsoOrigin - a_grp.uploadedTorsoOrigin).Length() +
+						kTorsoLever * ((a_colliders.torsoUp - a_grp.uploadedTorsoUp).Length() +
+										  (a_colliders.torsoFwd - a_grp.uploadedTorsoFwd).Length()));
+			}
+			return change;
+		}
+
+		void RememberUpload(
+			SimulatedHairGroup&                           a_grp,
+			const std::vector<Physics::SegmentTransform>& a_segs,
+			const Physics::ColliderSet&                   a_colliders)
+		{
+			a_grp.uploadedSegs = a_segs;
+			a_grp.uploadedTorsoOrigin = a_colliders.torsoOrigin;
+			a_grp.uploadedTorsoUp = a_colliders.torsoUp;
+			a_grp.uploadedTorsoFwd = a_colliders.torsoFwd;
+			a_grp.skippedUploads = 0;
+		}
+
+		// Player hair cost, accumulated per frame and written to the log when it is high (see kPerfLogMinMs).
+		struct PerfShape
+		{
+			const void*   shape{ nullptr };
+			std::string   name;
+			std::uint32_t verts{ 0 };
+			std::uint32_t moving{ 0 };
+			std::uint32_t rigid{ 0 };
+			bool          mirrored{ false };
+		};
+		struct PerfWindow
+		{
+			std::chrono::steady_clock::time_point start{};
+			std::chrono::steady_clock::time_point lastLog{};
+			std::string                           lastShapes;  // hair listed in the last line written
+			std::uint32_t                         frames{ 0 };
+			std::uint32_t                         uploads{ 0 };
+			std::uint32_t                         skipped{ 0 };
+			std::uint32_t                         relaxFrames{ 0 };
+			double                                totalMs{ 0.0 };
+			double                                solverMs{ 0.0 };
+			double                                skinMs{ 0.0 };
+			double                                activeMs{ 0.0 };
+			double                                rigidMs{ 0.0 };
+			double                                relaxMs{ 0.0 };
+			double                                uploadMs{ 0.0 };
+			double                                npcMs{ 0.0 };
+			std::vector<PerfShape>                shapes;
+		};
+		PerfWindow g_perf;  // main thread only
 
 		Analysis::HairAnalysisCache g_analysisCache;
 
@@ -70,13 +188,20 @@ namespace DynamicHairPhysics
 		std::mutex                     g_npcQueueMutex;
 		std::deque<RE::FormID>         g_npcPendingQueue;
 		std::unordered_set<RE::FormID> g_npcPendingSet;
+		// NPCs whose hair is left alone (no inspection, no writes) until the time given; guarded by g_npcQueueMutex.
+		std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> g_npcHoldUntil;
 
 		std::chrono::steady_clock::time_point g_lastNPCMaintenanceTime{};
 		std::chrono::steady_clock::time_point g_lastNPCDiscoveryTime{};
 
+		std::size_t g_npcStepCursor = 0;  // round-robin start, so a tight budget never starves the same NPCs
+
 		std::mutex         g_diagMutex;
 		DiagnosticSnapshot g_playerDiagSnapshot{};
 		LivePhysicsMetrics g_livePhysicsMetrics{};
+		std::uint32_t      g_npcTrackedCount = 0;    // guarded by g_diagMutex
+		std::uint32_t      g_npcSimulatedCount = 0;  // guarded by g_diagMutex
+		double             g_npcSimTimeMs = 0.0;     // guarded by g_diagMutex
 
 		void EnqueueNPCUpdate(RE::FormID a_actorID)
 		{
@@ -95,6 +220,47 @@ namespace DynamicHairPhysics
 			std::scoped_lock lock(g_npcQueueMutex);
 			g_npcPendingQueue.clear();
 			g_npcPendingSet.clear();
+			g_npcHoldUntil.clear();
+		}
+
+		void HoldNPC(RE::FormID a_actorID, double a_seconds)
+		{
+			const auto until = std::chrono::steady_clock::now() +
+			                   std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(a_seconds));
+			std::scoped_lock lock(g_npcQueueMutex);
+			auto&            slot = g_npcHoldUntil[a_actorID];
+			slot = (std::max)(slot, until);
+		}
+
+		bool IsNPCHeld(RE::FormID a_actorID)
+		{
+			std::scoped_lock lock(g_npcQueueMutex);
+			const auto       it = g_npcHoldUntil.find(a_actorID);
+			return it != g_npcHoldUntil.end() && std::chrono::steady_clock::now() < it->second;
+		}
+
+		// Ends expired holds and queues those NPCs for a fresh inspection.
+		void ReleaseExpiredNPCHolds()
+		{
+			std::vector<RE::FormID> released;
+			{
+				std::scoped_lock lock(g_npcQueueMutex);
+				if (g_npcHoldUntil.empty()) {
+					return;
+				}
+				const auto now = std::chrono::steady_clock::now();
+				for (auto it = g_npcHoldUntil.begin(); it != g_npcHoldUntil.end();) {
+					if (now >= it->second) {
+						released.push_back(it->first);
+						it = g_npcHoldUntil.erase(it);
+					} else {
+						++it;
+					}
+				}
+			}
+			for (const auto id : released) {
+				EnqueueNPCUpdate(id);
+			}
 		}
 
 		bool IsEligibleNPC(RE::Actor* a_actor, RE::PlayerCharacter* a_player, bool a_checkDistance = true)
@@ -1041,10 +1207,13 @@ namespace DynamicHairPhysics
 			bool       newUnconfirmedCapture = false;
 			const char* companionYieldReason = nullptr;
 
+			// NPCs have no companion/interop hand-off: under headgear (DHH fit or not) their hair is left alone.
 			const bool canManageHair =
-				(res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kNormal ||
-				 res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kInteropFitted ||
-				 res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kDhhFitted);
+				isPlayer
+					? (res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kNormal ||
+					   res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kInteropFitted ||
+					   res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kDhhFitted)
+					: (res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kNormal);
 
 			std::vector<RE::BSDynamicTriShape*> liveShapes;
 			std::unordered_map<const RE::BSDynamicTriShape*, std::shared_ptr<const Analysis::AnalyzedHairAsset>> analyzedMap;
@@ -1161,7 +1330,8 @@ namespace DynamicHairPhysics
 					MeshUpdater::ClearInteropOverride(actorID);
 				}
 
-				if (isPlayer) {
+				// Solvers for every managed actor; the headgear fit hand-off below only ever applies to the player.
+				{
 					const float                collisionMargin = Settings::GetCollisionMargin();
 					Math::Transform            headWorld{};
 					const Physics::ColliderSet restColliders = ColliderRig::BuildNeutralRestColliders(
@@ -1188,6 +1358,7 @@ namespace DynamicHairPhysics
 									    oldGrp.primaryAsset->cacheKey == grp.primaryAsset->cacheKey &&
 									    oldGrp.solver.IsInitialized()) {
 										grp.solver = std::move(oldGrp.solver);
+										grp.lastStepFrame = oldGrp.lastStepFrame;
 										if (bodySurfaceChanged) {
 											grp.solver.UpdateBodyColliders(restColliders, collisionMargin);
 										} else {
@@ -1200,6 +1371,7 @@ namespace DynamicHairPhysics
 							}
 							if (!reused) {
 								grp.solver.Initialize(*grp.primaryAsset, restColliders, headWorld, collisionMargin);
+								grp.solver.SetIdlePhase(static_cast<float>((actorID * 2654435761u) >> 8) / static_cast<float>(1u << 24));
 							}
 						}
 					}
@@ -1474,10 +1646,13 @@ namespace DynamicHairPhysics
 			if (auto* taskInterface = SKSE::GetTaskInterface()) {
 				taskInterface->AddTask([a_reason]() {
 					g_playerRefreshPending.store(false, std::memory_order_release);
-					if (g_clearAllPending.exchange(false, std::memory_order_acq_rel)) {
-						MeshUpdater::ClearAllBackups();
+					auto* player = RE::PlayerCharacter::GetSingleton();
+					if (g_clearAllPending.exchange(false, std::memory_order_acq_rel) && player) {
+						// Re-read only the player's hair from scratch. NPC captures stay: wiping them while their
+						// records stay tracked left every NPC simulating with nowhere to write (frozen hair).
+						MeshUpdater::CleanupActor(player->GetFormID());
 					}
-					if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+					if (player) {
 						InspectActorNow(player, a_reason);
 					}
 				});
@@ -1492,21 +1667,289 @@ namespace DynamicHairPhysics
 		REL::Relocation<void (*)(RE::Character*, RE::NiAVObject*, bool)>                    g_origCharacterSet3D;
 		REL::Relocation<void (*)(RE::Character*, bool)>                                     g_origCharacterOnItemEquipped;
 
+		bool IsSimulationPaused(float a_delta)
+		{
+			auto* ui = RE::UI::GetSingleton();
+			auto* main = RE::Main::GetSingleton();
+			return (ui && (ui->GameIsPaused() || ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME))) ||
+			       g_raceSexMenuOpen.load(std::memory_order_acquire) ||
+			       (main && main->GetRuntimeData().freezeTime) ||
+			       (a_delta <= 1e-6f);
+		}
+
+		Physics::SolverConfig BuildSolverConfig()
+		{
+			Physics::SolverConfig solverCfg;
+			solverCfg.gravity = Settings::GetGravity();
+			solverCfg.inertiaScale = Settings::GetInertiaScale();
+			solverCfg.damping = Settings::GetDamping();
+			solverCfg.stiffness = Settings::GetStiffness();
+			solverCfg.shortHairStiffness = Settings::GetShortHairStiffness();
+			solverCfg.shortHairMotion = Settings::GetShortHairMotion();
+			solverCfg.idleMotion = Settings::GetIdleMotion();
+			solverCfg.bundleStiffness = Settings::GetBundleStiffness();
+			solverCfg.collisionMargin = Settings::GetCollisionMargin();
+			solverCfg.maxSubsteps = static_cast<std::uint32_t>((std::max)(1, Settings::GetSolverSubsteps()));
+			solverCfg.solverIterations = static_cast<std::uint32_t>((std::max)(1, Settings::GetSolverIterations()));
+			solverCfg.sleepThreshold = Settings::GetSleepThreshold();
+			solverCfg.enableCollisions = Settings::IsEnableCollisions();
+			return solverCfg;
+		}
+
+		// Adds one player frame to the performance window; at the end of a window whose average is high, writes
+		// one line with where the time went: at most once per kPerfLogIntervalSeconds for the same hair, and right
+		// away for hair that has no line yet (a hair swap is when the cost is worth reading).
+		void AccumulatePlayerPerf(double a_totalMs, double a_solverMs, double a_skinMs, bool a_relaxRan)
+		{
+			const auto now = std::chrono::steady_clock::now();
+			if (g_perf.frames == 0) {
+				g_perf.start = now;
+			}
+			++g_perf.frames;
+			g_perf.totalMs += a_totalMs;
+			g_perf.solverMs += a_solverMs;
+			g_perf.skinMs += a_skinMs;
+			if (a_relaxRan) {
+				++g_perf.relaxFrames;
+			}
+			{
+				std::scoped_lock lock(g_diagMutex);
+				g_perf.npcMs += g_npcSimTimeMs;
+			}
+			if (std::chrono::duration<double>(now - g_perf.start).count() < kPerfWindowSeconds) {
+				return;
+			}
+			const double f = static_cast<double>(g_perf.frames);
+			const double avg = (g_perf.totalMs + g_perf.npcMs) / f;
+			std::string  shapeNames;
+			for (const auto& ps : g_perf.shapes) {
+				shapeNames += ps.name;
+				shapeNames += '|';
+			}
+			const bool due = g_perf.lastLog.time_since_epoch().count() == 0 ||
+			                 std::chrono::duration<double>(now - g_perf.lastLog).count() >= kPerfLogIntervalSeconds ||
+			                 shapeNames != g_perf.lastShapes;
+			if (avg >= kPerfLogMinMs && due) {
+				g_perf.lastLog = now;
+				g_perf.lastShapes = shapeNames;
+				std::string shapes;
+				for (const auto& ps : g_perf.shapes) {
+					if (!shapes.empty()) {
+						shapes += "; ";
+					}
+					shapes += ps.mirrored
+					              ? std::format("'{}' {} verts, copied from its primary", ps.name, ps.verts)
+					              : std::format("'{}' {} verts ({} moving, {} rigid)", ps.name, ps.verts, ps.moving, ps.rigid);
+				}
+				logs::info(
+					"[Perf] Hair {:.2f} ms/frame over {} frames: player {:.2f} (solver {:.2f}, skinning {:.2f} = moving {:.2f}, rigid {:.2f}, relax {:.2f} on {}% of frames, upload {:.2f}), NPCs {:.2f} | uploads {}%, unchanged skipped {}% | {}",
+					avg,
+					g_perf.frames,
+					g_perf.totalMs / f,
+					g_perf.solverMs / f,
+					g_perf.skinMs / f,
+					g_perf.activeMs / f,
+					g_perf.rigidMs / f,
+					g_perf.relaxMs / f,
+					static_cast<int>(100.0 * g_perf.relaxFrames / f),
+					g_perf.uploadMs / f,
+					g_perf.npcMs / f,
+					static_cast<int>(100.0 * g_perf.uploads / f),
+					static_cast<int>(100.0 * g_perf.skipped / f),
+					shapes.empty() ? std::string("no player hair written") : shapes);
+			}
+			const auto  lastLog = g_perf.lastLog;
+			std::string lastShapes = std::move(g_perf.lastShapes);
+			g_perf = PerfWindow{};  // shapes too: the next window lists only the hair written in it
+			g_perf.lastLog = lastLog;
+			g_perf.lastShapes = std::move(lastShapes);
+		}
+
+		// NPC hair: same solver and upload as the player, without the DHH hand-off (NPCs under headgear are never
+		// managed). Off-screen NPCs are not stepped; the rest share a per-frame time budget, round-robin.
+		void StepNPCPhysics(RE::PlayerCharacter* a_player, float a_delta)
+		{
+			if (!a_player || !Settings::IsEnabled() || !Settings::IsEnableNPCs() || IsSimulationPaused(a_delta)) {
+				return;
+			}
+
+			const RE::FormID            playerID = a_player->GetFormID();
+			const float                 dt = std::clamp(a_delta, 0.0f, 0.05f);
+			const Physics::SolverConfig solverCfg = BuildSolverConfig();
+			const bool                  multiBoneComp = Settings::IsEnableMultiBoneComp();
+			const std::uint64_t         frame = g_frameCounter.load(std::memory_order_relaxed);
+			const auto                  start = std::chrono::steady_clock::now();
+			const RE::NiPoint3          playerPos = a_player->GetPosition();
+
+			static std::vector<RE::FormID>                order;
+			static std::vector<Physics::SegmentTransform> segTransforms;
+			static std::vector<std::uint32_t>             chainSegOffsets;
+			static std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> s_recaptureAt;
+			if (s_recaptureAt.size() > 256) {
+				s_recaptureAt.clear();
+			}
+			std::vector<RE::FormID>                       reinspect;
+			std::uint32_t                                 tracked = 0;
+			std::uint32_t                                 simulated = 0;
+
+			{
+				std::scoped_lock lock(g_trackerMutex);
+				order.clear();
+				for (auto& [id, rec] : g_trackedActors) {
+					if (id != playerID) {
+						++tracked;
+						if (rec.canManageHair && !rec.simGroups.empty()) {
+							order.push_back(id);
+							rec.npcPendingDt = (std::min)(rec.npcPendingDt + dt, 0.25f);
+						}
+					}
+				}
+				std::sort(order.begin(), order.end());
+
+				const std::size_t count = order.size();
+				const std::size_t first = count ? (g_npcStepCursor % count) : 0;
+				std::size_t       visited = 0;
+				for (; visited < count; ++visited) {
+					if (visited > 0 &&
+					    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() >= kNPCStepBudgetMs) {
+						break;
+					}
+					const RE::FormID npcID = order[(first + visited) % count];
+					if (IsNPCHeld(npcID)) {
+						continue;
+					}
+					const auto visibility = MeshUpdater::GetActorVisibility(npcID, frame, kNPCVisibleWindowFrames);
+					if (visibility == MeshUpdater::ActorVisibility::kNoMeshState) {
+						// Capture was dropped: read the hair again (retried at most every kNPCRecaptureRetrySeconds,
+						// in case it cannot be captured right now).
+						auto& last = s_recaptureAt[npcID];
+						if (last.time_since_epoch().count() == 0 ||
+						    std::chrono::duration<double>(start - last).count() >= kNPCRecaptureRetrySeconds) {
+							last = start;
+							reinspect.push_back(npcID);
+						}
+						continue;
+					}
+					if (visibility == MeshUpdater::ActorVisibility::kHidden) {
+						continue;
+					}
+					const auto it = g_trackedActors.find(npcID);
+					if (it == g_trackedActors.end()) {
+						continue;
+					}
+					auto&      rec = it->second;
+					const auto* headObj = rec.bones.bones[static_cast<std::size_t>(HairDiscovery::CollisionBoneId::kHead)].get();
+					if (!headObj) {
+						reinspect.push_back(npcID);
+						continue;
+					}
+					// Game time since this NPC last ran (more than one frame when the budget skipped it).
+					const float stepDt = std::clamp(rec.npcPendingDt, dt, 0.05f);
+					rec.npcPendingDt = 0.0f;
+
+					Math::Transform            headWorld{};
+					const Physics::ColliderSet colliders = ColliderRig::BuildHeadSpaceColliders(
+						rec.headEllipsoid,
+						rec.bones,
+						&headWorld,
+						&rec.bodySurface);
+					const RE::NiTransform invHeadWorld = headObj->world.Invert();
+					bool                  needsRefresh = false;
+
+					// Idle sway fades out between kNPCIdleFullDistance and kNPCIdleZeroDistance: nobody sees it
+					// there, and without it resting hair can go to sleep and cost nothing.
+					Physics::SolverConfig npcCfg = solverCfg;
+					{
+						const float dist = (headObj->world.translate - playerPos).Length();
+						const float fade = 1.0f - std::clamp((dist - kNPCIdleFullDistance) / (kNPCIdleZeroDistance - kNPCIdleFullDistance), 0.0f, 1.0f);
+						npcCfg.idleMotion = solverCfg.idleMotion * fade;
+					}
+
+					for (auto& grp : rec.simGroups) {
+						if (!grp.primaryShape || !grp.primaryAsset || !grp.solver.IsInitialized()) {
+							continue;
+						}
+						if (grp.lastStepFrame == 0 || frame - grp.lastStepFrame > kNPCResetAfterFrames) {
+							grp.solver.ResetToRestPose(headWorld);
+							grp.wasSleeping = false;
+							grp.uploadedSegs.clear();
+						}
+						grp.lastStepFrame = frame;
+						const auto tel = grp.solver.Step(stepDt, headWorld, colliders, npcCfg);
+						if (tel.isSleeping && grp.wasSleeping && !tel.teleportSnapped) {
+							continue;
+						}
+						const bool settling = tel.isSleeping && !grp.wasSleeping;
+						grp.wasSleeping = tel.isSleeping;
+						grp.solver.ComputeSegmentTransforms(segTransforms, chainSegOffsets);
+						if (!tel.teleportSnapped && !settling && grp.skippedUploads < kMaxSkippedUploads &&
+						    PoseChangeSinceUpload(grp, segTransforms, colliders) < kUploadSkipEpsilon) {
+							++grp.skippedUploads;
+							continue;
+						}
+
+						const auto applyOne = [&](RE::BSDynamicTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset, const RE::BSDynamicTriShape* a_mirrorFrom) -> bool {
+							if (!a_shape) {
+								return false;
+							}
+							MeshUpdater::ApplyResult ar;
+							ar.mirrorUnsupported = true;
+							if (a_mirrorFrom && a_asset.indexDuplicate) {
+								ar = MeshUpdater::MirrorSimulatedPose(npcID, a_mirrorFrom, a_shape, a_asset);
+							}
+							if (ar.mirrorUnsupported) {
+								ar = MeshUpdater::ApplySimulatedPose(
+									npcID,
+									a_shape,
+									a_asset,
+									segTransforms,
+									chainSegOffsets,
+									invHeadWorld,
+									colliders,
+									solverCfg.enableCollisions,
+									multiBoneComp,
+									solverCfg.collisionMargin);
+							}
+							if (ar.pointerMismatch || ar.missingBackup) {
+								needsRefresh = true;
+							}
+							return ar.wrote;
+						};
+						const bool primaryWrote = applyOne(grp.primaryShape.get(), *grp.primaryAsset, nullptr);
+						for (const auto& comp : grp.companions) {
+							if (comp.shape && comp.asset) {
+								applyOne(comp.shape.get(), *comp.asset, primaryWrote ? grp.primaryShape.get() : nullptr);
+							}
+						}
+						if (primaryWrote) {
+							RememberUpload(grp, segTransforms, colliders);
+						}
+					}
+					++simulated;
+					if (needsRefresh) {
+						reinspect.push_back(npcID);
+					}
+				}
+				g_npcStepCursor = count ? ((first + visited) % count) : 0;
+			}
+
+			for (const auto id : reinspect) {
+				EnqueueNPCUpdate(id);
+			}
+
+			std::scoped_lock lock(g_diagMutex);
+			g_npcTrackedCount = tracked;
+			g_npcSimulatedCount = simulated;
+			g_npcSimTimeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+		}
+
 		void StepPlayerPhysics(RE::PlayerCharacter* a_player, float a_delta)
 		{
 			if (!a_player || !Settings::IsEnabled()) {
 				return;
 			}
 
-			auto* ui = RE::UI::GetSingleton();
-			auto* main = RE::Main::GetSingleton();
-			const bool paused =
-				(ui && (ui->GameIsPaused() || ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME))) ||
-				g_raceSexMenuOpen.load(std::memory_order_acquire) ||
-				(main && main->GetRuntimeData().freezeTime) ||
-				(a_delta <= 1e-6f);
-
-			if (paused) {
+			if (IsSimulationPaused(a_delta)) {
 				std::scoped_lock lock(g_diagMutex);
 				g_livePhysicsMetrics.status = "Paused";
 				return;
@@ -1515,27 +1958,18 @@ namespace DynamicHairPhysics
 			const RE::FormID playerID = a_player->GetFormID();
 			const float      dt = std::clamp(a_delta, 0.0f, 0.05f);
 
-			Physics::SolverConfig solverCfg;
-			solverCfg.gravity = Settings::GetGravity();
-			solverCfg.inertiaScale = Settings::GetInertiaScale();
-			solverCfg.damping = Settings::GetDamping();
-			solverCfg.stiffness = Settings::GetStiffness();
-			solverCfg.shortHairStiffness = Settings::GetShortHairStiffness();
-			solverCfg.bundleStiffness = Settings::GetBundleStiffness();
-			solverCfg.collisionMargin = Settings::GetCollisionMargin();
-			solverCfg.maxSubsteps = static_cast<std::uint32_t>((std::max)(1, Settings::GetSolverSubsteps()));
-			solverCfg.solverIterations = static_cast<std::uint32_t>((std::max)(1, Settings::GetSolverIterations()));
-			solverCfg.sleepThreshold = Settings::GetSleepThreshold();
-			solverCfg.enableCollisions = Settings::IsEnableCollisions();
-			const bool multiBoneComp = Settings::IsEnableMultiBoneComp();
+			const Physics::SolverConfig solverCfg = BuildSolverConfig();
+			const bool                  multiBoneComp = Settings::IsEnableMultiBoneComp();
 
 			const auto simStart = std::chrono::steady_clock::now();
 			double     solverMs = 0.0;
 			double     skinningMs = 0.0;
 
-			LivePhysicsMetrics metrics;
-			bool               needsRefresh = false;
-			bool               needsBodyRefresh = false;
+			LivePhysicsMetrics     metrics;
+			bool                   needsRefresh = false;
+			bool                   needsBodyRefresh = false;
+			bool                   perfRelax = false;
+			std::vector<PerfShape> perfShapes = std::move(g_perf.shapes);
 			const bool         checkArmorFingerprint = ((g_frameCounter.load(std::memory_order_relaxed) % 15u) == 0u);
 			const std::uint64_t liveArmorFP = checkArmorFingerprint ? HairDiscovery::ComputeBodyArmorFingerprint(a_player) : 0u;
 
@@ -1595,31 +2029,69 @@ namespace DynamicHairPhysics
 						if (companionBlocked) {
 							// Not uploading: the next upload after the hand-back must happen even if asleep.
 							grp.wasSleeping = false;
+							grp.uploadedSegs.clear();
 							continue;
 						}
-						if (!tel.isSleeping || !grp.wasSleeping || tel.teleportSnapped) {
-							const auto tSkin0 = std::chrono::steady_clock::now();
+						bool uploadThisFrame = !tel.isSleeping || !grp.wasSleeping || tel.teleportSnapped;
+						if (uploadThisFrame) {
 							grp.solver.ComputeSegmentTransforms(segTransforms, chainSegOffsets);
+							const bool settling = tel.isSleeping && !grp.wasSleeping;
+							if (!tel.teleportSnapped && !settling && grp.skippedUploads < kMaxSkippedUploads &&
+							    PoseChangeSinceUpload(grp, segTransforms, colliders) < kUploadSkipEpsilon) {
+								++grp.skippedUploads;
+								++g_perf.skipped;
+								uploadThisFrame = false;
+							}
+						}
+						if (uploadThisFrame) {
+							const auto tSkin0 = std::chrono::steady_clock::now();
 
-							const auto applyOne = [&](RE::BSDynamicTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset) {
+							// a_mirrorFrom: the primary just written; a 1:1 hairline copy takes its motion instead of
+							// skinning every vertex again.
+							const auto applyOne = [&](RE::BSDynamicTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset, const RE::BSDynamicTriShape* a_mirrorFrom) -> bool {
 								if (!a_shape) {
-									return;
+									return false;
 								}
-								const auto ar = MeshUpdater::ApplySimulatedPose(
-									playerID,
-									a_shape,
-									a_asset,
-									segTransforms,
-									chainSegOffsets,
-									invHeadWorld,
-									colliders,
-									solverCfg.enableCollisions,
-									multiBoneComp,
-									solverCfg.collisionMargin);
-								if (ar.pointerMismatch) {
+								MeshUpdater::ApplyResult ar;
+								ar.mirrorUnsupported = true;
+								if (a_mirrorFrom && a_asset.indexDuplicate) {
+									ar = MeshUpdater::MirrorSimulatedPose(playerID, a_mirrorFrom, a_shape, a_asset);
+								}
+								if (ar.mirrorUnsupported) {
+									ar = MeshUpdater::ApplySimulatedPose(
+										playerID,
+										a_shape,
+										a_asset,
+										segTransforms,
+										chainSegOffsets,
+										invHeadWorld,
+										colliders,
+										solverCfg.enableCollisions,
+										multiBoneComp,
+										solverCfg.collisionMargin);
+								}
+								if (ar.pointerMismatch || ar.missingBackup) {
 									needsRefresh = true;
 								}
 								if (ar.wrote) {
+									g_perf.activeMs += ar.activeMs;
+									g_perf.rigidMs += ar.rigidMs;
+									g_perf.relaxMs += ar.relaxMs;
+									g_perf.uploadMs += ar.uploadMs;
+									perfRelax = perfRelax || ar.relaxRan;
+									const auto* key = static_cast<const void*>(a_shape);
+									auto        ps = std::find_if(perfShapes.begin(), perfShapes.end(), [key](const PerfShape& a_p) { return a_p.shape == key; });
+									if (ps == perfShapes.end()) {
+										PerfShape fresh;
+										fresh.shape = key;
+										fresh.name = a_shape->name.c_str() ? a_shape->name.c_str() : "";
+										perfShapes.push_back(std::move(fresh));
+										ps = perfShapes.end() - 1;
+									}
+									ps->verts = static_cast<std::uint32_t>(a_asset.bindings.size());
+									ps->moving = ar.activeVertsWritten;
+									ps->rigid = ar.rigidVerts;
+									ps->mirrored = ar.mirrored;
 									metrics.activeVertices += ar.activeVertsWritten;
 									if (ar.interopPinnedVerts > 0 || ar.interopSimulatedVerts > 0) {
 										++metrics.interopFittedShapes;
@@ -1630,13 +2102,18 @@ namespace DynamicHairPhysics
 										metrics.multiBoneCompActive = true;
 									}
 								}
+								return ar.wrote;
 							};
 
-							applyOne(grp.primaryShape.get(), *grp.primaryAsset);
+							const bool primaryWrote = applyOne(grp.primaryShape.get(), *grp.primaryAsset, nullptr);
 							for (const auto& comp : grp.companions) {
 								if (comp.shape && comp.asset) {
-									applyOne(comp.shape.get(), *comp.asset);
+									applyOne(comp.shape.get(), *comp.asset, primaryWrote ? grp.primaryShape.get() : nullptr);
 								}
+							}
+							if (primaryWrote) {
+								RememberUpload(grp, segTransforms, colliders);
+								++g_perf.uploads;
 							}
 							const auto tSkin1 = std::chrono::steady_clock::now();
 							skinningMs += std::chrono::duration<double, std::milli>(tSkin1 - tSkin0).count();
@@ -1669,6 +2146,9 @@ namespace DynamicHairPhysics
 			metrics.solverTimeMs = solverMs;
 			metrics.skinningTimeMs = skinningMs;
 			metrics.totalSimTimeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - simStart).count();
+
+			g_perf.shapes = std::move(perfShapes);
+			AccumulatePlayerPerf(metrics.totalSimTimeMs, solverMs, skinningMs, perfRelax);
 
 			{
 				std::scoped_lock lock(g_diagMutex);
@@ -1716,6 +2196,8 @@ namespace DynamicHairPhysics
 
 			const auto now = std::chrono::steady_clock::now();
 
+			ReleaseExpiredNPCHolds();
+
 			// 1. Frame-budgeted NPC queue drain
 			for (std::size_t processed = 0; processed < kMaxNPCsPerFrame; ++processed) {
 				const double elapsedMs = std::chrono::duration<double, std::milli>(
@@ -1735,6 +2217,9 @@ namespace DynamicHairPhysics
 					g_npcPendingSet.erase(nextNPC);
 				}
 
+				if (IsNPCHeld(nextNPC)) {
+					continue;  // re-queued when the hold ends
+				}
 				auto* actor = RE::TESForm::LookupByID<RE::Actor>(nextNPC);
 				if (IsEligibleNPC(actor, a_this, true)) {
 					InspectActorNow(actor, "NPCQueue");
@@ -1777,6 +2262,9 @@ namespace DynamicHairPhysics
 				g_lastNPCDiscoveryTime = now;
 				ScanNearbyNPCs(a_this);
 			}
+
+			// 4. NPC hair physics
+			StepNPCPhysics(a_this, a_delta);
 		}
 
 		void Hook_PlayerOnItemEquipped(RE::PlayerCharacter* a_this, bool a_playAnim)
@@ -2093,6 +2581,9 @@ namespace DynamicHairPhysics
 			std::scoped_lock lock(g_diagMutex);
 			snap = g_playerDiagSnapshot;
 			snap.livePhysics = g_livePhysicsMetrics;
+			snap.livePhysics.npcTracked = g_npcTrackedCount;
+			snap.livePhysics.npcSimulated = g_npcSimulatedCount;
+			snap.livePhysics.npcSimTimeMs = g_npcSimTimeMs;
 		}
 		const auto meshStats = MeshUpdater::GetTrackedFaceNodeStats();
 		const auto cacheStats = g_analysisCache.GetStats();
@@ -2141,7 +2632,17 @@ namespace DynamicHairPhysics
 			}
 			SchedulePlayerRefresh("TESEquipEvent", false);
 		} else if (Settings::IsEnableNPCs() && !actor->IsDead()) {
-			EnqueueNPCUpdate(actor->GetFormID());
+			const RE::FormID npcID = actor->GetFormID();
+			if (HeadgearInterop::IsDhhCompanionMode()) {
+				auto* form = RE::TESForm::LookupByID(a_event->baseObject);
+				if (DhhCompat::IsHeadgearRelevantForm(form, actor->GetRace())) {
+					// DHH captures the hair on a queued task after a head-slot change: give it the rest pose,
+					// not a physics frame, and stay off the hair until its fit (or restore) has landed.
+					HoldNPC(npcID, kNPCHeadgearHoldSeconds);
+					MeshUpdater::RestoreActorHair(npcID);
+				}
+			}
+			EnqueueNPCUpdate(npcID);
 		}
 		return RE::BSEventNotifyControl::kContinue;
 	}

@@ -3989,6 +3989,7 @@ namespace DynamicHairPhysics::Analysis
 				asset->cacheKey = ComputeMeshKey(a_companion, a_cfg) ^ (a_mainAsset.cacheKey * 0x9e3779b97f4a7c15ULL);
 				asset->regime = HairRegime::kCompanionInherited;
 				asset->summaryReason = "duplicate companion hairline (1:1 index)";
+				asset->indexDuplicate = true;
 				asset->maxHangDepth = a_mainAsset.maxHangDepth;
 				asset->maxGeodesicHang = a_mainAsset.maxGeodesicHang;
 				asset->chains = a_mainAsset.chains;

@@ -48,6 +48,10 @@ namespace DynamicHairPhysics::Settings
 	void                       SetStiffness(float a_value) noexcept;
 	[[nodiscard]] float        GetShortHairStiffness() noexcept;
 	void                       SetShortHairStiffness(float a_value) noexcept;
+	[[nodiscard]] float        GetShortHairMotion() noexcept;
+	void                       SetShortHairMotion(float a_value) noexcept;
+	[[nodiscard]] float        GetIdleMotion() noexcept;
+	void                       SetIdleMotion(float a_value) noexcept;
 	[[nodiscard]] float        GetBundleStiffness() noexcept;
 	void                       SetBundleStiffness(float a_value) noexcept;
 	[[nodiscard]] float        GetCollisionMargin() noexcept;

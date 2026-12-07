@@ -157,6 +157,18 @@ namespace DynamicHairPhysics::SMFMenu
 				physicsChanged = true;
 			}
 
+			float shortMotion = Settings::GetShortHairMotion();
+			if (ImGuiMCP::SliderFloat("Short Hair Motion", &shortMotion, 0.0f, 2.0f, "%.2f")) {
+				Settings::SetShortHairMotion(shortMotion);
+				physicsChanged = true;
+			}
+
+			float idleMotion = Settings::GetIdleMotion();
+			if (ImGuiMCP::SliderFloat("Idle Sway", &idleMotion, 0.0f, 2.0f, "%.2f")) {
+				Settings::SetIdleMotion(idleMotion);
+				physicsChanged = true;
+			}
+
 			float bundleStiff = Settings::GetBundleStiffness();
 			if (ImGuiMCP::SliderFloat("Bundle Cohesion Stiffness", &bundleStiff, 0.0f, 1.0f, "%.2f")) {
 				Settings::SetBundleStiffness(bundleStiff);
@@ -307,6 +319,11 @@ namespace DynamicHairPhysics::SMFMenu
 				lp.headLinearSpeed,
 				lp.headAngularSpeedDeg,
 				lp.maxTipDisplacement);
+			ImGuiMCP::Text(
+				"NPCs: %u simulated on screen / %u tracked | %.3f ms",
+				lp.npcSimulated,
+				lp.npcTracked,
+				lp.npcSimTimeMs);
 			ImGuiMCP::Text(
 				"Multi-Bone Comp: %s | OnVisible Guards: %llu",
 				lp.multiBoneCompActive ? "Active" : "Inactive",

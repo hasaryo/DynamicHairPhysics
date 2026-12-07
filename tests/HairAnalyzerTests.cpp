@@ -566,6 +566,47 @@ namespace
 		}
 		Require(checkedNape, "Test mesh must include an upper Segment-0 nape vertex");
 	}
+
+	void Test_ShortStrandLayeredCards_MergeIntoOuterCoverAndCoherentPins()
+	{
+		// Reproduces multi-layered ShortStrand hairs (like 0WithinaDream2 / 0Youth): three side-by-side
+		// outer crown ribbons (x = -3, 0, +3) with radially tucked inner layers directly underneath them
+		// (mid-head floating card, curled floating card, and crown-rooted inner card).
+		SyntheticHair h;
+		const auto    outerL = h.Ribbon(SyntheticHair::Line({ -3.0f, -8.8f, 11.5f }, { -3.0f, -9.6f, -20.5f }), 3.2f, { 1.0f, 0.0f, 0.0f }, 5, 0.8f);
+		const auto    outerC = h.Ribbon(SyntheticHair::Line({  0.0f, -9.0f, 11.5f }, {  0.0f, -9.8f, -21.0f }), 3.2f, { 1.0f, 0.0f, 0.0f }, 5, 0.8f);
+		const auto    outerR = h.Ribbon(SyntheticHair::Line({  3.0f, -8.8f, 11.5f }, {  3.0f, -9.6f, -20.5f }), 3.2f, { 1.0f, 0.0f, 0.0f }, 5, 0.8f);
+
+		// Tucked mid-head floating card 0.8u inside outerL
+		const auto innerFloatL = h.Ribbon(SyntheticHair::Line({ -3.0f, -8.0f, 0.5f }, { -3.0f, -8.8f, -19.5f }), 2.6f, { 1.0f, 0.0f, 0.0f }, 4, 0.7f);
+		// Tucked wavy/curled floating card 0.8u inside outerC
+		std::vector<Vec3> curlC;
+		for (int i = 0; i <= 20; ++i) {
+			const float t = static_cast<float>(i) / 20.0f;
+			curlC.push_back({ 0.9f * std::sin(t * 2.0f * kPi), -8.2f - 0.8f * t + 0.4f * std::cos(t * 2.0f * kPi), -1.0f - 18.5f * t });
+		}
+		const auto innerCurlC = h.Ribbon(curlC, 2.4f, { 1.0f, 0.0f, 0.0f }, 4, 0.7f);
+		// Tucked crown-rooted inner card 0.9u inside outerR
+		const auto innerCrownR = h.Ribbon(SyntheticHair::Line({ 3.0f, -7.9f, 11.0f }, { 3.0f, -8.7f, -19.5f }), 2.6f, { 1.0f, 0.0f, 0.0f }, 4, 0.8f);
+
+		const auto asset = AnalyzeHair(h.Build("LayeredShortStrand", true));
+		Require(asset->regime == HairRegime::kShortStrand, "Layered shoulder-length hair must use kShortStrand");
+		Require(asset->chains.size() == 3,
+			"Radially-stacked inner layers must merge into their 3 covering outer locks rather than spawning fighting chains");
+		Require(!asset->bundleLinks.empty(), "Adjacent side-by-side outer locks must remain bundle-linked");
+		Require(asset->tornEdgeCount == 0, "Layered ShortStrand rig must have 0 torn edges");
+
+		auto dominantChain = [&](const VertRange& a_rng) -> std::uint16_t {
+			const std::uint32_t mid = a_rng.start + (a_rng.end - a_rng.start) / 2;
+			return asset->bindings[mid].chainIdx[0];
+		};
+		Require(dominantChain(innerFloatL) == dominantChain(outerL),
+			"Mid-head floating inner card must ride its covering outer left chain");
+		Require(dominantChain(innerCurlC) == dominantChain(outerC),
+			"Curled inner floating card must ride its covering outer center chain");
+		Require(dominantChain(innerCrownR) == dominantChain(outerR),
+			"Crown-rooted inner card must ride its covering outer right chain");
+	}
 }
 
 int RunPhysicsSolverTests();
@@ -596,6 +637,7 @@ int main()
 		{ "Companion1To1ExactIndexMatchOnOverlappingCurls", Test_Analyzer_Companion1To1ExactIndexMatchOnOverlappingCurls },
 		{ "ShortStrandCrownCovering_StaysPinnedOnSkullWithNoBaldParting", Test_ShortStrandCrownCovering_StaysPinnedOnSkullWithNoBaldParting },
 		{ "LongRegion_RootNodeStaysOnBackRimAndJointCenteredBlend", Test_LongRegion_RootNodeStaysOnBackRimAndJointCenteredBlend },
+		{ "ShortStrandLayeredCards_MergeIntoOuterCoverAndCoherentPins", Test_ShortStrandLayeredCards_MergeIntoOuterCoverAndCoherentPins },
 		{ "PerformanceAndCacheBenchmark", Test_PerformanceAndCacheBenchmark }
 	};
 

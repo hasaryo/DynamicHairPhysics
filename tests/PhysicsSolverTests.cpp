@@ -2412,6 +2412,204 @@ namespace
 			}
 		}
 	}
+
+	void Test_Physics_ShortStrandLayeredCardsNoWalkPokeThrough()
+	{
+		// End-to-end test reproducing layered ShortStrand hair (like 0WithinaDream2) while walking forward:
+		// radially tucked inner crown and mid-head floating cards must stay cleanly underneath their covering
+		// outer cards instead of swinging out of phase and poking through.
+		HairMeshInput in;
+		in.shapeName = "WalkLayeredShortStrand";
+		in.hasHeadEllipsoid = true;
+		in.headCenter = { -0.01f, 2.47f, 5.18f };
+		in.headRadii = { 6.31f, 7.51f, 6.17f };
+
+		struct Strip { std::uint32_t start; int rows; int cols; };
+		auto addStrip = [&](float a_x, float a_yBase, float a_zTop, float a_zBot, float a_w, int a_rows, int a_cols) -> Strip {
+			const auto start = static_cast<std::uint32_t>(in.headVerts.size());
+			for (int r = 0; r < a_rows; ++r) {
+				const float t = static_cast<float>(r) / static_cast<float>(a_rows - 1);
+				const float z = a_zTop + (a_zBot - a_zTop) * t;
+				float       y = a_yBase - 0.8f * t;
+				if (z > 4.0f) {
+					const float tc = std::clamp((z - 4.0f) / 8.0f, 0.0f, 1.0f);
+					y += tc * tc * 4.5f;
+				}
+				for (int c = 0; c < a_cols; ++c) {
+					const float u = static_cast<float>(c) / static_cast<float>(a_cols - 1) - 0.5f;
+					in.headVerts.push_back({ a_x + u * a_w, y, z });
+				}
+			}
+			for (int r = 0; r + 1 < a_rows; ++r) {
+				for (int c = 0; c + 1 < a_cols; ++c) {
+					const auto a = start + static_cast<std::uint32_t>(r * a_cols + c);
+					const auto b = a + 1;
+					const auto d = a + static_cast<std::uint32_t>(a_cols);
+					const auto e = d + 1;
+					in.triIndices.insert(in.triIndices.end(), { a, d, b, b, d, e });
+				}
+			}
+			return { start, a_rows, a_cols };
+		};
+
+		const Strip outerL = addStrip(-3.0f, -8.8f, 11.5f, -20.5f, 3.4f, 40, 5);
+		const Strip outerC = addStrip( 0.0f, -9.0f, 11.5f, -21.0f, 3.4f, 40, 5);
+		const Strip outerR = addStrip( 3.0f, -8.8f, 11.5f, -20.5f, 3.4f, 40, 5);
+		const Strip innerFloatL = addStrip(-3.0f, -8.1f,  0.5f, -19.5f, 2.6f, 28, 4);
+		const Strip innerCrownR = addStrip( 3.0f, -8.0f, 11.0f, -19.5f, 2.6f, 38, 4);
+		(void)outerC;
+
+		const auto asset = AnalyzeHair(in);
+		Require(asset->regime == HairRegime::kShortStrand, "Walk layered fixture must use kShortStrand");
+
+		auto makeLightArmorCol = [](float a_leanDeg) -> ColliderSet {
+			const float rad = a_leanDeg * kPi / 180.0f;
+			ColliderSet col{};
+			col.head = { true, { -0.01f, 2.47f, 5.18f }, { 6.31f, 7.51f, 6.17f } };
+			col.torsoValid = true;
+			col.torsoOrigin = { 0.0f, -1.4f, -7.3f };
+			col.torsoRight = { 1.0f, 0.0f, 0.0f };
+			col.torsoUp = { 0.0f, std::sin(rad), std::cos(rad) };
+			col.torsoFwd = { 0.0f, std::cos(rad), -std::sin(rad) };
+			auto& g = col.torsoSurface;
+			g.valid = true;
+			g.activeZMin = -50.0f;
+			g.activeZMax = 0.0f;
+			g.centerX.fill(0.0f);
+			g.centerY.fill(0.0f);
+			g.spineFwdOffset.fill(0.0f);
+			constexpr float kTwoPi = 2.0f * kPi;
+			float           maxR = 0.0f;
+			for (std::size_t r = 0; r < TorsoSurfaceGrid::kZRows; ++r) {
+				const float zt = TorsoSurfaceGrid::kZMin + static_cast<float>(r) * TorsoSurfaceGrid::kZStep;
+				if (zt > 0.0f) continue;
+				const float tn = std::clamp(-zt / 6.0f, 0.0f, 1.0f);
+				const float fwdOff = (zt >= -6.0f) ? (2.7f * tn) : 4.6f;
+				const float rBack = (zt >= -6.0f) ? (4.9f + 4.3f * tn) : 11.1f;
+				const float rFront = (zt >= -6.0f) ? (4.9f + 5.5f * tn) : 10.8f;
+				const float rSide = (zt >= -6.0f) ? (4.9f + 5.1f * tn) : 10.2f;
+				g.spineFwdOffset[r] = fwdOff;
+				g.centerY[r] = fwdOff;
+				for (std::size_t ci = 0; ci < TorsoSurfaceGrid::kThetaCols; ++ci) {
+					const float th = -kPi + static_cast<float>(ci) * (kTwoPi / static_cast<float>(TorsoSurfaceGrid::kThetaCols));
+					const float ry = (std::sin(th) >= 0.0f) ? rFront : rBack;
+					const float val = (rSide * ry) / std::hypot(ry * std::cos(th), rSide * std::sin(th));
+					g.radii[r * TorsoSurfaceGrid::kThetaCols + ci] = val;
+					maxR = (std::max)(maxR, val);
+				}
+			}
+			g.maxRadius = maxR;
+			return col;
+		};
+
+		const ColliderSet   restCol = makeLightArmorCol(7.7f);
+		SolverConfig        cfg;
+		cfg.idleMotion = 1.0f;
+		Transform           headWorld{};
+		HairPhysicsInstance sim;
+		sim.Initialize(*asset, restCol, headWorld, cfg.collisionMargin);
+
+		std::vector<float> restTorsoSD(in.headVerts.size(), 0.0f);
+		{
+			Vec3 dn{};
+			for (std::size_t v = 0; v < in.headVerts.size(); ++v) {
+				float sd = 0.0f;
+				if (EvalTorsoSurfaceSignedDist(in.headVerts[v], restCol, sd, dn)) {
+					restTorsoSD[v] = sd;
+				}
+			}
+		}
+
+		auto sampleCenterY = [](const Strip& a_s, const std::vector<Vec3>& a_p, float a_z, float& a_outY) -> bool {
+			const int mc = a_s.cols / 2;
+			for (int r = 0; r + 1 < a_s.rows; ++r) {
+				const Vec3& p0 = a_p[a_s.start + static_cast<std::uint32_t>(r * a_s.cols + mc)];
+				const Vec3& p1 = a_p[a_s.start + static_cast<std::uint32_t>((r + 1) * a_s.cols + mc)];
+				if ((p0.z >= a_z && p1.z <= a_z) || (p0.z <= a_z && p1.z >= a_z)) {
+					const float dz = p1.z - p0.z;
+					const float t = (std::abs(dz) > 1e-4f) ? std::clamp((a_z - p0.z) / dz, 0.0f, 1.0f) : 0.5f;
+					a_outY = p0.y + (p1.y - p0.y) * t;
+					return true;
+				}
+			}
+			return false;
+		};
+
+		float worstFloatPoke = -99.0f;
+		float worstCrownPoke = -99.0f;
+		for (int f = 1; f <= 120; ++f) {
+			const float t = static_cast<float>(f) / 60.0f;
+			const float ramp = std::clamp(t / 0.35f, 0.0f, 1.0f);
+			const float stride = t * 2.0f * kPi * 1.85f;
+			headWorld.pos = { 0.8f * std::sin(stride) * ramp, 120.0f * t, 1.4f * std::sin(stride * 2.0f) * ramp };
+			headWorld.rot = RotZ(0.06f * std::sin(stride) * ramp).MulMat(RotX(-0.05f * ramp));
+			const ColliderSet liveCol = makeLightArmorCol(7.7f + 6.0f * ramp);
+			sim.Step(1.0f / 60.0f, headWorld, liveCol, cfg);
+
+			std::vector<SegmentTransform> segs;
+			std::vector<std::uint32_t>    offs;
+			sim.ComputeSegmentTransforms(segs, offs);
+
+			std::vector<Vec3> livePos(in.headVerts.size());
+			for (std::size_t v = 0; v < in.headVerts.size(); ++v) {
+				const auto& b = asset->bindings[v];
+				const float pin = std::clamp(b.pinWeight, 0.0f, 1.0f);
+				const Vec3& pRest = in.headVerts[v];
+				const float sw = std::clamp((2.0f - pRest.z) / 14.0f, 0.0f, 0.85f);
+				const Vec3  pBase = pRest + Vec3{ 0.0f, -5.5f * ramp * sw, 0.0f };
+				Vec3        pTarget = pBase;
+				if (pin < 0.999f && b.influenceCount > 0) {
+					Vec3  acc{};
+					float ws = 0.0f;
+					for (std::uint8_t k = 0; k < b.influenceCount; ++k) {
+						const float w = b.weight[k];
+						if (w > 1e-5f && b.chainIdx[k] < offs.size()) {
+							acc += segs[offs[b.chainIdx[k]] + b.segIdx[k]].TransformPoint(pRest) * w;
+							ws += w;
+						}
+					}
+					const Vec3 pSim = (ws > 1e-5f) ? (acc * (1.0f / ws)) : pRest;
+					pTarget = pBase * pin + pSim * (1.0f - pin);
+				}
+				const float ztVert = (pTarget - liveCol.torsoOrigin).Dot(liveCol.torsoUp);
+				const float tBody = std::clamp((ztVert - (-1.5f)) / 3.0f, 0.0f, 1.0f);
+				const float zoneMask = 1.0f - tBody * tBody * (3.0f - 2.0f * tBody);
+				const float tStiff = std::clamp((-1.5f - pRest.z) / 3.0f, 0.0f, 1.0f);
+				const float stiffW = tStiff * tStiff * (3.0f - 2.0f * tStiff);
+				const float torsoMask = zoneMask * (1.0f - pin * (1.0f - stiffW));
+				if (torsoMask > 1e-3f) {
+					const float baseM = 0.70f + 0.60f * ramp;
+					const float layerP = std::clamp((restTorsoSD[v] - baseM) * 0.18f, 0.0f, 0.45f);
+					Vec3        proj = pTarget;
+					const bool  inBody = (pRest - liveCol.torsoOrigin).Dot(liveCol.torsoUp) < 1.5f;
+					if (ProjectPointOutsideTorsoSurfaceDirectional(proj, liveCol, baseM + layerP, -1, inBody)) {
+						pTarget += (proj - pTarget) * torsoMask;
+					}
+				}
+				livePos[v] = pTarget;
+			}
+
+			for (int r = 0; r < innerFloatL.rows; ++r) {
+				const Vec3& pIn = livePos[innerFloatL.start + static_cast<std::uint32_t>(r * innerFloatL.cols + innerFloatL.cols / 2)];
+				float       yOut = 0.0f;
+				if (sampleCenterY(outerL, livePos, pIn.z, yOut)) {
+					worstFloatPoke = (std::max)(worstFloatPoke, yOut - pIn.y);
+				}
+			}
+			for (int r = 0; r < innerCrownR.rows; ++r) {
+				const Vec3& pIn = livePos[innerCrownR.start + static_cast<std::uint32_t>(r * innerCrownR.cols + innerCrownR.cols / 2)];
+				float       yOut = 0.0f;
+				if (sampleCenterY(outerR, livePos, pIn.z, yOut)) {
+					worstCrownPoke = (std::max)(worstCrownPoke, yOut - pIn.y);
+				}
+			}
+		}
+
+		Require(worstFloatPoke < 0.25f,
+			"Tucked mid-head floating card must stay underneath its outer covering layer while walking");
+		Require(worstCrownPoke < 0.25f,
+			"Tucked crown-rooted inner card must stay underneath its outer covering layer while walking");
+	}
 }
 
 int RunPhysicsSolverTests()
@@ -2459,7 +2657,8 @@ int RunPhysicsSolverTests()
 		{ "Physics_HelmetShellDoesNotPushInteriorNodesOutward", Test_Physics_HelmetShellDoesNotPushInteriorNodesOutward },
 		{ "Physics_FinalizeTorsoGridRejectsPauldronHornsAndPreservesCollars", Test_Physics_FinalizeTorsoGridRejectsPauldronHornsAndPreservesCollars },
 		{ "Physics_TorsoTopCapProjectionContinuousNoShelfCliff", Test_Physics_TorsoTopCapProjectionContinuousNoShelfCliff },
-		{ "Physics_LookingUpBackHairDrapesSmoothlyWithoutSpineDive", Test_Physics_LookingUpBackHairDrapesSmoothlyWithoutSpineDive }
+		{ "Physics_LookingUpBackHairDrapesSmoothlyWithoutSpineDive", Test_Physics_LookingUpBackHairDrapesSmoothlyWithoutSpineDive },
+		{ "Physics_ShortStrandLayeredCardsNoWalkPokeThrough", Test_Physics_ShortStrandLayeredCardsNoWalkPokeThrough }
 	};
 
 	int failed = 0;

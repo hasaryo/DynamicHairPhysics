@@ -49,6 +49,7 @@ namespace DynamicHairPhysics::MeshUpdater
 		std::vector<float>                                                        restVertSideStrength; // smooth [-1 back .. +1 front]
 		const void*                                                               sideSmoothAsset{ nullptr };
 		std::vector<float>                                                        restVertTorsoFwd;
+		std::vector<float>                                                        restTorsoSurfSD; // bind-rest signed distance outside torso surface (preserves layer depth order under walk compression)
 		Physics::TorsoFrame                                                       prevTorsoFrame{};  // last write's torso frame
 		float                                                                     walkMargin{ 0.0f }; // back clearance from body motion
 		// Reusable scratch buffers for on-demand collision edge-stretch relaxation (zero per-frame heap allocs)

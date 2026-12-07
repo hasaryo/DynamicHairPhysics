@@ -235,6 +235,7 @@ namespace DynamicHairPhysics::MeshUpdater
 			a_backup.restBodySDCenti.resize(a_backup.vertexCount);
 			a_backup.restVertSideStrength.resize(a_backup.vertexCount);
 			a_backup.restVertTorsoFwd.resize(a_backup.vertexCount);
+			a_backup.restTorsoSurfSD.assign(a_backup.vertexCount, 0.0f);
 
 			Math::Vec3 dummyN{};
 			for (std::uint32_t v = 0; v < a_backup.vertexCount; ++v) {
@@ -243,6 +244,13 @@ namespace DynamicHairPhysics::MeshUpdater
 				const float       backW = smoothRamp(-1.0f, -4.0f, p.y);
 				a_backup.restVertSideStrength[v] = frontW - backW;
 				a_backup.restVertTorsoFwd[v] = (p - restTorsoOrigin).Dot(restTorsoFwd);
+
+				if (a_restColliders.torsoSurface.valid && a_restColliders.torsoValid) {
+					float tsd = 0.0f;
+					if (Physics::EvalTorsoSurfaceSignedDist(p, a_restColliders, tsd, dummyN)) {
+						a_backup.restTorsoSurfSD[v] = tsd;
+					}
+				}
 
 				auto& row = a_backup.restBodySDCenti[v];
 				for (std::size_t c = 0; c < Physics::ColliderSet::kMaxCapsules; ++c) {
@@ -1153,11 +1161,20 @@ namespace DynamicHairPhysics::MeshUpdater
 					bool hitPass = false;
 
 					if (hasTorsoSurface && torsoMask > 1e-3f) {
+						const float baseMargin = vertSurfMargin + Physics::BackHairExtraMargin(sideStr, backup.walkMargin);
+						// Preserve radial layer ordering when the backplate compresses overlapping hair cards during
+						// walking: strictly <= restTorsoSurfSD when restTorsoSurfSD > baseMargin so it never triggers
+						// new hits at rest, yet keeps outer cards cleanly outside inner cards under compression.
+						const float backFadeT = std::clamp((0.35f - sideStr) / 0.70f, 0.0f, 1.0f);
+						const float backFade = backFadeT * backFadeT * (3.0f - 2.0f * backFadeT);
+						const float layerPreserve = (backFade > 1e-3f && a_v < backup.restTorsoSurfSD.size())
+						                                ? (std::clamp((backup.restTorsoSurfSD[a_v] - baseMargin) * 0.18f, 0.0f, 0.45f) * backFade)
+						                                : 0.0f;
 						Math::Vec3 surfProj = a_headTarget;
 						if (Physics::ProjectPointOutsideTorsoSurfaceDirectional(
 								surfProj,
 								a_colliders,
-								vertSurfMargin + Physics::BackHairExtraMargin(sideStr, backup.walkMargin),
+								baseMargin + layerPreserve,
 								side,
 								inBodyZone)) {
 							const Math::Vec3 delta = (surfProj - a_headTarget) * torsoMask;

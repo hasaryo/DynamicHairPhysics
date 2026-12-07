@@ -2188,7 +2188,15 @@ namespace DynamicHairPhysics::Physics
 			} else {
 				const auto&       pc = _chains[static_cast<std::size_t>(a_sc.parentChain)];
 				const std::size_t pIdx = (std::min)(static_cast<std::size_t>(a_sc.parentNodeIndex), pc.currNodes.size() - 1);
-				a_sc.currNodes[0] = pc.currNodes[pIdx] + (a_sc.restNodes[0] - pc.restNodes[pIdx]);
+				Math::Vec3        rel = a_sc.restNodes[0] - pc.restNodes[pIdx];
+				if (pc.currNodes.size() >= 2 && !pc.restSegDirs.empty()) {
+					const std::size_t pSeg = (pIdx + 1 < pc.currNodes.size()) ? pIdx : (pIdx - 1);
+					const Math::Vec3  currDir = (pc.currNodes[pSeg + 1] - pc.currNodes[pSeg]).Normalized();
+					if (currDir.LengthSq() > 1e-8f && pSeg < pc.restSegDirs.size()) {
+						rel = Math::MinimalRotation(pc.restSegDirs[pSeg], currDir).MulVec(rel);
+					}
+				}
+				a_sc.currNodes[0] = pc.currNodes[pIdx] + rel;
 			}
 		};
 
@@ -2246,8 +2254,10 @@ namespace DynamicHairPhysics::Physics
 
 					Math::Vec3 windAccel{};
 					if (idleAmt > 1e-3f) {
-						const Math::Vec3& root = sc.restNodes[0];
-						const float       chainPhase = root.x * 0.55f + root.y * 0.35f + root.z * 0.20f;
+						// Phase from horizontal mid-chain position rather than root Z so radially stacked
+						// layers starting at different heights sway in phase instead of crossing through each other.
+						const Math::Vec3& mid = sc.restNodes[sc.restNodes.size() / 2];
+						const float       chainPhase = mid.x * 0.25f + mid.y * 0.15f;
 						const float       flutter = 1.0f + 0.35f * std::sin(_idleTime * 1.9f + chainPhase + static_cast<float>(j) * 0.8f);
 						windAccel = windHead * (flutter * (sc.isShortShapeHold ? kIdleShortGain : kIdleLongGain));
 						if ((sc.isFrontChain || side > 0) && windAccel.y < 0.0f) {

@@ -3412,6 +3412,136 @@ namespace DynamicHairPhysics::Analysis
 				}
 			}
 
+			// Merge radially-stacked / overlapping layered cards into their covering outer chain BEFORE budget
+			// merging so hidden inner layers ride in lockstep with the outer visible hair and never poke through
+			// while walking. Side-by-side strands (>= 2.3u apart) remain distinct bundled chains.
+			{
+				auto isRootedLine = [&](const RigLine& a_l) noexcept -> bool {
+					return a_l.piece >= 0 &&
+					       static_cast<std::size_t>(a_l.piece) < a_seg.pieces.size() &&
+					       a_seg.pieces[static_cast<std::size_t>(a_l.piece)].kind == PieceKind::kRooted;
+				};
+				auto outerRadiusOf = [&](const RigLine& a_l) noexcept -> float {
+					const Math::Vec3 m = a_l.At(a_l.Length() * 0.5f);
+					return std::hypot(m.x, m.y - 2.0f);
+				};
+				auto preferKeep = [&](std::size_t a_k, std::size_t a_d) noexcept -> bool {
+					const auto& lk = lines[a_k];
+					const auto& ld = lines[a_d];
+					const bool  rk = isRootedLine(lk);
+					const bool  rd = isRootedLine(ld);
+					const float zk = lk.points.front().z;
+					const float zd = ld.points.front().z;
+					const float lenK = lk.Length();
+					const float lenD = ld.Length();
+					if (rk != rd) {
+						if (rk && zk >= zd - 1.5f && lenK >= lenD * 0.70f) {
+							return true;
+						}
+						if (rd && zd >= zk - 1.5f && lenD >= lenK * 0.70f) {
+							return false;
+						}
+					}
+					if (zk > zd + 2.0f && lenK >= lenD * 0.80f) {
+						return true;
+					}
+					if (zd > zk + 2.0f && lenD >= lenK * 0.80f) {
+						return false;
+					}
+					if (std::abs(lenK - lenD) <= 2.5f) {
+						const float ok = outerRadiusOf(lk);
+						const float od = outerRadiusOf(ld);
+						if (std::abs(ok - od) > 0.15f) {
+							return ok > od;
+						}
+					}
+					if (std::abs(lenK - lenD) > 1e-3f) {
+						return lenK > lenD;
+					}
+					return a_k < a_d;
+				};
+
+				struct OverlapPair
+				{
+					std::size_t drop;
+					std::size_t keep;
+					float       meanDist;
+				};
+				std::vector<OverlapPair> ovPairs;
+				for (std::size_t d = 0; d < lines.size(); ++d) {
+					const auto& ld = lines[d];
+					const float lenD = ld.Length();
+					if (lenD < 1e-3f) {
+						continue;
+					}
+					const Math::Vec3 dirD = (ld.points.back() - ld.points.front()).Normalized();
+					for (std::size_t k = 0; k < lines.size(); ++k) {
+						if (d == k || !preferKeep(k, d)) {
+							continue;
+						}
+						const auto& lk = lines[k];
+						const auto [arcStart, rootDist] = lk.Project(ld.points.front());
+						const bool  isNestedLower = (!isRootedLine(ld)) || (ld.points.front().z < lk.points.front().z - 2.0f);
+						const float maxRoot = isNestedLower ? 3.2f : 2.6f;
+						if (rootDist > maxRoot) {
+							continue;
+						}
+						float sumDist = 0.0f;
+						float peakDist = 0.0f;
+						int   cnt = 0;
+						float arcEnd = arcStart;
+						for (float t = 0.0f; t <= lenD; t += 2.0f, ++cnt) {
+							const auto [ak, dist] = lk.Project(ld.At(t));
+							sumDist += dist;
+							peakDist = (std::max)(peakDist, dist);
+							arcEnd = ak;
+						}
+						{
+							const auto [ak, dist] = lk.Project(ld.points.back());
+							sumDist += dist;
+							peakDist = (std::max)(peakDist, dist);
+							arcEnd = ak;
+							++cnt;
+						}
+						const float meanDist = sumDist / static_cast<float>((std::max)(1, cnt));
+						const float maxMean = isNestedLower ? 2.8f : 2.3f;
+						const float maxPeak = isNestedLower ? 4.2f : 3.4f;
+						if (meanDist > maxMean || peakDist > maxPeak) {
+							continue;
+						}
+						const Math::Vec3 spanK = (std::abs(arcEnd - arcStart) > 1.0f)
+						                             ? (lk.At(arcEnd) - lk.At(arcStart))
+						                             : (lk.points.back() - lk.points.front());
+						const Math::Vec3 dirK = spanK.Normalized();
+						float            alignDot = dirD.Dot(dirK);
+						// Also check upper-trunk alignment (first 60% of the card) so layered curled cards whose
+						// tips hook sideways/upward still merge into the outer covering lock above them.
+						if (alignDot < 0.72f && lenD > 4.0f) {
+							const Math::Vec3 trunkPt = ld.At(lenD * 0.60f);
+							const Math::Vec3 trunkD = (trunkPt - ld.points.front()).Normalized();
+							const float      arcMid = lk.Project(trunkPt).first;
+							const Math::Vec3 trunkK = (std::abs(arcMid - arcStart) > 1.0f)
+							                              ? (lk.At(arcMid) - lk.At(arcStart)).Normalized()
+							                              : dirK;
+							alignDot = (std::max)(alignDot, trunkD.Dot(trunkK));
+						}
+						if (alignDot < 0.68f) {
+							continue;
+						}
+						ovPairs.push_back({ d, k, meanDist });
+					}
+				}
+				std::sort(ovPairs.begin(), ovPairs.end(), [](const OverlapPair& a_x, const OverlapPair& a_y) {
+					return (a_x.meanDist != a_y.meanDist) ? (a_x.meanDist < a_y.meanDist) : (a_x.drop < a_y.drop);
+				});
+				for (const auto& op : ovPairs) {
+					if (!lines[op.drop].Live() || !lines[op.keep].Live()) {
+						continue;
+					}
+					lines[op.drop].mergedInto = static_cast<std::int32_t>(op.keep);
+				}
+			}
+
 			// Enforce chain & node budget via MergeNearest
 			auto countLiveChains = [&]() -> std::uint32_t {
 				std::uint32_t cnt = 0;
@@ -3619,13 +3749,41 @@ namespace DynamicHairPhysics::Analysis
 					gc.parentChain = static_cast<std::int32_t>(pIt->second);
 					const float seg = (pc.segmentLengths.empty()) ? 1.0f : pc.segmentLengths.front();
 					gc.parentNodeIndex = static_cast<std::uint16_t>(std::clamp(
-						static_cast<int>(l.parentArc / (std::max)(1e-4f, seg)),
+						static_cast<int>(std::lround(l.parentArc / (std::max)(1e-4f, seg))),
 						0,
 						static_cast<int>(pc.restNodes.size()) - 1));
 				}
 			}
 
-			// Bundle links between adjacent live lines in each bundle
+			// Bundle links between adjacent live lines in each bundle + cross-height spatial proximity links
+			// between nearby parallel ShortStrand chains on the same side of the head (prevents overlapping
+			// layered locks from swinging out of phase during walking).
+			std::unordered_set<std::uint64_t> linkedPairs;
+			auto addBundleLink = [&](std::uint16_t a_cA, std::uint16_t a_nA, std::uint16_t a_cB, std::uint16_t a_nB, float a_d) {
+				if (a_cA == a_cB || a_nA == 0 || a_nB == 0 || a_d < 0.25f) {
+					return;
+				}
+				std::uint16_t c0 = a_cA, n0 = a_nA, c1 = a_cB, n1 = a_nB;
+				if (c0 > c1) {
+					std::swap(c0, c1);
+					std::swap(n0, n1);
+				}
+				const std::uint64_t key = (static_cast<std::uint64_t>(c0) << 40) |
+				                          (static_cast<std::uint64_t>(n0) << 28) |
+				                          (static_cast<std::uint64_t>(c1) << 12) |
+				                          static_cast<std::uint64_t>(n1);
+				if (!linkedPairs.insert(key).second) {
+					return;
+				}
+				BundleLink bl;
+				bl.chainA = c0;
+				bl.nodeA = n0;
+				bl.chainB = c1;
+				bl.nodeB = n1;
+				bl.restDist = a_d;
+				a_out.bundleLinks.push_back(bl);
+			};
+
 			std::unordered_map<std::int32_t, std::vector<std::uint16_t>> bundleChains;
 			for (const auto& l : lines) {
 				if (l.Live() && l.bundle >= 0 && l.parentLine < 0) {
@@ -3647,16 +3805,69 @@ namespace DynamicHairPhysics::Analysis
 					const std::size_t minN = (std::min)(ca.restNodes.size(), cb.restNodes.size());
 					for (std::size_t j = 1; j < minN; ++j) {
 						const float d = Distance(ca.restNodes[j], cb.restNodes[j]);
-						if (d < 0.5f || d > 8.0f) {
+						if (d < 0.25f || d > 8.0f) {
 							continue;
 						}
-						BundleLink bl;
-						bl.chainA = ca.id;
-						bl.nodeA = static_cast<std::uint16_t>(j);
-						bl.chainB = cb.id;
-						bl.nodeB = static_cast<std::uint16_t>(j);
-						bl.restDist = d;
-						a_out.bundleLinks.push_back(bl);
+						addBundleLink(ca.id, static_cast<std::uint16_t>(j), cb.id, static_cast<std::uint16_t>(j), d);
+					}
+				}
+			}
+
+			// Cross-height & child-to-neighbor proximity links (same coronal side, parallel direction)
+			const std::size_t numChains = a_out.chains.size();
+			std::vector<Math::Vec3> chainDir(numChains);
+			std::vector<Math::Vec3> chainMid(numChains);
+			for (std::size_t c = 0; c < numChains; ++c) {
+				const auto& rn = a_out.chains[c].restNodes;
+				if (rn.size() >= 2) {
+					chainDir[c] = (rn.back() - rn.front()).Normalized();
+					chainMid[c] = rn[rn.size() / 2];
+				}
+			}
+			for (std::size_t a = 0; a < numChains; ++a) {
+				const auto& ca = a_out.chains[a];
+				if (ca.restNodes.size() < 2) {
+					continue;
+				}
+				const bool aFront = (chainMid[a].y > kFrontY);
+				for (std::size_t b = a + 1; b < numChains; ++b) {
+					const auto& cb = a_out.chains[b];
+					if (cb.restNodes.size() < 2) {
+						continue;
+					}
+					const bool bFront = (chainMid[b].y > kFrontY);
+					if (aFront != bFront) {
+						continue;
+					}
+					if (aFront && (chainMid[a].x * chainMid[b].x < -1.0f)) {
+						continue;  // never link left & right front bangs across the face
+					}
+					if (chainDir[a].Dot(chainDir[b]) < 0.70f) {
+						continue;
+					}
+					struct Match { std::uint16_t na; std::uint16_t nb; float d; };
+					std::vector<Match> matches;
+					for (std::size_t j = 1; j < ca.restNodes.size(); ++j) {
+						float         bestD = 4.5f;
+						std::uint16_t bestK = 0;
+						for (std::size_t k = 1; k < cb.restNodes.size(); ++k) {
+							if (std::abs(ca.restNodes[j].z - cb.restNodes[k].z) > 3.5f) {
+								continue;
+							}
+							const float d = Distance(ca.restNodes[j], cb.restNodes[k]);
+							if (d >= 0.25f && d < bestD) {
+								bestD = d;
+								bestK = static_cast<std::uint16_t>(k);
+							}
+						}
+						if (bestK > 0) {
+							matches.push_back({ static_cast<std::uint16_t>(j), bestK, bestD });
+						}
+					}
+					if (matches.size() >= 2) {
+						for (const auto& m : matches) {
+							addBundleLink(ca.id, m.na, cb.id, m.nb, m.d);
+						}
 					}
 				}
 			}
@@ -3727,6 +3938,19 @@ namespace DynamicHairPhysics::Analysis
 				}
 			}
 
+			// Cumulative parent arc offset for child chains so floating/layered child roots do not get
+			// artificially nailed pin=1.0 to the static skull partway down a moving hair mass.
+			std::vector<float> lineParentArcSum(lines.size(), 0.0f);
+			for (std::size_t li = 0; li < lines.size(); ++li) {
+				float        acc = 0.0f;
+				std::int32_t node = static_cast<std::int32_t>(li);
+				for (int guard = 0; guard < 16 && lines[static_cast<std::size_t>(node)].parentLine >= 0; ++guard) {
+					acc += lines[static_cast<std::size_t>(node)].parentArc;
+					node = lines[static_cast<std::size_t>(node)].parentLine;
+				}
+				lineParentArcSum[li] = acc;
+			}
+
 			// Compute per-vertex bindings
 			float maxChainLen = 0.0f;
 			for (const auto& gc : a_out.chains) {
@@ -3735,6 +3959,7 @@ namespace DynamicHairPhysics::Analysis
 			const float baseCap = std::clamp((maxChainLen - 10.0f) / 25.0f, 0.35f, 1.0f);
 
 			a_out.bindings.resize(n);
+			std::vector<float> crownPinOf(n, 0.0f);
 			for (std::size_t v = 0; v < n; ++v) {
 				if (a_graph.hasHeadDist) {
 					a_out.bindings[v].skullStandOff = a_graph.headDist[v];
@@ -3765,17 +3990,32 @@ namespace DynamicHairPhysics::Analysis
 							chosenLine = lid;
 						}
 					}
+					const auto& srcLine = lines[chosenLine];
 					const auto& live = LiveLine(lines, chosenLine);
-					localArc = (live.piece == static_cast<std::int32_t>(c.pieceId))
-					               ? (std::max)(0.0f, a_seg.s[v] - live.s0)
-					               : (live.Project(lines[chosenLine].points.front()).first + (std::max)(0.0f, a_seg.s[v] - lines[chosenLine].s0));
-					rigidRoot = (p.kind == PieceKind::kRooted && c.parentCard < 0) || (p.shape == PieceShape::kFold);
+					if (live.piece == static_cast<std::int32_t>(c.pieceId)) {
+						localArc = (std::max)(0.0f, a_seg.s[v] - live.s0);
+					} else {
+						const float arcStart = live.Project(srcLine.points.front()).first;
+						const float arcEnd = live.Project(srcLine.points.back()).first;
+						const float span = arcEnd - arcStart;
+						const float scale = (span > 1.0f && srcLine.Length() > 1e-3f)
+						                        ? std::clamp(span / srcLine.Length(), 0.50f, 1.50f)
+						                        : 1.0f;
+						localArc = arcStart + (std::max)(0.0f, a_seg.s[v] - srcLine.s0) * scale;
+					}
+					rigidRoot = (p.kind == PieceKind::kRooted && c.parentCard < 0 && live.piece == static_cast<std::int32_t>(c.pieceId)) ||
+					            (p.shape == PieceShape::kFold);
 					foundLine = true;
 				} else if (const auto wfIt = wispFollows.find(c.id); wfIt != wispFollows.end() && wfIt->second >= 0) {
 					chosenLine = static_cast<std::uint32_t>(wfIt->second);
 					const auto& live = LiveLine(lines, chosenLine);
 					const float attach = live.Project(c.lines.front().front()).first;
-					localArc = attach + (std::max)(0.0f, a_seg.s[v] - c.s0);
+					const float endArc = live.Project(c.lines.front().back()).first;
+					const float span = endArc - attach;
+					const float scale = (span > 1.0f && c.length > 1e-3f)
+					                        ? std::clamp(span / c.length, 0.50f, 1.50f)
+					                        : 1.0f;
+					localArc = attach + (std::max)(0.0f, a_seg.s[v] - c.s0) * scale;
 					foundLine = true;
 				} else if (const auto pfIt = pieceFollow.find(c.pieceId); pfIt != pieceFollow.end() && pfIt->second >= 0) {
 					chosenLine = static_cast<std::uint32_t>(pfIt->second);
@@ -3791,14 +4031,15 @@ namespace DynamicHairPhysics::Analysis
 				}
 
 				const auto& live = LiveLine(lines, chosenLine);
-				float rootRamp = 0.0f;
+				const float effRootArc = localArc + lineParentArcSum[live.id];
+				float       rootRamp = 0.0f;
 				if (p.shape == PieceShape::kFold) {
 					const float endDist = (std::min)(Distance(a_verts[v], p.endA.pos), Distance(a_verts[v], p.endB.pos));
 					rootRamp = SmoothStep(a_cfg.rigidHang, a_cfg.rigidHang + kFoldBlendDist, endDist);
 				} else {
 					rootRamp = rigidRoot
-					               ? SmoothStep(a_cfg.rigidHang, a_cfg.rigidHang + a_cfg.blendHang, localArc)
-					               : SmoothStep(0.0f, a_cfg.blendHang, localArc);
+					               ? SmoothStep(a_cfg.rigidHang, a_cfg.rigidHang + a_cfg.blendHang, effRootArc)
+					               : SmoothStep(0.0f, a_cfg.blendHang, effRootArc);
 				}
 				const float capV = a_graph.hasHeadDist
 				                       ? offHeadShare[v]
@@ -3821,8 +4062,213 @@ namespace DynamicHairPhysics::Analysis
 						crownPin = zRamp;
 					}
 				}
+				crownPinOf[v] = crownPin;
 				const float finalPin = (std::max)(1.0f - mobility, crownPin);
 				BindVertexToLine(lines, a_out.chains, lineToChain, chosenLine, localArc, finalPin, a_out.bindings[v]);
+			}
+
+			// O(N) spatial cross-card coherence pass over a 2.0u trilinear voxel grid (partitioned by coronal side):
+			// when disconnected layered cards overlap within 2.0u, smoothly blend their (chain, seg) weights and
+			// pinWeight toward the local outer-weighted consensus field so inner/floating card edges cannot shear
+			// or poke through covering outer cards during walking or Spine2 lean. Isolated strands stay untouched.
+			{
+				struct VoxelAccum
+				{
+					std::array<std::uint32_t, 8> keys{};
+					std::array<float, 8>         vals{};
+					std::uint8_t                 count{ 0 };
+					float                        pinSum{ 0.0f };
+					float                        wSum{ 0.0f };
+					std::uint32_t                firstPiece{ 0xFFFFFFFFu };
+					bool                         multiPiece{ false };
+
+					void AddKey(std::uint32_t a_key, float a_w) noexcept
+					{
+						if (a_w <= 1e-6f) {
+							return;
+						}
+						for (std::uint8_t i = 0; i < count; ++i) {
+							if (keys[i] == a_key) {
+								vals[i] += a_w;
+								return;
+							}
+						}
+						if (count < 8) {
+							keys[count] = a_key;
+							vals[count] = a_w;
+							++count;
+							return;
+						}
+						std::uint8_t minI = 0;
+						for (std::uint8_t i = 1; i < 8; ++i) {
+							if (vals[i] < vals[minI]) {
+								minI = i;
+							}
+						}
+						if (a_w > vals[minI]) {
+							keys[minI] = a_key;
+							vals[minI] = a_w;
+						}
+					}
+				};
+
+				constexpr float kCohCell = 2.0f;
+				auto sideBucketOf = [](const Math::Vec3& a_p) noexcept -> std::int32_t {
+					if (a_p.y > kFrontY) {
+						return (a_p.x > 0.0f) ? 1 : 2;
+					}
+					return 0;
+				};
+				auto voxKey = [](std::int32_t a_bucket, std::int32_t a_x, std::int32_t a_y, std::int32_t a_z) noexcept -> std::uint64_t {
+					return PackCellKey(a_x + a_bucket * 4096, a_y, a_z);
+				};
+
+				std::unordered_map<std::uint64_t, VoxelAccum> voxels;
+				voxels.reserve(a_graph.uniqueReps.size() / 4 + 64);
+
+				for (const std::uint32_t r : a_graph.uniqueReps) {
+					const auto& b = a_out.bindings[r];
+					if (b.influenceCount == 0) {
+						continue;
+					}
+					const std::uint32_t pid = a_seg.pieceOf[r];
+					const auto&         p = a_seg.pieces[pid];
+					if (p.kind == PieceKind::kScalpCap || p.shape == PieceShape::kFold) {
+						continue;
+					}
+					const auto&        pos = a_verts[r];
+					const std::int32_t bucket = sideBucketOf(pos);
+					const auto         cx = static_cast<std::int32_t>(std::floor(pos.x / kCohCell));
+					const auto         cy = static_cast<std::int32_t>(std::floor(pos.y / kCohCell));
+					const auto         cz = static_cast<std::int32_t>(std::floor(pos.z / kCohCell));
+					auto&              cell = voxels[voxKey(bucket, cx, cy, cz)];
+					if (cell.firstPiece == 0xFFFFFFFFu) {
+						cell.firstPiece = pid;
+					} else if (cell.firstPiece != pid) {
+						cell.multiPiece = true;
+					}
+					const float outerBoost = a_graph.hasHeadDist
+					                             ? (1.0f + 0.45f * std::clamp(a_graph.headDist[r] / 4.0f, 0.0f, 1.0f))
+					                             : 1.0f;
+					const float pw = ((p.kind == PieceKind::kRooted) ? 1.5f : 0.6f) * outerBoost;
+					cell.pinSum += b.pinWeight * pw;
+					cell.wSum += pw;
+					for (std::uint8_t k = 0; k < b.influenceCount; ++k) {
+						const std::uint32_t ik = (static_cast<std::uint32_t>(b.chainIdx[k]) << 8) | b.segIdx[k];
+						cell.AddKey(ik, b.weight[k] * pw);
+					}
+				}
+
+				std::vector<VertexBinding> blended = a_out.bindings;
+				for (const std::uint32_t r : a_graph.uniqueReps) {
+					const auto& b = a_out.bindings[r];
+					if (b.influenceCount == 0) {
+						continue;
+					}
+					const std::uint32_t pid = a_seg.pieceOf[r];
+					const auto&         p = a_seg.pieces[pid];
+					if (p.kind == PieceKind::kScalpCap || p.shape == PieceShape::kFold) {
+						continue;
+					}
+					const auto&        pos = a_verts[r];
+					const std::int32_t bucket = sideBucketOf(pos);
+					// Trilinear interpolation over the 2x2x2 voxel centers around pos
+					const float gx = pos.x / kCohCell - 0.5f;
+					const float gy = pos.y / kCohCell - 0.5f;
+					const float gz = pos.z / kCohCell - 0.5f;
+					const auto  ix = static_cast<std::int32_t>(std::floor(gx));
+					const auto  iy = static_cast<std::int32_t>(std::floor(gy));
+					const auto  iz = static_cast<std::int32_t>(std::floor(gz));
+					const float fx = gx - static_cast<float>(ix);
+					const float fy = gy - static_cast<float>(iy);
+					const float fz = gz - static_cast<float>(iz);
+
+					bool       hasOtherPiece = false;
+					float      triW = 0.0f;
+					float      triPin = 0.0f;
+					VoxelAccum fieldAcc{};
+
+					for (int dx = 0; dx <= 1; ++dx) {
+						const float wx = dx ? fx : (1.0f - fx);
+						for (int dy = 0; dy <= 1; ++dy) {
+							const float wy = dy ? fy : (1.0f - fy);
+							for (int dz = 0; dz <= 1; ++dz) {
+								const float wz = dz ? fz : (1.0f - fz);
+								const float cw = wx * wy * wz;
+								if (cw <= 1e-5f) {
+									continue;
+								}
+								const auto it = voxels.find(voxKey(bucket, ix + dx, iy + dy, iz + dz));
+								if (it == voxels.end() || it->second.wSum <= 1e-5f) {
+									continue;
+								}
+								const auto& c = it->second;
+								if (c.multiPiece || c.firstPiece != pid) {
+									hasOtherPiece = true;
+								}
+								const float invC = 1.0f / c.wSum;
+								triW += cw;
+								triPin += (c.pinSum * invC) * cw;
+								for (std::uint8_t k = 0; k < c.count; ++k) {
+									fieldAcc.AddKey(c.keys[k], (c.vals[k] * invC) * cw);
+								}
+							}
+						}
+					}
+
+					if (!hasOtherPiece || triW <= 1e-5f) {
+						continue;
+					}
+
+					const float alpha = (p.kind == PieceKind::kFloating) ? 0.80f : 0.50f;
+					const float invTri = 1.0f / triW;
+
+					VoxelAccum merged{};
+					for (std::uint8_t k = 0; k < b.influenceCount; ++k) {
+						const std::uint32_t ik = (static_cast<std::uint32_t>(b.chainIdx[k]) << 8) | b.segIdx[k];
+						merged.AddKey(ik, b.weight[k] * (1.0f - alpha));
+					}
+					for (std::uint8_t k = 0; k < fieldAcc.count; ++k) {
+						merged.AddKey(fieldAcc.keys[k], (fieldAcc.vals[k] * invTri) * alpha);
+					}
+
+					std::array<std::pair<std::uint32_t, float>, 8> items{};
+					std::size_t                                    itemCount = 0;
+					for (std::uint8_t k = 0; k < merged.count; ++k) {
+						if (merged.vals[k] > 1e-4f) {
+							items[itemCount++] = { merged.keys[k], merged.vals[k] };
+						}
+					}
+					std::sort(items.begin(), items.begin() + static_cast<std::ptrdiff_t>(itemCount), [](const auto& a_a, const auto& a_b) {
+						return a_a.second > a_b.second;
+					});
+					if (itemCount > 4) {
+						itemCount = 4;
+					}
+					float wSum = 0.0f;
+					for (std::size_t k = 0; k < itemCount; ++k) {
+						wSum += items[k].second;
+					}
+					if (itemCount == 0 || wSum <= 1e-6f) {
+						continue;
+					}
+
+					auto& dst = blended[r];
+					dst.pinWeight = (std::max)(b.pinWeight * (1.0f - alpha) + (triPin * invTri) * alpha, crownPinOf[r]);
+					dst.influenceCount = static_cast<std::uint8_t>(itemCount);
+					for (std::size_t k = 0; k < 4; ++k) {
+						if (k < itemCount) {
+							dst.chainIdx[k] = static_cast<std::uint16_t>(items[k].first >> 8);
+							dst.segIdx[k] = static_cast<std::uint8_t>(items[k].first & 0xFFu);
+							dst.weight[k] = items[k].second / wSum;
+						} else {
+							dst.chainIdx[k] = 0xFFFFu;
+							dst.segIdx[k] = 0;
+							dst.weight[k] = 0.0f;
+						}
+					}
+				}
+				a_out.bindings.swap(blended);
 			}
 
 			a_out.regime = HairRegime::kShortStrand;

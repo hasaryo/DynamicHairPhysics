@@ -54,7 +54,7 @@ target("DynamicHairPhysics")
         os.cp(ini, final_dir)
         print("Staged MO2 package -> " .. final_dir)
 
-        -- Package installable .7z archive from final/ (containing SKSE/)
+        -- Package installable FOMOD .7z archive
         -- Nexus naming, same as Dynamic Helmet Hair: "<Mod Name> v<version>[_Test].7z"
         local base_name = "Dynamic Hair Physics v" .. (target:version() or "0.0.0")
         local suffix = "_Test"
@@ -86,9 +86,50 @@ target("DynamicHairPhysics")
             seven_zip = "7z"
         end
         os.tryrm(archive_path)
+
+        -- Stage a FOMOD installer layout (same structure as Dynamic Helmet Hair):
+        -- 00 Core holds the DLL; 01-06 hold one INI preset per NPC mode x menu choice.
+        local proj = os.projectdir()
+        local stage = path.join(proj, "build", "pkg_fomod")
+        os.tryrm(stage)
+        os.mkdir(path.join(stage, "fomod"))
+        local info_xml = io.readfile(path.join(proj, "fomod", "info.xml"))
+        info_xml = info_xml:gsub("<Version>[^<]*</Version>", "<Version>" .. (target:version() or "0.0.0") .. "</Version>")
+        io.writefile(path.join(stage, "fomod", "info.xml"), info_xml)
+        os.cp(path.join(proj, "fomod", "ModuleConfig.xml"), path.join(stage, "fomod", "ModuleConfig.xml"))
+        os.cp(path.join(proj, "README.txt"), path.join(stage, "README.txt"))
+        os.cp(path.join(proj, "NOTICE.txt"), path.join(stage, "NOTICE.txt"))
+        local core_dir = path.join(stage, "00 Core", "SKSE", "Plugins")
+        os.mkdir(core_dir)
+        os.cp(dll, core_dir)
+
+        local base_ini = io.readfile(ini)
+        local presets = {
+            {"01 INI Preset - Player Only",    "false", "false", "false"},
+            {"02 INI Preset - Followers Only", "true",  "true",  "false"},
+            {"03 INI Preset - All NPCs",       "true",  "false", "false"},
+            {"04 SMF Preset - Player Only",    "false", "false", "true"},
+            {"05 SMF Preset - Followers Only", "true",  "true",  "true"},
+            {"06 SMF Preset - All NPCs",       "true",  "false", "true"},
+        }
+        local pack_items = {"a", "-t7z", "-y", archive_path, "fomod", "00 Core", "README.txt", "NOTICE.txt"}
+        for _, p in ipairs(presets) do
+            local text = base_ini
+            local function set_key(k, v)
+                text = text:gsub("(\n" .. k .. " = )[^\r\n]*", "%1" .. v)
+            end
+            set_key("bEnableNPCs", p[2])
+            set_key("bFollowersOnly", p[3])
+            set_key("bEnableSMFMenu", p[4])
+            local dir = path.join(stage, p[1], "SKSE", "Plugins")
+            os.mkdir(dir)
+            io.writefile(path.join(dir, path.filename(ini)), text)
+            table.insert(pack_items, p[1])
+        end
+
         try {
             function()
-                os.execv(seven_zip, {"a", "-t7z", "-y", archive_path, "SKSE"}, {curdir = final_root})
+                os.execv(seven_zip, pack_items, {curdir = stage})
             end
         }
         if os.isfile(archive_path) then

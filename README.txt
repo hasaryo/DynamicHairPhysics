@@ -46,7 +46,9 @@ NIF/XML files and no HDT-SMP dependency.
 - Optional live settings and inspection menu via SKSE Menu Framework.
 
 ## Installation
-Install with Mod Organizer 2 or Vortex. Settings are in
+Install with Mod Organizer 2 or Vortex. The FOMOD installer lets you pick
+who gets physics (player only, player + followers, or player + all NPCs)
+and whether to use the SKSE Menu Framework menu or the INI only. Settings are in
 Data\SKSE\Plugins\DynamicHairPhysics.ini. Logs are written to
 Documents\My Games\Skyrim Special Edition\SKSE\DynamicHairPhysics.log.
 

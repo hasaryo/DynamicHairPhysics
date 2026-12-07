@@ -1,0 +1,6 @@
+<fomod>
+    <Name>Dynamic Hair Physics</Name>
+    <Author>Dynamic Hair Physics</Author>
+    <Version>1.0.0</Version>
+    <Description>Universal, zero-ESP NG SKSE plugin for Skyrim SE 1.5.97, AE 1.6.640 / 1.6.1170 / 1.7.104.0, and VR 1.4.15 that adds real-time physics to static, non-SMP hair at runtime for the player, NPCs, and followers. Works alongside Dynamic Helmet Hair.</Description>
+</fomod>

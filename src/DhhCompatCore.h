@@ -19,7 +19,7 @@
 #include <string_view>
 #include <vector>
 
-namespace DynamicSmpHair::DhhCompat::Core
+namespace DynamicHairPhysics::DhhCompat::Core
 {
 	using Math::Vec3;
 

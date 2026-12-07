@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace DynamicSmpHair::MeshUpdater
+namespace DynamicHairPhysics::MeshUpdater
 {
 	namespace
 	{

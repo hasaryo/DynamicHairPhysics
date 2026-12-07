@@ -1,4 +1,4 @@
-# Dynamic SMP Hair — Build Instructions
+# Dynamic Hair Physics — Build Instructions
 
 Build a single universal CommonLibSSE-NG DLL (`--skyrim_se=y --skyrim_ae=y --skyrim_vr=y`) in `build/ng` so `commonlibsse-ng.lib` stays cached for ~3–5s incremental rebuilds.
 
@@ -13,20 +13,20 @@ xmake -y
 xmake f -m release -o build/ng --skyrim_se=y --skyrim_ae=y --skyrim_vr=y && xmake -y
 ```
 - The `after_build` hook in `xmake.lua` automatically:
-  - Stages `DynamicSmpHair.dll` and `config/DynamicSmpHair.ini` into `final/SKSE/Plugins/`.
-  - Copies `DynamicSmpHair.dll` (and `.pdb` if present, plus `.ini` if missing) to `F:\Facti\mods\DynamicSmpHair_Dev\SKSE\Plugins` when that directory exists.
+  - Stages `DynamicHairPhysics.dll` and `config/DynamicHairPhysics.ini` into `final/SKSE/Plugins/`.
+  - Copies `DynamicHairPhysics.dll` (and `.pdb` if present, plus `.ini` if missing) to `F:\Facti\mods\DynamicHairPhysics_Dev\SKSE\Plugins` when that directory exists.
 
 ## Unit Tests
 
-- To build and run the offline unit tests (`DynamicSmpHairTests`, `set_default(false)` in `xmake.lua`):
+- To build and run the offline unit tests (`DynamicHairPhysicsTests`, `set_default(false)` in `xmake.lua`):
 ```bat
-xmake build -y DynamicSmpHairTests && xmake run DynamicSmpHairTests
+xmake build -y DynamicHairPhysicsTests && xmake run DynamicHairPhysicsTests
 ```
 
 ## Packaging
 
-- Package release archives from `final/` (containing `SKSE/`) as `.7z` (e.g. `DynamicSmpHair.7z`).
-- Give test/uncommitted builds a `_Test` suffix before the extension (e.g. `DynamicSmpHair_Test.7z`). Only builds from committed/release code keep the plain name.
+- Package release archives from `final/` (containing `SKSE/`) as `.7z` (e.g. `DynamicHairPhysics.7z`).
+- Give test/uncommitted builds a `_Test` suffix before the extension (e.g. `DynamicHairPhysics_Test.7z`). Only builds from committed/release code keep the plain name.
 
 ## DHH Compatibility Goals
 

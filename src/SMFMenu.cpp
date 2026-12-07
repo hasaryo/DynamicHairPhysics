@@ -14,7 +14,7 @@
 #include <chrono>
 #include <cstdio>
 
-namespace DynamicSmpHair::SMFMenu
+namespace DynamicHairPhysics::SMFMenu
 {
 	namespace
 	{
@@ -46,7 +46,7 @@ namespace DynamicSmpHair::SMFMenu
 			ImGuiMCP::SeparatorText("General");
 
 			bool enabled = Settings::IsEnabled();
-			if (ImGuiMCP::Checkbox("Enable Dynamic SMP Hair", &enabled)) {
+			if (ImGuiMCP::Checkbox("Enable Dynamic Hair Physics", &enabled)) {
 				SimulationManager::SetModEnabled(enabled);
 			}
 			HelpText("Master switch for native runtime hair physics.");
@@ -55,7 +55,7 @@ namespace DynamicSmpHair::SMFMenu
 			if (ImGuiMCP::Checkbox("Debug Logging", &debugLog)) {
 				Settings::SetDebugLogging(debugLog);
 			}
-			HelpText("Writes detailed hair discovery and diagnostic traces to DynamicSmpHair.log.");
+			HelpText("Writes detailed hair discovery and diagnostic traces to DynamicHairPhysics.log.");
 
 			bool enableNPCs = Settings::IsEnableNPCs();
 			if (ImGuiMCP::Checkbox("Enable for NPCs", &enableNPCs)) {
@@ -429,7 +429,7 @@ namespace DynamicSmpHair::SMFMenu
 				if (elapsed < 3.0) {
 					ImGuiMCP::SameLine();
 					if (g_saveFeedbackOk) {
-						ImGuiMCP::TextColored(ImGuiMCP::ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Saved to DynamicSmpHair.ini");
+						ImGuiMCP::TextColored(ImGuiMCP::ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Saved to DynamicHairPhysics.ini");
 					} else {
 						ImGuiMCP::TextColored(ImGuiMCP::ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "Failed to save INI!");
 					}
@@ -451,8 +451,8 @@ namespace DynamicSmpHair::SMFMenu
 			return;
 		}
 
-		SKSEMenuFramework::SetSection("Dynamic SMP Hair");
+		SKSEMenuFramework::SetSection("Dynamic Hair Physics");
 		SKSEMenuFramework::AddSectionItem("Settings", RenderSettings);
-		logs::info("Registered Dynamic SMP Hair menu with SKSE Menu Framework");
+		logs::info("Registered Dynamic Hair Physics menu with SKSE Menu Framework");
 	}
 }

@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace DynamicSmpHair::HairDiscovery
+namespace DynamicHairPhysics::HairDiscovery
 {
 	enum class SkipReason : std::uint8_t
 	{

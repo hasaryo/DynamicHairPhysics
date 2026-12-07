@@ -63,7 +63,7 @@ Most hairstyles in Skyrim are static. They sit on the head like a helmet and nev
 [size=4][b]Installation & Uninstallation[/b][/size]
 [list=1]
 [*]Download the archive and install with Mod Organizer 2 or Vortex.[/*]
-[*]Make sure [font=Courier New]Data\SKSE\Plugins\DynamicSmpHair.dll[/font] and [font=Courier New]DynamicSmpHair.ini[/font] are deployed.[/*]
+[*]Make sure [font=Courier New]Data\SKSE\Plugins\DynamicHairPhysics.dll[/font] and [font=Courier New]DynamicHairPhysics.ini[/font] are deployed.[/*]
 [*]Load a save and move around. Static hair with enough length should start moving.[/*]
 [/list]
 [b]Mid-Save Safe:[/b] Safe to install, update or remove at any point. The plugin uses no ESP and writes nothing to your save. To uninstall, just remove it.
@@ -71,7 +71,7 @@ Most hairstyles in Skyrim are static. They sit on the head like a helmet and nev
 [line]
 
 [size=4][b]Configuration[/b][/size]
-All settings are in [font=Courier New]Data\SKSE\Plugins\DynamicSmpHair.ini[/font], and can be changed live in the SKSE Menu Framework UI:
+All settings are in [font=Courier New]Data\SKSE\Plugins\DynamicHairPhysics.ini[/font], and can be changed live in the SKSE Menu Framework UI:
 [list]
 [*][font=Courier New]bEnabled[/font]: Master on/off switch.[/*]
 [*][font=Courier New]bEnableNPCs[/font] / [font=Courier New]bFollowersOnly[/font]: Simulate nearby NPCs, or only active followers.[/*]
@@ -83,7 +83,7 @@ All settings are in [font=Courier New]Data\SKSE\Plugins\DynamicSmpHair.ini[/font
 [*][font=Courier New]bEnableCollisions[/font] / [font=Courier New]fCollisionMargin[/font]: Head and body collisions and how much clearance they leave.[/*]
 [*][font=Courier New]iSolverSubsteps[/font] / [font=Courier New]iSolverIterations[/font] / [font=Courier New]fSleepThreshold[/font]: Trade quality for performance.[/*]
 [*][font=Courier New]bRespectDynamicHelmetHair[/font] / [font=Courier New]bPauseUnderUnhandledHeadgear[/font]: Headgear coordination.[/*]
-[*][font=Courier New]bDebugLogging[/font]: Detailed diagnostics in [font=Courier New]DynamicSmpHair.log[/font] ([b]off by default[/b]; turn it on when reporting a bug).[/*]
+[*][font=Courier New]bDebugLogging[/font]: Detailed diagnostics in [font=Courier New]DynamicHairPhysics.log[/font] ([b]off by default[/b]; turn it on when reporting a bug).[/*]
 [/list]
 [line]
 
@@ -92,7 +92,7 @@ Your feedback matters a lot. When reporting a problem, please include:
 [list]
 [*]The hairstyle / hair mod and the character (player, follower or NPC)[/*]
 [*]Your Skyrim version (SE / AE / VR) and whether Dynamic Helmet Hair or HDT-SMP is installed[/*]
-[*]Your [font=Courier New]DynamicSmpHair.log[/font] (found in [font=Courier New]Documents\My Games\Skyrim Special Edition\SKSE\[/font])[/*]
+[*]Your [font=Courier New]DynamicHairPhysics.log[/font] (found in [font=Courier New]Documents\My Games\Skyrim Special Edition\SKSE\[/font])[/*]
 [*]A screenshot or short clip if the issue is visual[/*]
 [/list]
 [line]

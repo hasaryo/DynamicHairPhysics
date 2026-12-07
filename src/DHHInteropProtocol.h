@@ -6,7 +6,7 @@ namespace DhhDshInterop
 {
 	inline constexpr std::uint32_t kProtocolVersion = 2;
 	inline constexpr const char*   kDhhPluginName = "Dynamic Helmet Hair";
-	inline constexpr const char*   kDshPluginName = "Dynamic SMP Hair";
+	inline constexpr const char*   kDshPluginName = "Dynamic Hair Physics";
 
 	// Capability flags exchanged in HandshakePayload::capabilities
 	inline constexpr std::uint32_t kCapFittedPose = 1u << 0;

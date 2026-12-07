@@ -12,7 +12,7 @@ namespace
 			return false;
 		}
 
-		*path /= "DynamicSmpHair.log";
+		*path /= "DynamicHairPhysics.log";
 
 		auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path->string(), true);
 		auto logger = std::make_shared<spdlog::logger>("global", std::move(sink));
@@ -34,30 +34,30 @@ namespace
 		switch (a_msg->type) {
 		case SKSE::MessagingInterface::kPostLoad:
 			logs::info("SKSE event: kPostLoad");
-			DynamicSmpHair::HeadgearInterop::InitializeAtPostLoad();
+			DynamicHairPhysics::HeadgearInterop::InitializeAtPostLoad();
 			break;
 
 		case SKSE::MessagingInterface::kPostPostLoad:
 			logs::info("SKSE event: kPostPostLoad");
-			DynamicSmpHair::HeadgearInterop::InitializeAtPostPostLoad();
+			DynamicHairPhysics::HeadgearInterop::InitializeAtPostPostLoad();
 			break;
 
 		case SKSE::MessagingInterface::kDataLoaded:
 			logs::info("SKSE event: kDataLoaded");
-			DynamicSmpHair::SimulationManager::Register();
-			DynamicSmpHair::SMFMenu::Register();
+			DynamicHairPhysics::SimulationManager::Register();
+			DynamicHairPhysics::SMFMenu::Register();
 			break;
 
 		case SKSE::MessagingInterface::kPostLoadGame:
 			logs::info("SKSE event: kPostLoadGame (success={})", a_msg->data != nullptr);
 			if (a_msg->data != nullptr) {
-				DynamicSmpHair::SimulationManager::OnPostLoadGame();
+				DynamicHairPhysics::SimulationManager::OnPostLoadGame();
 			}
 			break;
 
 		case SKSE::MessagingInterface::kNewGame:
 			logs::info("SKSE event: kNewGame");
-			DynamicSmpHair::SimulationManager::OnNewGame();
+			DynamicHairPhysics::SimulationManager::OnNewGame();
 			break;
 
 		default:
@@ -81,7 +81,7 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 		SKSE::GetPluginVersion().string("."),
 		runtimeVer.string("."));
 
-	DynamicSmpHair::Settings::Load();
+	DynamicHairPhysics::Settings::Load();
 
 	if (const auto* messaging = SKSE::GetMessagingInterface()) {
 		if (!messaging->RegisterListener(OnSKSEMessage)) {

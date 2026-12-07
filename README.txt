@@ -1,4 +1,4 @@
-Dynamic Hair Physics (DynamicSmpHair) - SKSE Plugin
+Dynamic Hair Physics (DynamicHairPhysics) - SKSE Plugin
 Copyright (C) 2026 hasaryo
 
 This program is free software: you can redistribute it and/or modify
@@ -47,8 +47,8 @@ NIF/XML files and no HDT-SMP dependency.
 
 ## Installation
 Install with Mod Organizer 2 or Vortex. Settings are in
-Data\SKSE\Plugins\DynamicSmpHair.ini. Logs are written to
-Documents\My Games\Skyrim Special Edition\SKSE\DynamicSmpHair.log.
+Data\SKSE\Plugins\DynamicHairPhysics.ini. Logs are written to
+Documents\My Games\Skyrim Special Edition\SKSE\DynamicHairPhysics.log.
 
 ## Requirements
 - SKSE64 / SKSEVR matching your game version
@@ -70,6 +70,6 @@ xmake build -y
 
 ### Offline tests
 ```bat
-xmake build -y DynamicSmpHairTests
-xmake run DynamicSmpHairTests
+xmake build -y DynamicHairPhysicsTests
+xmake run DynamicHairPhysicsTests
 ```

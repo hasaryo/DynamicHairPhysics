@@ -1,4 +1,4 @@
-Dynamic Hair Physics (DynamicSmpHair) - SKSE Plugin
+Dynamic Hair Physics (DynamicHairPhysics) - SKSE Plugin
 Copyright (C) 2026 hasaryo
 
 Licensed under the GNU General Public License v3.0 or later, with the

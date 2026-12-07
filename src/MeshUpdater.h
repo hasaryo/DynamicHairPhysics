@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace DynamicSmpHair::MeshUpdater
+namespace DynamicHairPhysics::MeshUpdater
 {
 	struct VertexSkinWeights
 	{

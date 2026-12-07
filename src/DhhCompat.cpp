@@ -23,7 +23,7 @@
 #include <string_view>
 #include <unordered_set>
 
-namespace DynamicSmpHair::DhhCompat
+namespace DynamicHairPhysics::DhhCompat
 {
 	namespace
 	{

@@ -11,7 +11,7 @@
 #include <string_view>
 #include <vector>
 
-namespace DynamicSmpHair::Settings
+namespace DynamicHairPhysics::Settings
 {
 	namespace
 	{
@@ -75,7 +75,7 @@ namespace DynamicSmpHair::Settings
 		constexpr bool kDefaultRespectDynamicHelmetHair = true;
 		constexpr bool kDefaultPauseUnderUnhandledHeadgear = true;
 
-		constexpr const char* kIniPath = "Data/SKSE/Plugins/DynamicSmpHair.ini";
+		constexpr const char* kIniPath = "Data/SKSE/Plugins/DynamicHairPhysics.ini";
 
 		std::atomic<bool>         g_enabled{ kDefaultEnabled };
 		std::atomic<bool>         g_enableNPCs{ kDefaultEnableNPCs };
@@ -503,7 +503,7 @@ namespace DynamicSmpHair::Settings
 		const auto bStr = [](bool a_b) { return a_b ? "true" : "false"; };
 
 		out << "[General]\n";
-		out << "; Master enable switch for Dynamic SMP Hair\n";
+		out << "; Master enable switch for Dynamic Hair Physics\n";
 		out << "bEnabled = " << bStr(IsEnabled()) << "\n";
 		out << "bEnableNPCs = " << bStr(IsEnableNPCs()) << "\n";
 		out << "bFollowersOnly = " << bStr(IsFollowersOnly()) << "\n";

@@ -6,7 +6,7 @@
 #include <cstring>
 #include <string>
 
-namespace DynamicSmpHair::DhhCompat::Core
+namespace DynamicHairPhysics::DhhCompat::Core
 {
 	namespace
 	{

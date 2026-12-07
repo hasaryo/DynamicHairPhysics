@@ -9,9 +9,9 @@
 
 namespace
 {
-	using namespace DynamicSmpHair::Math;
-	using namespace DynamicSmpHair::Analysis;
-	using namespace DynamicSmpHair::Physics;
+	using namespace DynamicHairPhysics::Math;
+	using namespace DynamicHairPhysics::Analysis;
+	using namespace DynamicHairPhysics::Physics;
 
 	constexpr float kPi = 3.14159265358979323846f;
 
@@ -1460,7 +1460,7 @@ namespace
 
 	void Test_RestFrame_BindLeanMappingAndPlausibility()
 	{
-		namespace RF = DynamicSmpHair::RestFrame;
+		namespace RF = DynamicHairPhysics::RestFrame;
 
 		// Canonical fallback reproduces the vanilla reference pose seen in head space
 		const RF::BindHeadFrame canon = RF::CanonicalBindHeadFrame(RF::kCanonicalBindNeck.Length());
@@ -1509,7 +1509,7 @@ namespace
 
 	void Test_RestFrame_HeadFromPartMeshUsesPositionsNotAnchorRotation()
 	{
-		namespace RF = DynamicSmpHair::RestFrame;
+		namespace RF = DynamicHairPhysics::RestFrame;
 
 		// Model space shared by the body and the face mesh; the Head bone's own axes are not model-aligned.
 		Transform headBind;  // Head bone -> model
@@ -1554,7 +1554,7 @@ namespace
 
 	void Test_RestFrame_ReconstructBindNeckFromSpine2()
 	{
-		namespace RF = DynamicSmpHair::RestFrame;
+		namespace RF = DynamicHairPhysics::RestFrame;
 
 		// Matches CBBE/vanilla femalebody_1.nif bind geometry (missing NPC Neck [Neck]):
 		// Spine2->Spine1 leans ~6.2 deg backward while true Neck->Spine2 leans ~7.7 deg forward (~14 deg error).
@@ -1609,7 +1609,7 @@ namespace
 
 	void Test_Physics_CollarLiftOnlyForBackHairOverArmorCollars()
 	{
-		namespace P = DynamicSmpHair::Physics;
+		namespace P = DynamicHairPhysics::Physics;
 		P::TorsoSurfaceGrid bare;
 		bare.valid = true;
 		bare.activeZMax = 0.0f;
@@ -1634,7 +1634,7 @@ namespace
 
 	void Test_Physics_BackHairExtraMarginOnlyBehindAndSmooth()
 	{
-		namespace P = DynamicSmpHair::Physics;
+		namespace P = DynamicHairPhysics::Physics;
 		Require(P::BackHairExtraMargin(1.0f) == 0.0f && P::BackHairExtraMargin(0.0f) == 0.0f,
 			"Front and side hair must keep the plain torso margin");
 		Require(std::abs(P::BackHairExtraMargin(-1.0f) - 0.25f) < 1e-6f, "Back hair gets the full extra clearance");
@@ -1648,7 +1648,7 @@ namespace
 
 	void Test_Physics_TorsoBackMotionOnlyWhileTheBodyMoves()
 	{
-		namespace P = DynamicSmpHair::Physics;
+		namespace P = DynamicHairPhysics::Physics;
 		P::TorsoFrame still;
 		still.valid = true;
 		still.origin = { 0.0f, -1.4f, -7.3f };

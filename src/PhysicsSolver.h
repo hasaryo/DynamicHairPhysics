@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace DynamicSmpHair::Physics
+namespace DynamicHairPhysics::Physics
 {
 	struct EllipsoidCollider
 	{

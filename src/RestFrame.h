@@ -6,7 +6,7 @@
 
 // Bind-pose relation between the head bone and the torso, used to place the rest-pose body colliders.
 // Pure math (no game types) so the offline tests can exercise it.
-namespace DynamicSmpHair::RestFrame
+namespace DynamicHairPhysics::RestFrame
 {
 	// Vanilla skeleton reference pose sampled in head space: Neck at (0,-1.4,-7.3) and Spine2 at (0,-4.4,-29.1),
 	// so the Neck->Spine2 line leans about 7.8 degrees forward of the head's up axis.

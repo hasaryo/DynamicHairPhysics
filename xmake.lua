@@ -10,7 +10,7 @@ else
 end
 
 -- set project constants
-set_project("DynamicSmpHair")
+set_project("DynamicHairPhysics")
 set_version("1.0.0")
 set_license("GPL-3.0")
 set_languages("c++23")
@@ -21,10 +21,10 @@ add_rules("mode.debug", "mode.release", "mode.releasedbg")
 add_rules("plugin.vsxmake.autoupdate")
 
 -- define targets
-target("DynamicSmpHair")
+target("DynamicHairPhysics")
     add_rules("commonlibsse-ng.plugin", {
-        name = "Dynamic SMP Hair",
-        author = "Dynamic SMP Hair",
+        name = "Dynamic Hair Physics",
+        author = "Dynamic Hair Physics",
         description = "Universal SKSE plugin adding native real-time physics to static hair"
     })
 
@@ -37,7 +37,7 @@ target("DynamicSmpHair")
     after_build(function(target)
         local dll = target:targetfile()
         local pdb = target:symbolfile()
-        local ini = path.join(os.projectdir(), "config", "DynamicSmpHair.ini")
+        local ini = path.join(os.projectdir(), "config", "DynamicHairPhysics.ini")
 
         if not os.isfile(dll) then
             raise("Built DLL not found: %s", dll)
@@ -46,7 +46,7 @@ target("DynamicSmpHair")
             raise("Config INI not found: %s", ini)
         end
 
-        -- Always refresh MO2-ready staging folder under DynamicSmpHair\final
+        -- Always refresh MO2-ready staging folder under DynamicHairPhysics\final
         local final_root = path.join(os.projectdir(), "final")
         local final_dir = path.join(final_root, "SKSE", "Plugins")
         os.mkdir(final_dir)
@@ -98,8 +98,8 @@ target("DynamicSmpHair")
         end
 
         local deploy_dirs = {
-            [[F:\Facti\mods\DynamicSmpHair_Dev\SKSE\Plugins]],
-            [[F:\Facti\mods\DynamicSmpHair\SKSE\Plugins]]
+            [[F:\Facti\mods\DynamicHairPhysics_Dev\SKSE\Plugins]],
+            [[F:\Facti\mods\DynamicHairPhysics\SKSE\Plugins]]
         }
         local deployed_any = false
         for _, deploy_dir in ipairs(deploy_dirs) do
@@ -126,7 +126,7 @@ target("DynamicSmpHair")
         end
     end)
 
-target("DynamicSmpHairTests")
+target("DynamicHairPhysicsTests")
     set_kind("binary")
     set_default(false)
     set_arch("x64")

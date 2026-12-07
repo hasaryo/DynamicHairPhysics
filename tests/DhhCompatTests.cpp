@@ -12,7 +12,7 @@
 
 namespace
 {
-	using namespace DynamicSmpHair::DhhCompat::Core;
+	using namespace DynamicHairPhysics::DhhCompat::Core;
 
 	void Require(bool a_cond, const char* a_msg)
 	{

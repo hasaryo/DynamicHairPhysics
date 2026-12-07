@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace DynamicSmpHair::DhhCompat
+namespace DynamicHairPhysics::DhhCompat
 {
 	// What DHH is doing with an actor's hair right now (DHH UpdateActorHeadgear outcome).
 	enum class DhhState : std::uint8_t

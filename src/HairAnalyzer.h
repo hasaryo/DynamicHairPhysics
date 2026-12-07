@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace DynamicSmpHair::Analysis
+namespace DynamicHairPhysics::Analysis
 {
 	struct HairMeshInput
 	{

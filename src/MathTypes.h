@@ -4,7 +4,7 @@
 #include <cmath>
 #include <limits>
 
-namespace DynamicSmpHair::Math
+namespace DynamicHairPhysics::Math
 {
 	struct Vec3
 	{

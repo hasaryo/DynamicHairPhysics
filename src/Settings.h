@@ -4,7 +4,7 @@
 #include <string>
 #include <string_view>
 
-namespace DynamicSmpHair::Settings
+namespace DynamicHairPhysics::Settings
 {
 	void Load();
 	bool Save();

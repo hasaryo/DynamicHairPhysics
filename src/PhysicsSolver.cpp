@@ -4,7 +4,7 @@
 #include <cmath>
 #include <limits>
 
-namespace DynamicSmpHair::Physics
+namespace DynamicHairPhysics::Physics
 {
 	namespace
 	{

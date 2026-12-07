@@ -15,7 +15,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace DynamicSmpHair::Analysis
+namespace DynamicHairPhysics::Analysis
 {
 	namespace
 	{

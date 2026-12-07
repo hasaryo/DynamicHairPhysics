@@ -11,8 +11,8 @@
 
 namespace
 {
-	using namespace DynamicSmpHair::Math;
-	using namespace DynamicSmpHair::Analysis;
+	using namespace DynamicHairPhysics::Math;
+	using namespace DynamicHairPhysics::Analysis;
 
 	constexpr float kPi = 3.14159265358979323846f;
 

@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace DynamicSmpHair
+namespace DynamicHairPhysics
 {
 	struct DiagnosticShapeInfo
 	{

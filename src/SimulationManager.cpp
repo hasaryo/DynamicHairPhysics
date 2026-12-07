@@ -17,7 +17,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace DynamicSmpHair
+namespace DynamicHairPhysics
 {
 	namespace
 	{

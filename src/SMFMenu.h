@@ -1,6 +1,6 @@
 #pragma once
 
-namespace DynamicSmpHair::SMFMenu
+namespace DynamicHairPhysics::SMFMenu
 {
 	void Register();
 }

@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <array>
 
-namespace DynamicSmpHair::ColliderRig
+namespace DynamicHairPhysics::ColliderRig
 {
 	namespace
 	{

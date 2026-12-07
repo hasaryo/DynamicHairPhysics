@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace DynamicSmpHair::HeadgearInterop
+namespace DynamicHairPhysics::HeadgearInterop
 {
 	inline constexpr const char* kDhhPluginName = DhhDshInterop::kDhhPluginName;
 	inline constexpr const char* kSelfPluginName = DhhDshInterop::kDshPluginName;

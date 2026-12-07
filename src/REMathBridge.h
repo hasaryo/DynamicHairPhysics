@@ -2,7 +2,7 @@
 
 #include "MathTypes.h"
 
-namespace DynamicSmpHair::Math
+namespace DynamicHairPhysics::Math
 {
 	[[nodiscard]] inline Vec3 FromNi(const RE::NiPoint3& a_p) noexcept
 	{

@@ -21,7 +21,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace DynamicSmpHair::HeadgearInterop
+namespace DynamicHairPhysics::HeadgearInterop
 {
 	namespace
 	{

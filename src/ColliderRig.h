@@ -7,7 +7,7 @@
 
 #include <array>
 
-namespace DynamicSmpHair::ColliderRig
+namespace DynamicHairPhysics::ColliderRig
 {
 	[[nodiscard]] Physics::ColliderSet BuildHeadSpaceColliders(
 		const HairDiscovery::HeadEllipsoid&       a_headEllipsoid,

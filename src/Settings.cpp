@@ -26,7 +26,7 @@ namespace DynamicSmpHair::Settings
 		constexpr std::int32_t kMinMaxSimulatedActors = 1;
 		constexpr std::int32_t kMaxMaxSimulatedActors = 64;
 		constexpr bool         kDefaultEnableSMFMenu = true;
-		constexpr bool         kDefaultDebugLogging = true;
+		constexpr bool         kDefaultDebugLogging = false;
 
 		// [HairAnalysis]
 		constexpr float kDefaultMinHangLength = 5.5f;

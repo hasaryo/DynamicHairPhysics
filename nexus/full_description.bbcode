@@ -11,7 +11,7 @@
 [*]It has been tested with [b]vanilla hairstyles and KS Hairdo's[/b], on a small set of setups and game versions. Many combinations have [b]never[/b] been tested.[/*]
 [*]Expect [b]visual glitches[/b]: stretched or jittery strands, hair clipping into the body, odd motion on some styles, or hair that gets no physics at all.[/*]
 [*]Settings, defaults and behavior [b]can change a lot[/b] between updates. Your INI may need to be reset after an update.[/*]
-[*]Detailed debug logging is [b]on by default[/b] so problems can be diagnosed.[/*]
+[*]Detailed debug logging is [b]off by default[/b]. Turn on [font=Courier New]bDebugLogging[/font] in the INI before reporting a bug.[/*]
 [*]If you want a set-and-forget load order, you may want to wait for a stable release.[/*]
 [/list]
 The core plugin uses no ESP and writes nothing to your save, so [b]you can install or remove it at any time[/b] if something goes wrong.
@@ -83,7 +83,7 @@ All settings are in [font=Courier New]Data\SKSE\Plugins\DynamicSmpHair.ini[/font
 [*][font=Courier New]bEnableCollisions[/font] / [font=Courier New]fCollisionMargin[/font]: Head and body collisions and how much clearance they leave.[/*]
 [*][font=Courier New]iSolverSubsteps[/font] / [font=Courier New]iSolverIterations[/font] / [font=Courier New]fSleepThreshold[/font]: Trade quality for performance.[/*]
 [*][font=Courier New]bRespectDynamicHelmetHair[/font] / [font=Courier New]bPauseUnderUnhandledHeadgear[/font]: Headgear coordination.[/*]
-[*][font=Courier New]bDebugLogging[/font]: Detailed diagnostics in [font=Courier New]DynamicSmpHair.log[/font] ([b]on by default[/b] to help with bug reports).[/*]
+[*][font=Courier New]bDebugLogging[/font]: Detailed diagnostics in [font=Courier New]DynamicSmpHair.log[/font] ([b]off by default[/b]; turn it on when reporting a bug).[/*]
 [/list]
 [line]
 

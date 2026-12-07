@@ -20,7 +20,7 @@ xmake build -y
 
 ## Phase 1 Inspection Log
 
-With `bDebugLogging = true` in `DynamicSmpHair.ini` (the Phase 1 default), `DynamicSmpHair.log` records:
+With `bDebugLogging = true` in `DynamicSmpHair.ini` (off by default; turn it on when reporting a bug), `DynamicSmpHair.log` records:
 - `DynamicHelmetHair` detection and SKSE interop handshake status.
 - Player and nearby NPC hair shape discovery: vertex/triangle counts, `pureHead` vs `multiBone` skinning, weight source, head-space AABB, rough hang depth, hairline companion flags, and skip reasons.
 - Live head ellipsoid fit and head-space positions of cached collision bones.

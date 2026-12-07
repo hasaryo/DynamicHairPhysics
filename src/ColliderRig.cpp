@@ -203,12 +203,14 @@ namespace DynamicHairPhysics::ColliderRig
 			if (!useExactTorso && a_valid[kSpine2] && a_valid[kSpine1]) {
 				out.capsules[2] = { true, a_pos[kSpine2], a_pos[kSpine1], 0.26f * shoulderSpan, false };
 			}
-			// 3: Left Shoulder (Clavicle -> UpperArm, top-aligned to real shoulder skin / armor ridge)
+			// 3: Left Shoulder (Clavicle -> UpperArm, top-aligned to real shoulder skin / armor ridge;
+			//    cap inner collarbone lift so high outer pauldron spikes never float beside the neck)
 			if (a_valid[kLClavicle] && a_valid[kLUpperArm]) {
 				const bool       fit = hasProfile && a_bodySurface->lShoulder.valid;
 				const float      rad = fit ? (a_bodySurface->lShoulder.radius * liveScale) : (0.14f * shoulderSpan);
 				const float      upOff = fit ? (a_bodySurface->lShoulder.upOffset * liveScale) : (-0.80f * liveScale);
-				const Math::Vec3 a = Lerp(a_pos[kLClavicle], a_pos[kLUpperArm], 0.22f) + torsoUp * upOff;
+				const float      innerUpOff = (std::min)(upOff, 0.25f * liveScale);
+				const Math::Vec3 a = Lerp(a_pos[kLClavicle], a_pos[kLUpperArm], 0.22f) + torsoUp * innerUpOff;
 				const Math::Vec3 b = a_pos[kLUpperArm] + torsoUp * upOff;
 				out.capsules[3] = { true, a, b, rad, fit };
 			}
@@ -217,7 +219,8 @@ namespace DynamicHairPhysics::ColliderRig
 				const bool       fit = hasProfile && a_bodySurface->rShoulder.valid;
 				const float      rad = fit ? (a_bodySurface->rShoulder.radius * liveScale) : (0.14f * shoulderSpan);
 				const float      upOff = fit ? (a_bodySurface->rShoulder.upOffset * liveScale) : (-0.80f * liveScale);
-				const Math::Vec3 a = Lerp(a_pos[kRClavicle], a_pos[kRUpperArm], 0.22f) + torsoUp * upOff;
+				const float      innerUpOff = (std::min)(upOff, 0.25f * liveScale);
+				const Math::Vec3 a = Lerp(a_pos[kRClavicle], a_pos[kRUpperArm], 0.22f) + torsoUp * innerUpOff;
 				const Math::Vec3 b = a_pos[kRUpperArm] + torsoUp * upOff;
 				out.capsules[4] = { true, a, b, rad, fit };
 			}

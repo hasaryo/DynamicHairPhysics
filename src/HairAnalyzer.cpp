@@ -2178,8 +2178,11 @@ namespace DynamicHairPhysics::Analysis
 			}
 
 			const float u = std::clamp(a_arc / (std::max)(1e-4f, live.segment), 0.0f, static_cast<float>(segCount));
-			const auto  s0 = (std::min)(static_cast<std::uint32_t>(std::floor(u)), segCount - 1u);
-			const float f = std::clamp(u - static_cast<float>(s0), 0.0f, 1.0f);
+			const float uBlend = (segCount > 1u)
+			                         ? std::clamp(u - 0.5f, 0.0f, static_cast<float>(segCount - 1u))
+			                         : 0.0f;
+			const auto  s0 = (std::min)(static_cast<std::uint32_t>(std::floor(uBlend)), segCount - 1u);
+			const float f = std::clamp(uBlend - static_cast<float>(s0), 0.0f, 1.0f);
 
 			a_outBinding.pinWeight = std::clamp(a_pinWeight, 0.0f, 1.0f);
 			if (s0 + 1u < segCount && f > 1e-4f && f < 0.9999f) {
@@ -2699,7 +2702,18 @@ namespace DynamicHairPhysics::Analysis
 				}
 				std::map<int, std::vector<std::uint32_t>> bands;
 				for (const std::uint32_t v : a_vs) {
+					// For long sheet chains, anchor Node 0 on the back/side root rim (z <= rootHeight + 1)
+					// rather than averaging rigid upper-crown scalp vertices (which pulls Node 0 inside the skull).
+					if (!a_isRope && rawDepth[v] < -1.0f) {
+						continue;
+					}
 					bands[static_cast<int>(a_distMetric[v] - a_s0)].push_back(v);
+				}
+				if (bands.size() < 2) {
+					bands.clear();
+					for (const std::uint32_t v : a_vs) {
+						bands[static_cast<int>(a_distMetric[v] - a_s0)].push_back(v);
+					}
 				}
 				std::vector<Math::Vec3> pts;
 				std::vector<float>      arc;

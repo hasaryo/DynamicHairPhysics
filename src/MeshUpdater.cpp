@@ -1098,6 +1098,20 @@ namespace DynamicHairPhysics::MeshUpdater
 			return 1.0f - tBodyZ * tBodyZ * (3.0f - 2.0f * tBodyZ);
 		};
 
+		auto computeEffMob = [&](std::uint32_t a_v, float a_pin, bool a_torsoIgnoresPin) noexcept -> float {
+			const float clampedPin = std::clamp(a_pin, 0.0f, 1.0f);
+			if (!a_torsoIgnoresPin) {
+				return 1.0f - clampedPin;
+			}
+			// Below the jaw/nape (z_head <= -4.5), even pinned/rigid Spine2 hair must never sink into body/armor
+			// (stiffWeight = 1.0). Above z_head = -1.5 (crown/occiput, matching RefreshRigidBodyZoneLocked's cutoff),
+			// respect pinWeight smoothly so the seam to immobile crown vertices (pin = 1.0) is C1-continuous.
+			const float zRest = backup.restHeadPositions[a_v].z;
+			const float tStiff = std::clamp((-1.5f - zRest) / 3.0f, 0.0f, 1.0f);
+			const float stiffWeight = tStiff * tStiff * (3.0f - 2.0f * tStiff);
+			return 1.0f - clampedPin * (1.0f - stiffWeight);
+		};
+
 		const auto clampBodyAndSkullTarget = [&](std::uint32_t a_v, Math::Vec3& a_headTarget, float a_pin, const std::vector<float>& a_restSkullSD, bool a_torsoIgnoresPin, bool a_applyCoronal = true) -> bool {
 			bool hitBody = false;
 			if (a_enableCollisions && (anyBodyCapsule || hasTorsoSurface) && backup.hasBodyCache && a_v < backup.restBodySDCenti.size()) {
@@ -1107,11 +1121,10 @@ namespace DynamicHairPhysics::MeshUpdater
 				const bool        inBodyZone = hasTorsoFrame && ((backup.restHeadPositions[a_v] - liveTorsoOrigin).Dot(liveTorsoUp) < 1.5f);
 				const float       zoneMask = computeZoneMask(a_v, a_headTarget);
 				const float       bodyMask = zoneMask * (1.0f - std::clamp(a_pin, 0.0f, 1.0f));
-				// Below the neck the torso and fitted limb/armor colliders are never optional: hair held to its
-				// authored skinning (pinned roots running down the nape, rigid cards riding Spine2) still sinks
-				// into bodies and armor thicker than the one it was made on. The neck capsule (c == 0) keeps its
-				// pin-relative floor near scalp roots.
-				const float       torsoMask = a_torsoIgnoresPin ? zoneMask : bodyMask;
+				const float       effMob = computeEffMob(a_v, a_pin, a_torsoIgnoresPin);
+				// Below the nape (z <= -4.5) the torso and fitted limb/armor colliders apply even to rigid/pinned
+				// Spine2 cards, while smoothly fading with pinWeight above z = -1.5 so crown/nape seams never cliff.
+				const float       torsoMask = zoneMask * effMob;
 
 				// Keep hair on its authored coronal side of the torso BEFORE torso/capsule projection so
 				// coronal clamping never shoves vertices back inside shoulder/pauldron capsules. Fade laterally
@@ -1140,14 +1153,19 @@ namespace DynamicHairPhysics::MeshUpdater
 					bool hitPass = false;
 
 					if (hasTorsoSurface && torsoMask > 1e-3f) {
+						Math::Vec3 surfProj = a_headTarget;
 						if (Physics::ProjectPointOutsideTorsoSurfaceDirectional(
-								a_headTarget,
+								surfProj,
 								a_colliders,
-								(vertSurfMargin + Physics::BackHairExtraMargin(sideStr, backup.walkMargin)) * torsoMask,
+								vertSurfMargin + Physics::BackHairExtraMargin(sideStr, backup.walkMargin),
 								side,
 								inBodyZone)) {
-							hitPass = true;
-							hitBody = true;
+							const Math::Vec3 delta = (surfProj - a_headTarget) * torsoMask;
+							if (delta.LengthSq() > 1e-6f) {
+								a_headTarget += delta;
+								hitPass = true;
+								hitBody = true;
+							}
 						}
 					}
 
@@ -1171,6 +1189,10 @@ namespace DynamicHairPhysics::MeshUpdater
 							continue;
 						}
 						const auto& cap = a_colliders.capsules[c];
+						const float capWeight = (cap.isFitted && c != 0) ? torsoMask : effMob;
+						if (capWeight <= 1e-3f) {
+							continue;
+						}
 						const float rsd = static_cast<float>(sdRow[c]) * 0.01f;
 						float       safeFloor = 0.0f;
 						if (cap.isFitted) {
@@ -1187,8 +1209,9 @@ namespace DynamicHairPhysics::MeshUpdater
 							                ? std::clamp(rsd - 0.02f, 0.0f, vertParamMargin)
 							                : (rsd - 0.02f);
 						}
+						Math::Vec3 capProj = a_headTarget;
 						if (Physics::ProjectPointOutsideCapsuleSmooth(
-								a_headTarget,
+								capProj,
 								cap,
 								safeFloor,
 								sideStr,
@@ -1196,8 +1219,12 @@ namespace DynamicHairPhysics::MeshUpdater
 								liveTorsoFwd,
 								liveTorsoRight,
 								liveTorsoOrigin)) {
-							hitPass = true;
-							hitBody = true;
+							const Math::Vec3 delta = (capProj - a_headTarget) * capWeight;
+							if (delta.LengthSq() > 1e-6f) {
+								a_headTarget += delta;
+								hitPass = true;
+								hitBody = true;
+							}
 						}
 					}
 					if (!hitPass) {
@@ -1416,7 +1443,7 @@ namespace DynamicHairPhysics::MeshUpdater
 					const bool       hitBody = clampBodyAndSkullTarget(v, pHeadTarget, pin, backup.restSkullSignedDist, true);
 					if (canRelax) {
 						backup.workHeadPos[v] = pHeadTarget;
-						backup.workMob[v] = computeZoneMask(v, pHeadTarget);
+						backup.workMob[v] = computeZoneMask(v, pHeadTarget) * computeEffMob(v, pin, true);
 						if (hitBody) {
 							backup.workTouched[v] = 1;
 							a_r.anyBodyHit = true;
@@ -1434,7 +1461,7 @@ namespace DynamicHairPhysics::MeshUpdater
 					const bool hitBody = clampBodyAndSkullTarget(v, pHeadTarget, pin, backup.restSkullSignedDist, true);
 					if (canRelax) {
 						backup.workHeadPos[v] = pHeadTarget;
-						backup.workMob[v] = computeZoneMask(v, pHeadTarget);
+						backup.workMob[v] = computeZoneMask(v, pHeadTarget) * computeEffMob(v, pin, true);
 						if (hitBody) {
 							backup.workTouched[v] = 1;
 							a_r.anyBodyHit = true;
@@ -1483,7 +1510,7 @@ namespace DynamicHairPhysics::MeshUpdater
 						const bool       hitBody = clampBodyAndSkullTarget(v, pTarget, 1.0f, backup.restSkullSignedDist, true);
 						if (canRelax) {
 							backup.workHeadPos[v] = pTarget;
-							backup.workMob[v] = computeZoneMask(v, pTarget);
+							backup.workMob[v] = computeZoneMask(v, pTarget) * computeEffMob(v, 1.0f, true);
 							if (hitBody) {
 								backup.workTouched[v] = 1;
 								a_r.anyBodyHit = true;
@@ -1498,7 +1525,7 @@ namespace DynamicHairPhysics::MeshUpdater
 						const bool hitBody = clampBodyAndSkullTarget(v, pTarget, 1.0f, backup.restSkullSignedDist, true);
 						if (canRelax) {
 							backup.workHeadPos[v] = pTarget;
-							backup.workMob[v] = computeZoneMask(v, pTarget);
+							backup.workMob[v] = computeZoneMask(v, pTarget) * computeEffMob(v, 1.0f, true);
 							if (hitBody) {
 								backup.workTouched[v] = 1;
 								a_r.anyBodyHit = true;

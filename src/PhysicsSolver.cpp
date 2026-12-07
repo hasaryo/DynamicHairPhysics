@@ -282,6 +282,218 @@ namespace DynamicHairPhysics::Physics
 		}
 	}
 
+	void FinalizeTorsoSurfaceGrid(
+		TorsoSurfaceGrid& a_ioGrid,
+		float             a_neckRadius) noexcept
+	{
+		constexpr std::size_t kRows = TorsoSurfaceGrid::kZRows;
+		constexpr std::size_t kCols = TorsoSurfaceGrid::kThetaCols;
+		constexpr float       kPi = 3.14159265358979323846f;
+		constexpr float       kTwoPi = 6.28318530717958647692f;
+
+		const float neckR = std::clamp(a_neckRadius, 2.6f, 5.0f);
+		const auto  neckRow = static_cast<std::size_t>(std::clamp(
+			std::lround((0.0f - TorsoSurfaceGrid::kZMin) / TorsoSurfaceGrid::kZStep),
+			0L,
+			static_cast<long>(kRows - 1)));
+
+		auto rowIsPopulated = [&](std::size_t a_r) noexcept -> bool {
+			const float zRow = TorsoSurfaceGrid::kZMin + static_cast<float>(a_r) * TorsoSurfaceGrid::kZStep;
+			std::size_t popCols = 0;
+			std::size_t backPopCols = 0;
+			for (std::size_t c = 0; c < kCols; ++c) {
+				if (a_ioGrid.radii[a_r * kCols + c] > 0.5f) {
+					++popCols;
+					if (zRow > 0.5f) {
+						const float theta = -kPi + static_cast<float>(c) * (kTwoPi / static_cast<float>(kCols));
+						if (std::sin(theta) <= -0.70f) {
+							++backPopCols;
+						}
+					}
+				}
+			}
+			// Above the neck line (z > +0.5), only count a row as a genuine collar if it wraps behind the
+			// nape (+/-45 deg of straight back), not isolated left/right shoulder/pauldron horns.
+			if (zRow > 0.5f) {
+				return popCols >= 5 && backPopCols >= 3;
+			}
+			return popCols >= 6;
+		};
+
+		// Discard isolated non-collar outlier cells above z = +0.5 (e.g. stray pauldron spikes with an open nape)
+		for (std::size_t r = neckRow + 1; r < kRows; ++r) {
+			if (!rowIsPopulated(r)) {
+				for (std::size_t c = 0; c < kCols; ++c) {
+					a_ioGrid.radii[r * kCols + c] = 0.0f;
+				}
+			}
+		}
+
+		std::size_t minPopRow = kRows;
+		std::size_t maxPopRow = 0;
+		for (std::size_t r = 0; r < kRows; ++r) {
+			if (rowIsPopulated(r)) {
+				minPopRow = (std::min)(minPopRow, r);
+				maxPopRow = (std::max)(maxPopRow, r);
+			}
+		}
+		if (minPopRow > maxPopRow) {
+			a_ioGrid.maxRadius = 0.0f;
+			a_ioGrid.valid = false;
+			return;
+		}
+
+		// Step 1: Angular hole fill.
+		// Below the shoulders (z <= -3.5) the torso is a closed ring so wider gaps (up to 6 cols) can be bridged.
+		// In the neck / collar zone (z > -3.5) only bridge small 1-2 col interior mesh gaps (dLeft + dRight <= 3);
+		// never bridge wide open air behind the neck or extrapolate one-sided around the circumference.
+		for (std::size_t r = minPopRow; r <= maxPopRow; ++r) {
+			const float zRow = TorsoSurfaceGrid::kZMin + static_cast<float>(r) * TorsoSurfaceGrid::kZStep;
+			const bool  upperNeckZone = (zRow > -3.5f);
+			std::array<float, kCols> rowCopy{};
+			for (std::size_t c = 0; c < kCols; ++c) {
+				rowCopy[c] = a_ioGrid.radii[r * kCols + c];
+			}
+			for (std::size_t c = 0; c < kCols; ++c) {
+				if (rowCopy[c] > 0.5f) {
+					continue;
+				}
+				const std::size_t maxSearch = upperNeckZone ? 2u : 6u;
+				float             vLeft = 0.0f;
+				float             vRight = 0.0f;
+				std::size_t       dLeft = 0;
+				std::size_t       dRight = 0;
+				for (std::size_t step = 1; step <= maxSearch; ++step) {
+					const float cand = rowCopy[(c + kCols - step) % kCols];
+					if (cand > 0.5f) {
+						vLeft = cand;
+						dLeft = step;
+						break;
+					}
+				}
+				for (std::size_t step = 1; step <= maxSearch; ++step) {
+					const float cand = rowCopy[(c + step) % kCols];
+					if (cand > 0.5f) {
+						vRight = cand;
+						dRight = step;
+						break;
+					}
+				}
+				if (dLeft > 0 && dRight > 0 && (!upperNeckZone || (dLeft + dRight) <= 3u)) {
+					const float t = static_cast<float>(dLeft) / static_cast<float>(dLeft + dRight);
+					a_ioGrid.radii[r * kCols + c] = vLeft + (vRight - vLeft) * t;
+				} else if (!upperNeckZone) {
+					if (dLeft > 0) {
+						a_ioGrid.radii[r * kCols + c] = vLeft;
+					} else if (dRight > 0) {
+						a_ioGrid.radii[r * kCols + c] = vRight;
+					}
+				}
+			}
+		}
+
+		// Step 2: Vertical hole fill across [minPopRow..maxPopRow].
+		// Interpolate interior vertical gaps (both rDn and rUp present) and fill downward to minPopRow,
+		// but never extrude lower torso/back/chest radii upward into empty air above z = -4.5.
+		for (std::size_t c = 0; c < kCols; ++c) {
+			for (std::size_t r = minPopRow; r <= maxPopRow; ++r) {
+				if (a_ioGrid.radii[r * kCols + c] > 0.5f) {
+					continue;
+				}
+				const float zRow = TorsoSurfaceGrid::kZMin + static_cast<float>(r) * TorsoSurfaceGrid::kZStep;
+				std::size_t rDn = kRows;
+				std::size_t rUp = kRows;
+				for (std::size_t s = r; s > minPopRow; --s) {
+					if (a_ioGrid.radii[(s - 1) * kCols + c] > 0.5f) {
+						rDn = s - 1;
+						break;
+					}
+				}
+				for (std::size_t s = r + 1; s <= maxPopRow; ++s) {
+					if (a_ioGrid.radii[s * kCols + c] > 0.5f) {
+						rUp = s;
+						break;
+					}
+				}
+				if (rDn < kRows && rUp < kRows) {
+					const float t = static_cast<float>(r - rDn) / static_cast<float>(rUp - rDn);
+					a_ioGrid.radii[r * kCols + c] =
+						a_ioGrid.radii[rDn * kCols + c] +
+						(a_ioGrid.radii[rUp * kCols + c] - a_ioGrid.radii[rDn * kCols + c]) * t;
+				} else if (rUp < kRows) {
+					a_ioGrid.radii[r * kCols + c] = a_ioGrid.radii[rUp * kCols + c];
+				} else if (rDn < kRows && zRow <= -4.5f) {
+					a_ioGrid.radii[r * kCols + c] = a_ioGrid.radii[rDn * kCols + c];
+				}
+			}
+		}
+
+		// Step 2b: Per-column nape taper up to neckRow (z_t = 0) for back/side columns whose mesh stops below z_t = 0.
+		// Bridges the upper back smoothly to the neck radius without protruding into chin/front face columns.
+		for (std::size_t c = 0; c < kCols; ++c) {
+			const float theta = -kPi + static_cast<float>(c) * (kTwoPi / static_cast<float>(kCols));
+			if (std::sin(theta) > 0.25f) {
+				continue;
+			}
+			std::size_t topR = kRows;
+			for (std::size_t r = kRows; r > 0; --r) {
+				if (a_ioGrid.radii[(r - 1) * kCols + c] > 0.5f) {
+					topR = r - 1;
+					break;
+				}
+			}
+			if (topR < neckRow) {
+				const float baseR = a_ioGrid.radii[topR * kCols + c];
+				const float endR = (std::min)(baseR, neckR);
+				for (std::size_t r = topR + 1; r <= neckRow; ++r) {
+					const float t = static_cast<float>(r - topR) / static_cast<float>(neckRow - topR);
+					a_ioGrid.radii[r * kCols + c] = baseR + (endR - baseR) * t;
+				}
+			}
+		}
+
+		// Step 3: Two gentle horizontal-only angular smoothing passes (preserves steep vertical slopes and open air)
+		for (int pass = 0; pass < 2; ++pass) {
+			const auto prev = a_ioGrid.radii;
+			for (std::size_t r = 0; r < kRows; ++r) {
+				for (std::size_t c = 0; c < kCols; ++c) {
+					const float cur = prev[r * kCols + c];
+					if (cur < 0.5f) {
+						continue;
+					}
+					const std::size_t cL = (c + kCols - 1) % kCols;
+					const std::size_t cR = (c + 1) % kCols;
+					const float       avg = prev[r * kCols + cL] * 0.25f + cur * 0.50f + prev[r * kCols + cR] * 0.25f;
+					a_ioGrid.radii[r * kCols + c] = (std::max)(cur, avg);
+				}
+			}
+		}
+
+		// Recompute active Z range and maxRadius from final populated rows
+		std::size_t finalMinRow = kRows;
+		std::size_t finalMaxRow = 0;
+		float       maxR = 0.0f;
+		for (std::size_t r = 0; r < kRows; ++r) {
+			if (rowIsPopulated(r)) {
+				finalMinRow = (std::min)(finalMinRow, r);
+				finalMaxRow = (std::max)(finalMaxRow, r);
+			}
+			for (std::size_t c = 0; c < kCols; ++c) {
+				maxR = (std::max)(maxR, a_ioGrid.radii[r * kCols + c]);
+			}
+		}
+		if (finalMinRow > finalMaxRow || maxR < 3.0f) {
+			a_ioGrid.maxRadius = maxR;
+			a_ioGrid.valid = false;
+			return;
+		}
+
+		a_ioGrid.activeZMin = TorsoSurfaceGrid::kZMin + static_cast<float>(finalMinRow) * TorsoSurfaceGrid::kZStep;
+		a_ioGrid.activeZMax = TorsoSurfaceGrid::kZMin + static_cast<float>(finalMaxRow) * TorsoSurfaceGrid::kZStep;
+		a_ioGrid.maxRadius = maxR;
+		a_ioGrid.valid = true;
+	}
+
 	bool EvalTorsoSurfaceSignedDist(
 		const Math::Vec3&  a_p,
 		const ColliderSet& a_colliders,
@@ -484,10 +696,15 @@ namespace DynamicHairPhysics::Physics
 		const float hY = (erY + etY * gradT) * invGrad2D;
 		const Math::Vec3 hNrm = (a_colliders.torsoRight * hX + a_colliders.torsoFwd * hY).Normalized();
 
+		Math::Vec3 horizTarget = a_ioPoint;
+		Math::Vec3 horizNrm = hNrm;
+		bool       handledWrongSide = false;
+
 		if (a_useTorsoGuard && a_sideHint != 0) {
 			const float nDotF = hY;
 			const float wrongComp = (a_sideHint < 0) ? nDotF : -nDotF;
 			if (wrongComp > 0.0f) {
+				handledWrongSide = true;
 				const Math::Vec3 preferDir = (a_sideHint < 0) ? -a_colliders.torsoFwd : a_colliders.torsoFwd;
 				const float      latSign = (hX >= 0.0f) ? 1.0f : -1.0f;
 				const Math::Vec3 slideDir = (std::abs(hX) > 1e-3f) ? (a_colliders.torsoRight * latSign) : preferDir;
@@ -496,47 +713,75 @@ namespace DynamicHairPhysics::Physics
 				const Math::Vec3 slidePt = a_ioPoint + slideDir * (pushNeed / proj);
 
 				if (wrongComp <= 0.45f || a_effectiveOffset < 0.0f) {
-					a_ioPoint = slidePt;
-					if (a_outPushNormal) {
-						*a_outPushNormal = slideDir;
-					}
-					return true;
-				}
-
-				// Deep cross-over onto wrong side of torso shell: smoothly blend into allowed-side exit
-				const float exitYSign = (a_sideHint < 0) ? -1.0f : 1.0f;
-				const float dirX = dx * 0.35f;
-				const float dirY = exitYSign * (std::max)(std::abs(dy), 3.0f);
-				const float dLen = std::hypot(dirX, dirY);
-				const float ux = dirX / (std::max)(dLen, 1e-4f);
-				const float uy = dirY / (std::max)(dLen, 1e-4f);
-				float       rExit = 0.0f, dCX = 0.0f, dCY = 0.0f;
-				SampleTorsoGridBilinear(grid, zClamped, std::atan2(uy, ux), rExit, dCX, dCY);
-				const float      targetR = (std::max)(rExit, 1.5f) + (std::max)(a_effectiveOffset, 0.1f);
-				const float      newXT = cx + ux * targetR;
-				const float      newYT = cy + uy * targetR;
-				const Math::Vec3 exitPt = a_colliders.torsoOrigin +
-				                          a_colliders.torsoRight * newXT +
-				                          a_colliders.torsoFwd * newYT +
-				                          a_colliders.torsoUp * zt;
-				const float tBlend = std::clamp((wrongComp - 0.45f) / 0.20f, 0.0f, 1.0f);
-				const float wExit = tBlend * tBlend * (3.0f - 2.0f * tBlend);
-				a_ioPoint = slidePt * (1.0f - wExit) + exitPt * wExit;
-				if (a_outPushNormal) {
+					horizTarget = slidePt;
+					horizNrm = slideDir;
+				} else {
+					// Deep cross-over onto wrong side of torso shell: smoothly blend into allowed-side exit
+					const float exitYSign = (a_sideHint < 0) ? -1.0f : 1.0f;
+					const float dirX = dx * 0.35f;
+					const float dirY = exitYSign * (std::max)(std::abs(dy), 3.0f);
+					const float dLen = std::hypot(dirX, dirY);
+					const float ux = dirX / (std::max)(dLen, 1e-4f);
+					const float uy = dirY / (std::max)(dLen, 1e-4f);
+					float       rExit = 0.0f, dCX = 0.0f, dCY = 0.0f;
+					SampleTorsoGridBilinear(grid, zClamped, std::atan2(uy, ux), rExit, dCX, dCY);
+					const float      targetR = (std::max)(rExit, 1.5f) + (std::max)(a_effectiveOffset, 0.1f);
+					const float      newXT = cx + ux * targetR;
+					const float      newYT = cy + uy * targetR;
+					const Math::Vec3 exitPt = a_colliders.torsoOrigin +
+					                          a_colliders.torsoRight * newXT +
+					                          a_colliders.torsoFwd * newYT +
+					                          a_colliders.torsoUp * zt;
+					const float tBlend = std::clamp((wrongComp - 0.45f) / 0.20f, 0.0f, 1.0f);
+					const float wExit = tBlend * tBlend * (3.0f - 2.0f * tBlend);
+					horizTarget = slidePt * (1.0f - wExit) + exitPt * wExit;
 					const Math::Vec3 exitN = (a_colliders.torsoRight * ux + a_colliders.torsoFwd * uy).Normalized();
-					*a_outPushNormal = (slideDir * (1.0f - wExit) + exitN * wExit).Normalized();
+					horizNrm = (slideDir * (1.0f - wExit) + exitN * wExit).Normalized();
+				}
+			}
+		}
+
+		if (!handledWrongSide) {
+			// Step guarantees both perpendicular clearance >= effectiveOffset AND r_new >= R + effectiveOffset in 1 pass
+			const float step = (r < R)
+			                       ? (std::max)(pen2D, radPen * (std::min)(gradLen2D, 1.25f))
+			                       : (std::max)(pen2D, radPen);
+			horizTarget = a_ioPoint + hNrm * step;
+			horizNrm = hNrm;
+		}
+
+		// Smooth top-rim corner bevel within 2.8u of activeZMax: avoids both the shelf discontinuity across
+		// dzTop == 0 and hyperbolic ray-slope spikes near wTop -> 0. Moves linearly along the outer corner
+		// perimeter (top cap -> outer corner -> side wall), guaranteeing strict outside clearance at every
+		// point while leaving deep back/torso rows (topDist >= 2.8) purely horizontal with exact zero Z-shift.
+		const Math::Vec3 horizDelta = horizTarget - a_ioPoint;
+		const float      horizDist = horizDelta.Length();
+		const float      topDist = grid.activeZMax - zt;
+		constexpr float  kTopCapBand = 2.8f;
+		if (topDist < kTopCapBand && a_effectiveOffset >= 0.0f && horizDist > 1e-5f) {
+			const float tTop = topDist + a_effectiveOffset;
+			const float zWeight = 1.0f - std::clamp(topDist / kTopCapBand, 0.0f, 1.0f);
+			const float rWeight = SmoothStep(-a_effectiveOffset, 0.25f, R - r);
+			const float ratioWeight = SmoothStep(0.45f, 1.15f, horizDist / (std::max)(tTop, 0.05f));
+			const float wTop = zWeight * rWeight * ratioWeight;
+			if (wTop > 1e-4f) {
+				const float      s = 1.0f - wTop;
+				const Math::Vec3 bevelTarget = (s <= 0.5f)
+				                                   ? (a_ioPoint + a_colliders.torsoUp * tTop + horizDelta * (s * 2.0f))
+				                                   : (horizTarget + a_colliders.torsoUp * (tTop * (1.0f - (s - 0.5f) * 2.0f)));
+				const Math::Vec3 pushVec = bevelTarget - a_ioPoint;
+				const float      pushLen = pushVec.Length();
+				a_ioPoint = bevelTarget;
+				if (a_outPushNormal) {
+					*a_outPushNormal = (pushLen > 1e-5f) ? (pushVec * (1.0f / pushLen)) : a_colliders.torsoUp;
 				}
 				return true;
 			}
 		}
 
-		// Step guarantees both perpendicular clearance >= effectiveOffset AND r_new >= R + effectiveOffset in 1 pass
-		const float step = (r < R)
-		                       ? (std::max)(pen2D, radPen * (std::min)(gradLen2D, 1.25f))
-		                       : (std::max)(pen2D, radPen);
-		a_ioPoint += hNrm * step;
+		a_ioPoint = horizTarget;
 		if (a_outPushNormal) {
-			*a_outPushNormal = hNrm;
+			*a_outPushNormal = horizNrm;
 		}
 		return true;
 	}
@@ -1381,29 +1626,33 @@ namespace DynamicHairPhysics::Physics
 							continue;
 						}
 
-						const bool        inBodyZone = ((sc.bindRestNodes[j] - torsoOrigin).Dot(torsoUp) < 1.5f);
-						const float       surfOffset = baseSurfOff * bodyMask;
-						const float       capOffset = baseCapOff * bodyMask;
+						const bool inBodyZone = ((sc.bindRestNodes[j] - torsoOrigin).Dot(torsoUp) < 1.5f);
 
-						ProjectPointOutsideTorsoSurfaceDirectional(
-							sc.restNodes[j],
-							a_restColliders,
-							surfOffset,
-							side,
-							inBodyZone);
+						Math::Vec3 surfProj = sc.restNodes[j];
+						if (ProjectPointOutsideTorsoSurfaceDirectional(
+								surfProj,
+								a_restColliders,
+								baseSurfOff,
+								side,
+								inBodyZone)) {
+							sc.restNodes[j] += (surfProj - sc.restNodes[j]) * bodyMask;
+						}
 
 						for (std::size_t c = 0; c < ColliderSet::kMaxCapsules; ++c) {
 							const auto& cap = a_restColliders.capsules[c];
 							if (!cap.valid || !cap.isFitted) {
 								continue;
 							}
-							ProjectPointOutsideCapsuleDirectional(
-								sc.restNodes[j],
-								cap,
-								capOffset,
-								side,
-								inBodyZone,
-								torsoFwd);
+							Math::Vec3 capProj = sc.restNodes[j];
+							if (ProjectPointOutsideCapsuleDirectional(
+									capProj,
+									cap,
+									baseCapOff,
+									side,
+									inBodyZone,
+									torsoFwd)) {
+								sc.restNodes[j] += (capProj - sc.restNodes[j]) * bodyMask;
+							}
 						}
 
 						// Cap Segment 0 rest tilt even on low-starting chains so top of head never balloons
@@ -1860,9 +2109,6 @@ namespace DynamicHairPhysics::Physics
 		// Head-space gravity vector
 		const Math::Vec3 gWorld{ 0.0f, 0.0f, -a_cfg.gravity };
 		const Math::Vec3 gHead = a_currHeadWorld.rot.Transpose().MulVec(gWorld);
-		const float      uprightFactor = (a_cfg.gravity > 1e-4f)
-		                                     ? std::clamp(-gHead.z / a_cfg.gravity, 0.0f, 1.0f)
-		                                     : 0.0f;
 
 		// Idle sway: a slow gusting breeze, fixed in the world (turning changes how it lands on the hair). Short
 		// hair holds its shape harder, so it gets a stronger push to show about as much life as long hair.
@@ -1898,9 +2144,36 @@ namespace DynamicHairPhysics::Physics
 		                                   ? a_colliders.torsoUp
 		                                   : Math::Vec3{ 0.0f, 0.0f, 1.0f };
 
-		auto isUpperHeadNode1 = [&](const SimChain& a_sc) noexcept -> bool {
-			return hasTorsoFrame && a_sc.bindRestNodes.size() >= 3 &&
-			       ((a_sc.bindRestNodes[1] - liveTorsoOrigin).Dot(liveTorsoUp) > -1.5f);
+		auto rotateBackwardX = [](const Math::Vec3& a_v, float a_ang) noexcept -> Math::Vec3 {
+			const float c = std::cos(a_ang);
+			const float s = std::sin(a_ang);
+			return { a_v.x, a_v.y * c + a_v.z * s, -a_v.y * s + a_v.z * c };
+		};
+
+		// Looking-up pitch angle (> 0 only when the head tilts backward relative to world gravity or the torso;
+		// strictly 0 at neutral bind lean <= 8.6 deg and whenever looking down).
+		const float gravBackPitch = (a_cfg.gravity > 1e-4f && -gHead.z > 1e-3f)
+		                                ? (std::max)(0.0f, std::atan2(-gHead.y, -gHead.z))
+		                                : 0.0f;
+		const float torsoBackPitch = (hasTorsoFrame && liveTorsoUp.z > 1e-3f)
+		                                 ? (std::max)(0.0f, std::atan2(liveTorsoUp.y, liveTorsoUp.z) - 0.15f)
+		                                 : 0.0f;
+		const float backPitchRad = std::clamp((std::max)(gravBackPitch, torsoBackPitch), 0.0f, 1.15f);
+
+		auto chainBackPitchOf = [&](const SimChain& a_sc) noexcept -> float {
+			if (!a_sc.isBackChain || backPitchRad <= 1e-4f) {
+				return 0.0f;
+			}
+			return backPitchRad * (a_sc.isShortShapeHold ? shortMix(0.35f, 0.85f) : 1.0f);
+		};
+
+		auto node1UpperFade = [&](const SimChain& a_sc) noexcept -> float {
+			if (!hasTorsoFrame || a_sc.bindRestNodes.size() < 3 || a_sc.currNodes.size() < 3) {
+				return 1.0f;
+			}
+			const float ztBind = (a_sc.bindRestNodes[1] - liveTorsoOrigin).Dot(liveTorsoUp);
+			const float ztCurr = (a_sc.currNodes[1] - liveTorsoOrigin).Dot(liveTorsoUp);
+			return 1.0f - SmoothStep(-1.5f, 1.5f, (std::min)(ztBind, ztCurr));
 		};
 
 		const bool headNearlyStill = (transJump < 0.04f && rotJumpRad < 0.004f && maxColliderShift < 0.08f);
@@ -1937,6 +2210,7 @@ namespace DynamicHairPhysics::Physics
 				const float      dampFactor = sc.isShortShapeHold
 				                                  ? (sc.isCurled ? shortCurledDamp : shortDamp)
 				                                  : (sc.isCurled ? curledDamp : normalDamp);
+				const float      chainBackPitch = chainBackPitchOf(sc);
 
 				for (std::size_t j = 1; j < sc.currNodes.size(); ++j) {
 					const float pin = nodePin(sc, j);
@@ -1983,15 +2257,26 @@ namespace DynamicHairPhysics::Physics
 						}
 					}
 
-					// Exact upright gravitational equilibrium (zero residual force at rest; restores downward when lifted)
-					const Math::Vec3 gRestEff{ 0.0f, 0.0f, -a_cfg.gravity * gravScale };
-					Math::Vec3       gNet = gEff - gRestEff * uprightFactor;
-					if (uprightFactor > 1e-4f) {
-						const float lift = sc.currNodes[j].z - sc.restNodes[j].z;
+					// Exact gravitational equilibrium along the chain's active drape direction (vertical in world
+					// space when upright or when back hair pitches back during look-up; zero residual force at rest)
+					const float      pitchAng = chainBackPitch * mobility;
+					const Math::Vec3 restTarget = (pitchAng > 1e-4f)
+					                                  ? (sc.restNodes[0] + rotateBackwardX(sc.restNodes[j] - sc.restNodes[0], pitchAng))
+					                                  : sc.restNodes[j];
+					const Math::Vec3 gRestDir = (pitchAng > 1e-4f)
+					                                ? rotateBackwardX({ 0.0f, 0.0f, -1.0f }, pitchAng)
+					                                : Math::Vec3{ 0.0f, 0.0f, -1.0f };
+					const float      restAlign = (a_cfg.gravity > 1e-4f)
+					                                 ? std::clamp(gHead.Dot(gRestDir) / a_cfg.gravity, 0.0f, 1.0f)
+					                                 : 0.0f;
+					const Math::Vec3 gRestEff = gRestDir * (a_cfg.gravity * gravScale);
+					Math::Vec3       gNet = gEff - gRestEff * restAlign;
+					if (restAlign > 1e-4f) {
+						const float lift = (restTarget - sc.currNodes[j]).Dot(gRestDir);
 						if (lift > 0.0f) {
 							const float segL = ((j - 1) < sc.segmentLengths.size()) ? (std::max)(sc.segmentLengths[j - 1], 1.0f) : 6.0f;
 							const float liftFrac = std::clamp(lift / segL, 0.0f, 1.0f);
-							gNet.z -= a_cfg.gravity * gravScale * uprightFactor * liftFrac;
+							gNet += gRestDir * (a_cfg.gravity * gravScale * restAlign * liftFrac);
 						}
 					}
 					if ((sc.isBackChain || side < 0) && gNet.y > 0.0f) {
@@ -2005,7 +2290,7 @@ namespace DynamicHairPhysics::Physics
 
 					// Leash prevents runaway
 					const float maxExcursion = (sc.arcFromRoot[j] * 1.15f + 2.0f) * mobility + 0.5f;
-					sc.currNodes[j] = sc.restNodes[j] + Math::ClampLength(sc.currNodes[j] - sc.restNodes[j], maxExcursion);
+					sc.currNodes[j] = restTarget + Math::ClampLength(sc.currNodes[j] - restTarget, maxExcursion);
 				}
 			}
 
@@ -2036,6 +2321,7 @@ namespace DynamicHairPhysics::Physics
 					// strand below it loosens with fShortHairMotion.
 					const float holdBaseK = (S > 1e-4f) ? (holdRawK * invIters) : 0.0f;
 					const float invDen = 1.0f / static_cast<float>((std::max<std::size_t>)(1, n - 1));
+					const float chainBackPitch = chainBackPitchOf(sc);
 					for (std::size_t j = 1; j < n; ++j) {
 						const float hPin = nodePin(sc, j);
 						if (hPin >= kLockPinThreshold) {
@@ -2052,9 +2338,13 @@ namespace DynamicHairPhysics::Physics
 						const float hgK = hPin * 0.65f * invIters;
 						const float k = std::clamp(restK + hgK, 0.0f, 0.95f);
 						if (k > 1e-5f) {
+							const float      pitchAng = chainBackPitch * (1.0f - hPin);
+							const Math::Vec3 pitchedRest = (pitchAng > 1e-4f)
+							                                   ? (sc.restNodes[0] + rotateBackwardX(sc.restNodes[j] - sc.restNodes[0], pitchAng))
+							                                   : sc.restNodes[j];
 							const Math::Vec3 target = (sc.parentChain >= 0 && hPin < 0.5f)
-							                              ? (sc.restNodes[j] + rootOffset)
-							                              : sc.restNodes[j];
+							                              ? (pitchedRest + rootOffset)
+							                              : pitchedRest;
 							sc.currNodes[j] += (target - sc.currNodes[j]) * k;
 						}
 					}
@@ -2133,6 +2423,7 @@ namespace DynamicHairPhysics::Physics
 					const float baseMaxAng = sc.isShortShapeHold
 					                             ? shortMix(0.28f, sc.isFrontChain ? 0.35f : 0.48f)
 					                             : (sc.isRope ? 0.55f : (sc.isFrontChain ? 0.35f : 0.48f));
+					const float chainBackPitch = chainBackPitchOf(sc);
 					for (std::size_t s = 0; s + 1 < n; ++s) {
 						const std::size_t j = s + 1;
 						const float       pin = nodePin(sc, j);
@@ -2140,7 +2431,12 @@ namespace DynamicHairPhysics::Physics
 							continue;
 						}
 						Math::Vec3 refDir = sc.restSegDirs[0];
-						if (s > 0) {
+						if (s == 0) {
+							const float pitchAng = chainBackPitch * (1.0f - pin);
+							if (pitchAng > 1e-4f) {
+								refDir = rotateBackwardX(sc.restSegDirs[0], pitchAng).Normalized();
+							}
+						} else {
 							const Math::Vec3 prevCurrDir = (sc.currNodes[s] - sc.currNodes[s - 1]).Normalized();
 							if (prevCurrDir.LengthSq() > 1e-8f) {
 								refDir = Math::MinimalRotation(sc.restSegDirs[s - 1], prevCurrDir).MulVec(sc.restSegDirs[s]).Normalized();
@@ -2224,7 +2520,8 @@ namespace DynamicHairPhysics::Physics
 							const std::int8_t   side = (j < sc.nodeRestSide.size()) ? sc.nodeRestSide[j] : 0;
 							const Math::Vec3&   bindRef = (j < sc.bindRestNodes.size()) ? sc.bindRestNodes[j] : sc.restNodes[j];
 							const bool          inBodyZone = hasTorsoFrame && ((bindRef - liveTorsoOrigin).Dot(liveTorsoUp) < 1.5f);
-							const bool          skipBodyOnNode1 = (j == 1) && isUpperHeadNode1(sc);
+							const float         node1Fade = (j == 1) ? node1UpperFade(sc) : 1.0f;
+							const bool          skipBodyOnNode1 = (node1Fade <= 1e-3f);
 
 							auto recordContact = [&](const Math::Vec3& a_pushN) {
 								_contactNormalSum[flatIdx] += a_pushN;
@@ -2249,24 +2546,27 @@ namespace DynamicHairPhysics::Physics
 							const float ztCurr = hasTorsoFrame
 							                         ? (sc.currNodes[j] - liveTorsoOrigin).Dot(liveTorsoUp)
 							                         : (sc.currNodes[j].z + 7.3f);
-							const float bodyMask = skipBodyOnNode1
-							                           ? 0.0f
-							                           : (BodyZoneMask(ztCurr - CollarMaskLift(a_colliders.torsoSurface, side)) * (1.0f - pin));
+							const float bodyMask =
+								BodyZoneMask(ztCurr - CollarMaskLift(a_colliders.torsoSurface, side)) * (1.0f - pin) * node1Fade;
 
 							if (a_colliders.torsoSurface.valid && bodyMask > 1e-3f) {
 								const float baseSurfOff = sc.isShortShapeHold
 								                              ? std::clamp(a_cfg.collisionMargin * 0.85f, 0.25f, 0.65f)
 								                              : std::clamp(a_cfg.collisionMargin * 1.15f, 0.35f, 0.85f);
-								const float surfOffset = baseSurfOff * bodyMask;
+								Math::Vec3  surfProj = sc.currNodes[j];
 								Math::Vec3  pushN{};
 								if (ProjectPointOutsideTorsoSurfaceDirectional(
-										sc.currNodes[j],
+										surfProj,
 										a_colliders,
-										surfOffset,
+										baseSurfOff,
 										side,
 										inBodyZone,
 										&pushN)) {
-									recordContact(pushN);
+									const Math::Vec3 delta = (surfProj - sc.currNodes[j]) * bodyMask;
+									if (delta.LengthSq() > 1e-8f) {
+										sc.currNodes[j] += delta;
+										recordContact(pushN);
+									}
 								}
 							}
 
@@ -2274,6 +2574,10 @@ namespace DynamicHairPhysics::Physics
 								for (std::size_t c = 0; c < ColliderSet::kMaxCapsules; ++c) {
 									const auto& cap = a_colliders.capsules[c];
 									if (!cap.valid) {
+										continue;
+									}
+									const float capWeight = (cap.isFitted && c != 0) ? bodyMask : ((1.0f - pin) * node1Fade);
+									if (capWeight <= 1e-3f) {
 										continue;
 									}
 									const float rsd = restSD[1 + c];
@@ -2289,16 +2593,21 @@ namespace DynamicHairPhysics::Physics
 										                      ? std::clamp(rsd - 0.05f, 0.0f, desiredOffset)
 										                      : (rsd - 0.05f);
 									}
+									Math::Vec3 capProj = sc.currNodes[j];
 									Math::Vec3 pushN{};
 									if (ProjectPointOutsideCapsuleDirectional(
-											sc.currNodes[j],
+											capProj,
 											cap,
 											effectiveOffset,
 											side,
 											inBodyZone,
 											liveTorsoFwd,
 											&pushN)) {
-										recordContact(pushN);
+										const Math::Vec3 delta = (capProj - sc.currNodes[j]) * capWeight;
+										if (delta.LengthSq() > 1e-8f) {
+											sc.currNodes[j] += delta;
+											recordContact(pushN);
+										}
 									}
 								}
 							}

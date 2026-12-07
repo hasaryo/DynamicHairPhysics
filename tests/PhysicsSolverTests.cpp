@@ -2160,6 +2160,258 @@ namespace
 		Require(nodes[1].y > -7.8f, "Helmet shell must not push interior/under-rim node 1 outward");
 		Require(nodes[2].y > -8.2f, "Helmet shell must not push interior/under-rim node 2 outward");
 	}
+
+	void Test_Physics_FinalizeTorsoGridRejectsPauldronHornsAndPreservesCollars()
+	{
+		constexpr std::size_t kCols = TorsoSurfaceGrid::kThetaCols;
+		constexpr float       kTwoPi = 2.0f * kPi;
+
+		auto makeBaseTorsoWithNeck = [&]() -> TorsoSurfaceGrid {
+			TorsoSurfaceGrid g{};
+			g.radii.fill(0.0f);
+			g.centerX.fill(0.0f);
+			g.centerY.fill(0.0f);
+			g.spineFwdOffset.fill(0.0f);
+			// Closed torso rows z = -50..-4 (rows 0..23)
+			for (std::size_t r = 0; r <= 23; ++r) {
+				for (std::size_t c = 0; c < kCols; ++c) {
+					g.radii[r * kCols + c] = 12.5f;
+				}
+			}
+			// Bare back/side neck at z = -2..0 (rows 24..25), open front neckline (sin > 0.3)
+			for (std::size_t r = 24; r <= 25; ++r) {
+				for (std::size_t c = 0; c < kCols; ++c) {
+					const float theta = -kPi + static_cast<float>(c) * (kTwoPi / static_cast<float>(kCols));
+					if (std::sin(theta) <= 0.3f) {
+						g.radii[r * kCols + c] = 4.8f;
+					}
+				}
+			}
+			return g;
+		};
+
+		// Case A: Dragonscale-like isolated left/right pauldron horns at z = +2..+4 (cols 0..2 & 16..18)
+		{
+			TorsoSurfaceGrid g = makeBaseTorsoWithNeck();
+			for (std::size_t r : { std::size_t{ 26 }, std::size_t{ 27 } }) {
+				for (std::size_t c : { std::size_t{ 0 }, std::size_t{ 1 }, std::size_t{ 2 },
+				                       std::size_t{ 16 }, std::size_t{ 17 }, std::size_t{ 18 } }) {
+					g.radii[r * kCols + c] = 12.0f;
+				}
+			}
+			FinalizeTorsoSurfaceGrid(g, 5.0f);
+			Require(g.valid, "Finalized Dragonscale grid must be valid");
+			Require(g.activeZMax <= 0.01f && CollarMaskLift(g, -1) <= 0.01f,
+				"Isolated left/right pauldron horns must not raise activeZMax or CollarMaskLift above z = 0");
+			Require(g.radii[26 * kCols + 9] < 0.5f && g.radii[27 * kCols + 9] < 0.5f,
+				"Pauldron horns must never bridge a floating wall across the open back of the neck");
+			Require(g.radii[25 * kCols + 9] <= 5.2f,
+				"Back neck radius at z = 0 must remain close to the real bare neck (~4.8)");
+			Require(g.radii[25 * kCols + 27] < 0.5f,
+				"Open front neckline at z = 0 must not extrude lower chest radii upward into open air");
+		}
+
+		// Case B: Genuine high back collar wrapping cols 5..13 at z = +2.0 (with 1-col interior gap at col 9)
+		{
+			TorsoSurfaceGrid g = makeBaseTorsoWithNeck();
+			for (std::size_t c = 5; c <= 13; ++c) {
+				if (c != 9) {
+					g.radii[26 * kCols + c] = 6.8f;
+				}
+			}
+			FinalizeTorsoSurfaceGrid(g, 5.0f);
+			Require(g.valid && g.activeZMax >= 1.99f && CollarMaskLift(g, -1) >= 1.99f,
+				"Genuine high back collar must preserve activeZMax = +2.0 and CollarMaskLift for back hair");
+			Require(g.radii[26 * kCols + 9] >= 6.0f,
+				"Small 1-column interior gap inside a genuine back collar must be smoothly filled");
+			Require(g.radii[26 * kCols + 27] < 0.5f,
+				"High back collar must not bridge across to the open front throat/chin");
+		}
+
+		// Case C: Bare body whose mesh stops at z = -6 (row 22) must smoothly nape-taper to neckR at z = 0
+		{
+			TorsoSurfaceGrid g{};
+			g.radii.fill(0.0f);
+			for (std::size_t r = 0; r <= 22; ++r) {
+				for (std::size_t c = 0; c < kCols; ++c) {
+					g.radii[r * kCols + c] = 11.0f;
+				}
+			}
+			FinalizeTorsoSurfaceGrid(g, 3.8f);
+			Require(g.valid && std::abs(g.activeZMax) < 0.01f,
+				"Bare torso ending at z = -6 must nape-taper up to activeZMax = 0");
+			Require(g.radii[25 * kCols + 9] <= 4.1f && g.radii[25 * kCols + 9] >= 3.5f,
+				"Nape taper at z = 0 must converge smoothly to neckRadius");
+			Require(g.radii[25 * kCols + 27] < 0.5f,
+				"Nape taper must leave open front chin/throat empty");
+		}
+	}
+
+	void Test_Physics_TorsoTopCapProjectionContinuousNoShelfCliff()
+	{
+		ColliderSet col{};
+		col.torsoValid = true;
+		col.torsoOrigin = { 0.0f, -1.4f, -7.3f };
+		col.torsoRight = { 1.0f, 0.0f, 0.0f };
+		col.torsoFwd = { 0.0f, 1.0f, 0.0f };
+		col.torsoUp = { 0.0f, 0.0f, 1.0f };
+
+		auto& g = col.torsoSurface;
+		g.valid = true;
+		g.activeZMin = -46.0f;
+		g.activeZMax = 2.0f;
+		g.centerX.fill(0.0f);
+		g.centerY.fill(0.0f);
+		g.radii.fill(10.0f);
+		g.maxRadius = 10.0f;
+
+		// Sweep continuously across the top cap zt = +2.6 -> -6.0 at r = 4.0 (6u inside the cylinder)
+		Vec3 prevOut{};
+		for (int i = 0; i <= 43; ++i) {
+			const float zt = 2.6f - static_cast<float>(i) * 0.2f;
+			const Vec3  orig = col.torsoOrigin + Vec3{ 0.0f, -4.0f, zt };
+			Vec3        p = orig;
+			const bool  hit = ProjectPointOutsideTorsoSurfaceDirectional(p, col, 0.50f, -1, true);
+			if (zt <= 2.49f) {
+				Require(hit, "Point inside torso top-cap margin must project outside");
+				float sdAfter = 0.0f;
+				Vec3  nAfter{};
+				Require(EvalTorsoSurfaceSignedDist(p, col, sdAfter, nAfter), "Projected point valid");
+				Require(sdAfter >= 0.45f, "Top-cap beveled projection must maintain strict outside clearance");
+			}
+			if (zt <= -1.0f) {
+				Require(std::abs(p.z - orig.z) < 1e-4f,
+					"Below the 2.8u top-rim bevel band, torso projection must remain purely horizontal with zero Z-shift");
+			}
+			if (i > 0) {
+				const float jump = (p - prevOut).Length();
+				Require(jump < 1.35f,
+					"Sweep across zt == activeZMax must be continuous with no horizontal shelf teleport cliff");
+			}
+			prevOut = p;
+		}
+	}
+
+	void Test_Physics_LookingUpBackHairDrapesSmoothlyWithoutSpineDive()
+	{
+		// Realistic Dragonscale-profile torso (backR=14.2->10.5, neckR=5.0, activeZMax=0.0) at arbitrary head pitch
+		auto makeDragonscaleCol = [](float a_pitchDeg) -> ColliderSet {
+			const float totalLeanRad = (7.7f + a_pitchDeg) * kPi / 180.0f;
+			const float s = std::sin(totalLeanRad);
+			const float c = std::cos(totalLeanRad);
+
+			ColliderSet col{};
+			col.head = { true, { 0.0f, 2.47f, 5.18f }, { 6.31f, 7.51f, 6.17f } };
+			col.torsoValid = true;
+			col.torsoOrigin = { 0.0f, -1.4f, -7.3f };
+			col.torsoRight = { 1.0f, 0.0f, 0.0f };
+			col.torsoUp = { 0.0f, s, c };
+			col.torsoFwd = { 0.0f, c, -s };
+
+			auto& g = col.torsoSurface;
+			g.valid = true;
+			g.activeZMin = -50.0f;
+			g.activeZMax = 0.0f;
+			g.centerX.fill(0.0f);
+			g.centerY.fill(0.0f);
+			g.spineFwdOffset.fill(0.0f);
+			constexpr float kTwoPi = 2.0f * kPi;
+			float           maxR = 0.0f;
+			for (std::size_t r = 0; r < TorsoSurfaceGrid::kZRows; ++r) {
+				const float zt = TorsoSurfaceGrid::kZMin + static_cast<float>(r) * TorsoSurfaceGrid::kZStep;
+				if (zt > 0.0f) {
+					continue;
+				}
+				const float tNeck = std::clamp(-zt / 6.0f, 0.0f, 1.0f);
+				const float fwdOff = (zt >= -6.0f) ? (1.3f * tNeck) : 4.0f;
+				const float rBack = (zt >= -6.0f) ? (5.0f + 9.2f * tNeck) : ((zt >= -18.0f) ? 13.5f : 10.5f);
+				const float rFront = (zt >= -6.0f) ? (5.0f + 5.7f * tNeck) : 12.0f;
+				const float rSide = (zt >= -6.0f) ? (5.0f + 7.0f * tNeck) : 11.5f;
+				g.spineFwdOffset[r] = fwdOff;
+				g.centerY[r] = fwdOff;
+				for (std::size_t ci = 0; ci < TorsoSurfaceGrid::kThetaCols; ++ci) {
+					const float th = -kPi + static_cast<float>(ci) * (kTwoPi / static_cast<float>(TorsoSurfaceGrid::kThetaCols));
+					const float ry = (std::sin(th) >= 0.0f) ? rFront : rBack;
+					const float val = (rSide * ry) / std::hypot(ry * std::cos(th), rSide * std::sin(th));
+					g.radii[r * TorsoSurfaceGrid::kThetaCols + ci] = val;
+					maxR = (std::max)(maxR, val);
+				}
+			}
+			g.maxRadius = maxR;
+			return col;
+		};
+
+		AnalyzedHairAsset asset;
+		asset.cacheKey = 505;
+		asset.regime = HairRegime::kLongRegion;
+		GuideChain back;
+		back.id = 0;
+		back.restNodes = {
+			{ 0.0f, -7.8f, 4.0f }, { 0.0f, -8.2f, -6.0f }, { 0.0f, -8.5f, -16.0f },
+			{ 0.0f, -8.8f, -26.0f }, { 0.0f, -9.0f, -36.0f }
+		};
+		for (std::size_t i = 0; i + 1 < back.restNodes.size(); ++i) {
+			back.segmentLengths.push_back((back.restNodes[i + 1] - back.restNodes[i]).Length());
+		}
+		back.nodeStiffness.assign(5, 0.70f);
+		back.nodeRadius.assign(5, 0.90f);
+		asset.chains.push_back(std::move(back));
+
+		// Smoothly pitch UP +45 deg over 30 frames and hold 90 frames
+		const ColliderSet restCol = makeDragonscaleCol(0.0f);
+		SolverConfig      cfg;
+		Transform         headWorld{};
+		HairPhysicsInstance sim;
+		sim.Initialize(asset, restCol, headWorld, cfg.collisionMargin);
+
+		ColliderSet   liveCol = restCol;
+		StepTelemetry tel{};
+		for (int f = 1; f <= 180; ++f) {
+			const float frac = (f <= 30) ? (static_cast<float>(f) / 30.0f) : 1.0f;
+			const float pitch = 45.0f * frac;
+			headWorld.rot = RotX(pitch * kPi / 180.0f);
+			liveCol = makeDragonscaleCol(pitch);
+			tel = sim.Step(1.0f / 60.0f, headWorld, liveCol, cfg);
+		}
+		Require(tel.isSleeping, "Looking-up back chain must settle cleanly into sleep");
+
+		const auto& nodes = sim.GetChainCurrentNodes(0);
+		float       prevWorldZ = (nodes[0] - liveCol.torsoOrigin).Dot(liveCol.torsoUp);
+		for (std::size_t j = 1; j < nodes.size(); ++j) {
+			const Vec3  rel = nodes[j] - liveCol.torsoOrigin;
+			const float worldY = rel.Dot(liveCol.torsoFwd);
+			const float worldZ = rel.Dot(liveCol.torsoUp);
+			Require(worldY < -9.0f,
+				"Looking-up back hair must hang behind the backplate instead of diving forward into the spine");
+			Require(worldZ < prevWorldZ - 4.0f,
+				"Looking-up back hair must drape monotonically downward with zero upward folding");
+			prevWorldZ = worldZ;
+
+			float sd = 100.0f;
+			Vec3  nrm{};
+			if (EvalTorsoSurfaceSignedDist(nodes[j], liveCol, sd, nrm)) {
+				Require(sd >= 0.30f, "Looking-up back hair nodes must clear the backplate with zero clipping");
+			}
+		}
+
+		// Also verify looking DOWN -35 deg still drapes smoothly and settles cleanly
+		for (int f = 1; f <= 180; ++f) {
+			const float frac = (f <= 30) ? (static_cast<float>(f) / 30.0f) : 1.0f;
+			const float pitch = 45.0f - 80.0f * frac;
+			headWorld.rot = RotX(pitch * kPi / 180.0f);
+			liveCol = makeDragonscaleCol(pitch);
+			tel = sim.Step(1.0f / 60.0f, headWorld, liveCol, cfg);
+		}
+		Require(tel.isSleeping, "Looking-down back chain must also settle cleanly into sleep");
+		const auto& downNodes = sim.GetChainCurrentNodes(0);
+		for (std::size_t j = 2; j < downNodes.size(); ++j) {
+			float sd = 100.0f;
+			Vec3  nrm{};
+			if (EvalTorsoSurfaceSignedDist(downNodes[j], liveCol, sd, nrm)) {
+				Require(sd >= 0.30f, "Looking-down back hair must remain clear of the torso surface");
+			}
+		}
+	}
 }
 
 int RunPhysicsSolverTests()
@@ -2204,7 +2456,10 @@ int RunPhysicsSolverTests()
 		{ "Physics_RestDrapeInBindFrameNoFrontFloatOrBackClip", Test_Physics_RestDrapeInBindFrameNoFrontFloatOrBackClip },
 		{ "Physics_SmoothCapsuleProjectionNoCliffOrSideStep", Test_Physics_SmoothCapsuleProjectionNoCliffOrSideStep },
 		{ "Physics_CollisionEdgeRelaxationEliminatesShoulderRip", Test_Physics_CollisionEdgeRelaxationEliminatesShoulderRip },
-		{ "Physics_HelmetShellDoesNotPushInteriorNodesOutward", Test_Physics_HelmetShellDoesNotPushInteriorNodesOutward }
+		{ "Physics_HelmetShellDoesNotPushInteriorNodesOutward", Test_Physics_HelmetShellDoesNotPushInteriorNodesOutward },
+		{ "Physics_FinalizeTorsoGridRejectsPauldronHornsAndPreservesCollars", Test_Physics_FinalizeTorsoGridRejectsPauldronHornsAndPreservesCollars },
+		{ "Physics_TorsoTopCapProjectionContinuousNoShelfCliff", Test_Physics_TorsoTopCapProjectionContinuousNoShelfCliff },
+		{ "Physics_LookingUpBackHairDrapesSmoothlyWithoutSpineDive", Test_Physics_LookingUpBackHairDrapesSmoothlyWithoutSpineDive }
 	};
 
 	int failed = 0;

@@ -127,6 +127,13 @@ namespace DynamicHairPhysics::Physics
 		float&                 a_outDist,
 		Math::Vec3&            a_outNormal) noexcept;
 
+	// Fills interior holes, tapers bare neck columns up to z_t = 0, smooths angular dips, and sets activeZMin/Max.
+	// Never bridges wide open neck gaps between left/right shoulder spikes or extrudes lower back radii upward
+	// into empty air above the neck.
+	void FinalizeTorsoSurfaceGrid(
+		TorsoSurfaceGrid& a_ioGrid,
+		float             a_neckRadius = 3.6f) noexcept;
+
 	[[nodiscard]] bool EvalTorsoSurfaceSignedDist(
 		const Math::Vec3&  a_p,
 		const ColliderSet& a_colliders,

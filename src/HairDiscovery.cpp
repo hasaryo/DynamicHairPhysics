@@ -1049,7 +1049,9 @@ namespace DynamicHairPhysics::HairDiscovery
 					return;
 				}
 
-				const float clavMaxX = (a_pt.y < -1.0f) ? (shoulderHalfSpan * 0.90f) : (shoulderHalfSpan * 0.80f);
+				const float highNeckT = std::clamp((a_pt.z - (-3.0f)) / 3.0f, 0.0f, 1.0f);
+				const float baseClavMaxX = (a_pt.y < -1.0f) ? (shoulderHalfSpan * 0.90f) : (shoulderHalfSpan * 0.80f);
+				const float clavMaxX = baseClavMaxX + (shoulderHalfSpan * 0.50f - baseClavMaxX) * highNeckT;
 				const bool  contributeToTorso =
 					(a_grp == BodyBoneGroup::kTorso) ||
 					(a_grp == BodyBoneGroup::kLBreast) ||
@@ -1058,14 +1060,20 @@ namespace DynamicHairPhysics::HairDiscovery
 					 std::abs(a_pt.x) < clavMaxX);
 
 				if (contributeToTorso) {
-					// Never let front-of-neck/chin vertices intrude into face/bangs zone
-					if (a_pt.z <= 3.5f && !(a_pt.y > 1.5f && a_pt.z > -1.0f)) {
+					// Never let front-of-neck/chin vertices intrude into face/bangs zone, and reject wide outer
+					// shoulder/pauldron horns above the trapezius/neck line (dedicated shoulder/pauldron capsules cover them).
+					const float outerHighMaxX = shoulderHalfSpan * (0.95f - 0.30f * std::clamp((a_pt.z + 2.0f) / 2.0f, 0.0f, 1.0f));
+					const bool  outerHighSpike = (a_pt.z > -1.5f) && (std::abs(a_pt.x) > outerHighMaxX);
+					if (a_pt.z <= 3.5f && !(a_pt.y > 1.5f && a_pt.z > -1.0f) && !outerHighSpike) {
 						float cx = 0.0f, cy = 0.0f;
 						evalBindSpineCenter(a_pt.z, cx, cy);
 						const float dx = a_pt.x - cx;
 						const float dy = a_pt.y - cy;
 						const float rSpine = std::hypot(dx, dy);
-						if (rSpine <= 25.0f) {
+						const float maxTorsoR = (a_pt.z > -1.0f)
+						                            ? (12.0f - 2.0f * std::clamp(a_pt.z / 3.5f, 0.0f, 1.0f))
+						                            : 25.0f;
+						if (rSpine <= maxTorsoR) {
 							const float fz = (a_pt.z - Physics::TorsoSurfaceGrid::kZMin) / Physics::TorsoSurfaceGrid::kZStep;
 							if (fz >= -0.5f && fz <= static_cast<float>(kRows) - 0.5f) {
 								const auto row = static_cast<std::size_t>(std::clamp(std::lround(fz), 0L, static_cast<long>(kRows - 1)));
@@ -1842,151 +1850,9 @@ namespace DynamicHairPhysics::HairDiscovery
 				}
 			}
 
-			std::size_t minPopRow = kRows;
-			std::size_t maxPopRow = 0;
-			for (std::size_t r = 0; r < kRows; ++r) {
-				std::size_t popCols = 0;
-				for (std::size_t c = 0; c < kCols; ++c) {
-					if (grid.radii[r * kCols + c] > 0.5f) {
-						++popCols;
-					}
-				}
-				if (popCols >= 6) {
-					minPopRow = (std::min)(minPopRow, r);
-					maxPopRow = (std::max)(maxPopRow, r);
-				}
-			}
-
-			if (minPopRow <= maxPopRow && profile.torsoSamples >= 40) {
-				// 1. Angular hole fill within each populated row (up to 6 bins each side)
-				for (std::size_t r = minPopRow; r <= maxPopRow; ++r) {
-					auto rowCopy = std::array<float, kCols>{};
-					for (std::size_t c = 0; c < kCols; ++c) {
-						rowCopy[c] = grid.radii[r * kCols + c];
-					}
-					for (std::size_t c = 0; c < kCols; ++c) {
-						if (rowCopy[c] > 0.5f) {
-							continue;
-						}
-						int   dLeft = 0, dRight = 0;
-						float vLeft = 0.0f, vRight = 0.0f;
-						for (int step = 1; step <= 6; ++step) {
-							const float vl = rowCopy[(c + kCols - static_cast<std::size_t>(step)) % kCols];
-							if (vl > 0.5f) {
-								dLeft = step;
-								vLeft = vl;
-								break;
-							}
-						}
-						for (int step = 1; step <= 6; ++step) {
-							const float vr = rowCopy[(c + static_cast<std::size_t>(step)) % kCols];
-							if (vr > 0.5f) {
-								dRight = step;
-								vRight = vr;
-								break;
-							}
-						}
-						if (dLeft > 0 && dRight > 0) {
-							const float t = static_cast<float>(dLeft) / static_cast<float>(dLeft + dRight);
-							grid.radii[r * kCols + c] = vLeft + (vRight - vLeft) * t;
-						} else if (dLeft > 0) {
-							grid.radii[r * kCols + c] = vLeft;
-						} else if (dRight > 0) {
-							grid.radii[r * kCols + c] = vRight;
-						}
-					}
-				}
-
-				// 2. Vertical hole fill within [minPopRow..maxPopRow]
-				for (std::size_t c = 0; c < kCols; ++c) {
-					for (std::size_t r = minPopRow; r <= maxPopRow; ++r) {
-						if (grid.radii[r * kCols + c] > 0.5f) {
-							continue;
-						}
-						std::size_t rDn = kRows, rUp = kRows;
-						for (std::size_t s = r; s > minPopRow; --s) {
-							if (grid.radii[(s - 1) * kCols + c] > 0.5f) {
-								rDn = s - 1;
-								break;
-							}
-						}
-						for (std::size_t s = r + 1; s <= maxPopRow; ++s) {
-							if (grid.radii[s * kCols + c] > 0.5f) {
-								rUp = s;
-								break;
-							}
-						}
-						if (rDn < kRows && rUp < kRows) {
-							const float t = static_cast<float>(r - rDn) / static_cast<float>(rUp - rDn);
-							grid.radii[r * kCols + c] =
-								grid.radii[rDn * kCols + c] + (grid.radii[rUp * kCols + c] - grid.radii[rDn * kCols + c]) * t;
-						} else if (rDn < kRows) {
-							grid.radii[r * kCols + c] = grid.radii[rDn * kCols + c];
-						} else if (rUp < kRows) {
-							grid.radii[r * kCols + c] = grid.radii[rUp * kCols + c];
-						}
-					}
-				}
-
-				// 2b. Seamless upper-back / nape taper up to z_t = 0.0 when naked body seam stops below Neck
-				const auto neckRow = static_cast<std::size_t>(std::clamp(
-					std::lround((0.0f - Physics::TorsoSurfaceGrid::kZMin) / Physics::TorsoSurfaceGrid::kZStep),
-					0L,
-					static_cast<long>(kRows - 1)));
-				if (maxPopRow < neckRow) {
-					const float neckR = profile.neck.valid ? profile.neck.radius : 3.6f;
-					const float spanRows = static_cast<float>(neckRow - maxPopRow);
-					for (std::size_t r = maxPopRow + 1; r <= neckRow; ++r) {
-						const float t = static_cast<float>(r - maxPopRow) / spanRows;
-						for (std::size_t c = 0; c < kCols; ++c) {
-							const float theta = -kPi + static_cast<float>(c) * (kTwoPi / static_cast<float>(kCols));
-							// Taper back and sides smoothly to neck cylinder; keep front face/chin clear
-							if (std::sin(theta) <= 0.25f) {
-								const float baseR = grid.radii[maxPopRow * kCols + c];
-								if (baseR > 0.5f) {
-									const float targetR = (std::min)(baseR, neckR);
-									const float interpR = baseR + (targetR - baseR) * t;
-									grid.radii[r * kCols + c] = (std::max)(grid.radii[r * kCols + c], interpR);
-								}
-							}
-						}
-					}
-					maxPopRow = neckRow;
-				}
-
-				// 3. Two horizontal-only angular smoothing passes (preserves sharp vertical collarbone/neck taper
-				//    so bust & wide shoulders NEVER bleed upward into the neck-to-shoulder area!). They only fill
-				//    dips: shaving ridges (spine plates, straps) let back hair sink into the armor.
-				for (int pass = 0; pass < 2; ++pass) {
-					const auto prev = grid.radii;
-					for (std::size_t r = minPopRow; r <= maxPopRow; ++r) {
-						for (std::size_t c = 0; c < kCols; ++c) {
-							const float cur = prev[r * kCols + c];
-							if (cur <= 0.5f) {
-								continue;
-							}
-							const float left = prev[r * kCols + ((c + kCols - 1) % kCols)];
-							const float right = prev[r * kCols + ((c + 1) % kCols)];
-							float       wSum = 0.60f;
-							float       valSum = cur * 0.60f;
-							if (left > 0.5f) { valSum += left * 0.20f; wSum += 0.20f; }
-							if (right > 0.5f) { valSum += right * 0.20f; wSum += 0.20f; }
-							const float avg = valSum / wSum;
-							grid.radii[r * kCols + c] = (std::max)(cur, avg);
-						}
-					}
-				}
-
-				float maxR = 0.0f;
-				for (std::size_t r = minPopRow; r <= maxPopRow; ++r) {
-					for (std::size_t c = 0; c < kCols; ++c) {
-						maxR = (std::max)(maxR, grid.radii[r * kCols + c]);
-					}
-				}
-				grid.activeZMin = Physics::TorsoSurfaceGrid::kZMin + static_cast<float>(minPopRow) * Physics::TorsoSurfaceGrid::kZStep;
-				grid.activeZMax = Physics::TorsoSurfaceGrid::kZMin + static_cast<float>(maxPopRow) * Physics::TorsoSurfaceGrid::kZStep;
-				grid.maxRadius = maxR;
-				grid.valid = (maxR >= 3.0f);
+			if (profile.torsoSamples >= 40) {
+				const float neckR = profile.neck.valid ? profile.neck.radius : 3.6f;
+				Physics::FinalizeTorsoSurfaceGrid(grid, neckR);
 			}
 
 			profile.valid = grid.valid;

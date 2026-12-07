@@ -492,6 +492,80 @@ namespace
 		Require(lowerVerts > 0 && lowerFree > (lowerVerts * 9) / 10,
 			"Hanging hair below the crown (z <= -2) must remain free to simulate");
 	}
+
+	void Test_LongRegion_RootNodeStaysOnBackRimAndJointCenteredBlend()
+	{
+		// Long back sheet curving over a full skull crown dome (z=+11.5, y=+1.0 at crown apex)
+		// down to z=-35.0 behind the back. Node 0 must stay on the back root rim (not buried inside
+		// the crown/skull) and upper Segment-0 vertices must not prematurely blend 50% with Segment 1.
+		HairMeshInput input;
+		input.shapeName = "CrownToWaistBackSheet";
+		input.hasHeadEllipsoid = true;
+		input.headCenter = { 0.0f, 2.5f, 5.2f };
+		input.headRadii = { 6.3f, 7.5f, 6.2f };
+
+		constexpr int kRows = 48;
+		constexpr int kCols = 13;
+		for (int r = 0; r < kRows; ++r) {
+			const float z = 11.5f - static_cast<float>(r) * (46.5f / static_cast<float>(kRows - 1));
+			for (int c = 0; c < kCols; ++c) {
+				const float u = static_cast<float>(c) / static_cast<float>(kCols - 1) * 2.0f - 1.0f;
+				float       x = u * 7.5f;
+				float       y = -8.2f;
+				if (z > 4.0f) {
+					const float tCrown = std::clamp((z - 4.0f) / 7.5f, 0.0f, 1.0f);
+					const float horiz = std::sqrt((std::max)(0.04f, 1.0f - tCrown * tCrown));
+					x = u * 7.5f * horiz;
+					y = 1.0f - 9.2f * horiz;
+				}
+				input.headVerts.push_back({ x, y, z });
+			}
+		}
+		auto vid = [&](int r, int c) -> std::uint32_t { return static_cast<std::uint32_t>(r * kCols + c); };
+		for (int r = 0; r + 1 < kRows; ++r) {
+			for (int c = 0; c + 1 < kCols; ++c) {
+				input.triIndices.push_back(vid(r, c));
+				input.triIndices.push_back(vid(r + 1, c));
+				input.triIndices.push_back(vid(r + 1, c + 1));
+				input.triIndices.push_back(vid(r, c));
+				input.triIndices.push_back(vid(r + 1, c + 1));
+				input.triIndices.push_back(vid(r, c + 1));
+			}
+		}
+
+		const auto asset = AnalyzeHair(input);
+		Require(asset->regime == HairRegime::kLongRegion, "Long waist-length sheet must use kLongRegion");
+		Require(!asset->chains.empty(), "LongRegion must build at least one back chain");
+		for (const auto& ch : asset->chains) {
+			Require(!ch.restNodes.empty(), "Chain must have rest nodes");
+			const auto& n0 = ch.restNodes.front();
+			Require(n0.z <= 5.5f && n0.y <= -5.5f,
+				"LongRegion Node 0 must stay on the back root rim, not pulled inside the upper crown/skull");
+		}
+
+		// Check a nape vertex right below rootHeight (z ~= +2.0, depth ~= 2.0 < 0.5 * segLen ~= 5.0):
+		// joint-centered blending keeps upper Segment-0 vertices overwhelmingly on Segment 0.
+		const float seg0Len = asset->chains.front().segmentLengths.front();
+		bool        checkedNape = false;
+		for (std::size_t v = 0; v < input.headVerts.size(); ++v) {
+			const auto& p = input.headVerts[v];
+			const float depth = 4.0f - p.z;
+			if (depth > 1.5f && depth < 0.35f * seg0Len && std::abs(p.x) > 3.5f) {
+				const auto& b = asset->bindings[v];
+				float       seg0Weight = 0.0f;
+				for (std::uint8_t k = 0; k < b.influenceCount; ++k) {
+					if (b.segIdx[k] == 0) {
+						seg0Weight += b.weight[k];
+					}
+				}
+				Require(b.influenceCount >= 1 && seg0Weight >= 0.92f,
+					"Upper Segment-0 vertex near the nape must bind to Segment 0 without premature Segment-1 blend");
+				checkedNape = true;
+				break;
+			}
+		}
+		Require(checkedNape, "Test mesh must include an upper Segment-0 nape vertex");
+	}
 }
 
 int RunPhysicsSolverTests();
@@ -521,6 +595,7 @@ int main()
 		{ "CompanionHairline_InheritsMainHairBindings", Test_CompanionHairline_InheritsMainHairBindings },
 		{ "Companion1To1ExactIndexMatchOnOverlappingCurls", Test_Analyzer_Companion1To1ExactIndexMatchOnOverlappingCurls },
 		{ "ShortStrandCrownCovering_StaysPinnedOnSkullWithNoBaldParting", Test_ShortStrandCrownCovering_StaysPinnedOnSkullWithNoBaldParting },
+		{ "LongRegion_RootNodeStaysOnBackRimAndJointCenteredBlend", Test_LongRegion_RootNodeStaysOnBackRimAndJointCenteredBlend },
 		{ "PerformanceAndCacheBenchmark", Test_PerformanceAndCacheBenchmark }
 	};
 

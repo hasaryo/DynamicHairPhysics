@@ -23,10 +23,9 @@ third-party credits.
 
 # Dynamic Hair Physics
 
-*** EXPERIMENTAL TEST BUILD ***
-This is an early experimental build, not an official or widely tested
-release. Expect bugs, visual glitches and settings that change between
-builds. It uses no ESP and writes nothing to your save, so it can be
+*** v1.0 - RELEASED, BUT EXPECT SOME BUGS ***
+Version 1.0 is out, but it is still a young mod. Expect some bugs and
+visual glitches, and settings may change between updates. It uses no ESP and writes nothing to your save, so it can be
 installed or removed at any time.
 
 Universal SKSE plugin for Skyrim Special Edition (1.5.97), Anniversary Edition

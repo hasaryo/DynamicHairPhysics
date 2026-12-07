@@ -1755,6 +1755,197 @@ namespace
 				"Back hair must stay outside the leaning backplate while standing still");
 		}
 	}
+
+	void Test_Physics_SmoothCapsuleProjectionNoCliffOrSideStep()
+	{
+		// Pauldron dome similar to Bloodborne armor (R = 7.0)
+		const CapsuleCollider pauld{ true, { 12.0f, -4.0f, -13.4f }, { 12.0f, -4.0f, -12.6f }, 7.0f, true };
+		const Vec3            torsoOrigin{ 0.0f, -1.4f, -7.3f };
+		const Vec3            torsoFwd{ 0.0f, 1.0f, 0.0f };
+		const Vec3            torsoRight{ 1.0f, 0.0f, 0.0f };
+
+		// 1. Sweep across the old wrongComp == 0.60 boundary on a back strand (sideStrength = -1.0)
+		Vec3 prevOut{};
+		for (int i = 0; i <= 20; ++i) {
+			const float ang = 0.35f + 0.05f * static_cast<float>(i); // sin(ang) sweeps across 0.60
+			const float r = 6.2f;                                     // 0.8u inside pauldron
+			Vec3        pt{ 12.0f + r * std::cos(ang), -4.0f + r * std::sin(ang), -13.0f };
+			const bool  hit = ProjectPointOutsideCapsuleSmooth(pt, pauld, 0.25f, -1.0f, true, torsoFwd, torsoRight, torsoOrigin);
+			Require(hit, "Point inside pauldron must be projected out");
+
+			float sdAfter = 0.0f;
+			Vec3  nAfter{};
+			EvalCapsuleSignedDist(pt, pauld, sdAfter, nAfter);
+			Require(sdAfter >= 0.24f, "Smooth capsule projection must guarantee full clearance");
+
+			if (i > 0) {
+				const float jump = (pt - prevOut).Length();
+				Require(jump < 1.2f, "Smooth capsule projection must have no cliff jump across wrongComp == 0.60");
+			}
+			prevOut = pt;
+		}
+
+		// 2. Sweep sideStrength continuously across the old +/-0.35 step
+		Vec3 prevSide{};
+		for (int i = 0; i <= 10; ++i) {
+			const float s = 0.20f + 0.03f * static_cast<float>(i); // 0.20 .. 0.50 across 0.35
+			Vec3        pt{ 16.5f, -8.0f, -13.0f };
+			const bool  hit = ProjectPointOutsideCapsuleSmooth(pt, pauld, 0.25f, s, true, torsoFwd, torsoRight, torsoOrigin);
+			Require(hit, "Point inside pauldron must be projected out");
+			if (i > 0) {
+				const float jump = (pt - prevSide).Length();
+				Require(jump < 0.25f, "Smooth capsule projection must vary continuously across sideStrength == 0.35");
+			}
+			prevSide = pt;
+		}
+	}
+
+	void Test_Physics_CollisionEdgeRelaxationEliminatesShoulderRip()
+	{
+		// Build a 10x3 vertical hair card passing straight through a spherical pauldron (R = 6.6),
+		// straddling both its horizontal center and vertical equator (reproducing the Line 1254 pauldron rip).
+		const CapsuleCollider pauld{ true, { 7.5f, -12.2f, -12.8f }, { 7.5f, -12.2f, -12.0f }, 6.6f, true };
+		const Vec3            torsoOrigin{ 0.6f, -0.7f, -7.3f };
+		const Vec3            torsoFwd = Vec3{ 0.88f, 0.48f, 0.0f }.Normalized();
+		const Vec3            torsoRight = Vec3{ 0.48f, -0.88f, 0.0f }.Normalized();
+		const Vec3            torsoUp{ 0.0f, 0.0f, 1.0f };
+
+		constexpr int           kRows = 12;
+		constexpr int           kCols = 3;
+		std::vector<Vec3>       rest;
+		std::vector<float>      mob;
+		std::vector<float>      sstr;
+		std::vector<MeshEdge>   edges;
+		rest.reserve(kRows * kCols);
+		for (int r = 0; r < kRows; ++r) {
+			for (int c = 0; c < kCols; ++c) {
+				const float x = 6.9f + static_cast<float>(c) * 0.6f;
+				const float y = -11.9f - static_cast<float>(c) * 0.2f;
+				const float z = -4.0f - static_cast<float>(r) * 1.4f;
+				rest.push_back({ x, y, z });
+				// Top row acts as locked scalp/DHH-pinned anchor (mobility = 0)
+				mob.push_back((r == 0) ? 0.0f : 1.0f);
+				sstr.push_back(-1.0f);
+			}
+		}
+		auto vid = [&](int r, int c) -> std::uint32_t { return static_cast<std::uint32_t>(r * kCols + c); };
+		auto addE = [&](std::uint32_t u, std::uint32_t v) {
+			edges.push_back({ u, v, (rest[v] - rest[u]).Length() });
+		};
+		for (int r = 0; r < kRows; ++r) {
+			for (int c = 0; c < kCols; ++c) {
+				if (c + 1 < kCols) addE(vid(r, c), vid(r, c + 1));
+				if (r + 1 < kRows) addE(vid(r, c), vid(r + 1, c));
+				if (r + 1 < kRows && c + 1 < kCols) addE(vid(r, c), vid(r + 1, c + 1));
+			}
+		}
+
+		std::vector<Vec3>         pos = rest;
+		std::vector<std::uint8_t> collided(rest.size(), 0);
+		for (std::size_t i = 0; i < pos.size(); ++i) {
+			if (mob[i] <= 0.0f) continue;
+			if (ProjectPointOutsideCapsuleSmooth(pos[i], pauld, 0.25f, sstr[i], true, torsoFwd, torsoRight, torsoOrigin)) {
+				collided[i] = 1;
+			}
+		}
+
+		auto maxRatio = [&](const std::vector<Vec3>& a_p) {
+			float mr = 1.0f;
+			for (const auto& e : edges) {
+				mr = (std::max)(mr, (a_p[e.v] - a_p[e.u]).Length() / e.restLen);
+			}
+			return mr;
+		};
+		const float beforeRatio = maxRatio(pos);
+		Require(beforeRatio > 2.5f, "Test setup must reproduce an antipodal pauldron stretch before relaxation");
+
+		struct Ctx
+		{
+			CapsuleCollider cap;
+			Vec3            fwd, right, orig;
+			const std::vector<float>* sstr;
+		} ctx{ pauld, torsoFwd, torsoRight, torsoOrigin, &sstr };
+
+		auto reproj = [](void* a_raw, std::uint32_t a_v, Vec3& a_ioP) {
+			const auto* c = static_cast<const Ctx*>(a_raw);
+			(void)ProjectPointOutsideCapsuleSmooth(a_ioP, c->cap, 0.25f, (*c->sstr)[a_v], true, c->fwd, c->right, c->orig);
+		};
+
+		EdgeRelaxScratch scratch;
+		const bool       relaxed = RelaxCollisionEdgeStretch(
+			pos, rest, mob, sstr, edges, collided, torsoOrigin, torsoFwd, torsoRight, torsoUp, reproj, &ctx, scratch, 6);
+		Require(relaxed, "Edge relaxation must run when shoulder edges are over-stretched");
+
+		const float afterRatio = maxRatio(pos);
+		float       afterMaxDiff = 0.0f;
+		for (const auto& e : edges) {
+			afterMaxDiff = (std::max)(afterMaxDiff, (pos[e.v] - pos[e.u]).Length() - e.restLen);
+		}
+		Require(afterRatio < beforeRatio * 0.25f && afterMaxDiff < 3.0f,
+			"Edge relaxation must collapse dead-center 20x antipodal pauldron stretch cleanly");
+
+		// Locked top-row anchors must never move
+		for (int c = 0; c < kCols; ++c) {
+			const float anchorMove = (pos[vid(0, c)] - rest[vid(0, c)]).Length();
+			Require(anchorMove < 1e-6f, "Zero-mobility anchor vertices must never move during edge relaxation");
+		}
+		// Zero residual clipping inside the pauldron
+		for (std::size_t i = 0; i < pos.size(); ++i) {
+			if (mob[i] <= 0.0f) continue;
+			float sd = 0.0f;
+			Vec3  n{};
+			EvalCapsuleSignedDist(pos[i], pauld, sd, n);
+			Require(sd >= 0.20f, "Relaxed vertices must remain cleanly outside the pauldron collider");
+		}
+	}
+
+	void Test_Physics_HelmetShellDoesNotPushInteriorNodesOutward()
+	{
+		AnalyzedHairAsset asset;
+		asset.cacheKey = 404;
+		asset.regime = HairRegime::kLongRegion;
+
+		GuideChain c;
+		c.id = 0;
+		c.restNodes = {
+			{ 0.0f, -6.5f, 8.0f },
+			{ 0.0f, -6.8f, 1.0f },
+			{ 0.0f, -7.0f, -5.0f },
+			{ 0.0f, -7.2f, -12.0f }
+		};
+		for (std::size_t i = 0; i + 1 < c.restNodes.size(); ++i) {
+			c.segmentLengths.push_back((c.restNodes[i + 1] - c.restNodes[i]).Length());
+		}
+		c.nodeStiffness.assign(c.restNodes.size(), 0.7f);
+		c.nodeRadius.assign(c.restNodes.size(), 1.0f);
+		asset.chains.push_back(std::move(c));
+
+		ColliderSet col;
+		col.head = { true, { 0.0f, 2.5f, 5.0f }, { 6.5f, 7.0f, 6.0f } };
+		Transform headWorld{};
+
+		HairPhysicsInstance sim;
+		sim.Initialize(asset, col, headWorld);
+
+		// Oversized helmet shell (like a horned/brimmed helmet) whose interior encloses node 1 (z=1) & node 2 (z=-5)
+		HeadgearOverride hg;
+		hg.active = true;
+		hg.hasHelmetShell = true;
+		hg.helmetShell = { true, { 0.0f, 2.0f, 4.5f }, { 10.5f, 11.5f, 10.0f } };
+		hg.helmetRimMinZ = -6.0f;
+		hg.chainNodePins = { { 1.0f, 0.4f, 0.0f, 0.0f } };
+		hg.chainFittedRestNodes = { asset.chains[0].restNodes };
+		sim.SetHeadgearOverride(hg, col);
+
+		SolverConfig cfg;
+		for (int f = 0; f < 30; ++f) {
+			sim.Step(1.0f / 60.0f, headWorld, col, cfg);
+		}
+		const auto& nodes = sim.GetChainCurrentNodes(0);
+		// Node 1 & Node 2 started inside the oversized shell (y = -6.8, -7.0): must NOT be blasted outward to y < -9.5!
+		Require(nodes[1].y > -7.8f, "Helmet shell must not push interior/under-rim node 1 outward");
+		Require(nodes[2].y > -8.2f, "Helmet shell must not push interior/under-rim node 2 outward");
+	}
 }
 
 int RunPhysicsSolverTests()
@@ -1794,7 +1985,10 @@ int RunPhysicsSolverTests()
 		{ "Physics_CollarLiftOnlyForBackHairOverArmorCollars", Test_Physics_CollarLiftOnlyForBackHairOverArmorCollars },
 		{ "Physics_BackHairExtraMarginOnlyBehindAndSmooth", Test_Physics_BackHairExtraMarginOnlyBehindAndSmooth },
 		{ "Physics_TorsoBackMotionOnlyWhileTheBodyMoves", Test_Physics_TorsoBackMotionOnlyWhileTheBodyMoves },
-		{ "Physics_RestDrapeInBindFrameNoFrontFloatOrBackClip", Test_Physics_RestDrapeInBindFrameNoFrontFloatOrBackClip }
+		{ "Physics_RestDrapeInBindFrameNoFrontFloatOrBackClip", Test_Physics_RestDrapeInBindFrameNoFrontFloatOrBackClip },
+		{ "Physics_SmoothCapsuleProjectionNoCliffOrSideStep", Test_Physics_SmoothCapsuleProjectionNoCliffOrSideStep },
+		{ "Physics_CollisionEdgeRelaxationEliminatesShoulderRip", Test_Physics_CollisionEdgeRelaxationEliminatesShoulderRip },
+		{ "Physics_HelmetShellDoesNotPushInteriorNodesOutward", Test_Physics_HelmetShellDoesNotPushInteriorNodesOutward }
 	};
 
 	int failed = 0;

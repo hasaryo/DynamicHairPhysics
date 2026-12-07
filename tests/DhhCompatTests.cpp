@@ -554,6 +554,178 @@ namespace
 				PristineResolveAction::kStayUntrusted,
 			"Helmet removal without buffer change after prior DSH write must not recapture DSH's own frame");
 	}
+
+	// Builds a cylindrical+dome helmet mesh around a_origin with optional cutouts via a predicate
+	// a_keepQuad(azDegFrontZero, zMid) where azDegFrontZero = 0 at +Y (front), +/-90 at +/-X, +/-180 at -Y.
+	template <class Pred>
+	std::pair<TriangleBVH, Aabb> MakeHelmetWithCutouts(const Vec3& a_origin, float a_radius, Pred&& a_keepQuad)
+	{
+		constexpr int         kAz = 72;
+		constexpr int         kZ = 24;
+		constexpr float       kZMin = -2.0f;
+		constexpr float       kZMax = 11.0f;
+		constexpr float       kPi = 3.14159265358979323846f;
+		std::vector<Triangle> tris;
+		Aabb                  box;
+
+		auto pt = [&](int ia, int iz) -> Vec3 {
+			const float ang = static_cast<float>(ia) * (2.0f * kPi / static_cast<float>(kAz));
+			const float z = kZMin + (static_cast<float>(iz) / static_cast<float>(kZ)) * (kZMax - kZMin);
+			float       r = a_radius;
+			if (z > a_origin.z) {
+				const float dz = z - a_origin.z;
+				const float domeR = (std::max)(a_radius, kZMax - a_origin.z + 0.5f);
+				const float t = std::clamp(dz / domeR, 0.0f, 0.98f);
+				r = a_radius * std::sqrt((std::max)(0.04f, 1.0f - t * t));
+			}
+			return { a_origin.x + r * std::cos(ang), a_origin.y + r * std::sin(ang), z };
+		};
+
+		for (int iz = 0; iz < kZ; ++iz) {
+			const float zMid = kZMin + ((static_cast<float>(iz) + 0.5f) / static_cast<float>(kZ)) * (kZMax - kZMin);
+			for (int ia = 0; ia < kAz; ++ia) {
+				const float angMid = (static_cast<float>(ia) + 0.5f) * (360.0f / static_cast<float>(kAz));
+				// Convert math angle (90 deg = +Y front) to signed angle from +Y in [-180..+180]
+				float fromFront = angMid - 90.0f;
+				if (fromFront > 180.0f) fromFront -= 360.0f;
+				if (fromFront < -180.0f) fromFront += 360.0f;
+				if (!a_keepQuad(fromFront, zMid)) {
+					continue;
+				}
+				const Vec3 p00 = pt(ia, iz);
+				const Vec3 p10 = pt((ia + 1) % kAz, iz);
+				const Vec3 p11 = pt((ia + 1) % kAz, iz + 1);
+				const Vec3 p01 = pt(ia, iz + 1);
+				Triangle   t1{}, t2{};
+				if (MakeTriangle(p00, p10, p11, t1)) {
+					box.Expand(t1.bounds);
+					tris.push_back(t1);
+				}
+				if (MakeTriangle(p00, p11, p01, t2)) {
+					box.Expand(t2.bounds);
+					tris.push_back(t2);
+				}
+			}
+		}
+		TriangleBVH bvh;
+		bvh.Build(std::move(tris));
+		return { std::move(bvh), box };
+	}
+
+	void Test_Dhh_EnclosedEyeCutoutTuckedWhileOpenFaceUntouched()
+	{
+		const Vec3 origin{ 0.0f, 3.0f, 1.5f };
+
+		// 1. Iron-Helmet-like mesh: solid dome + noseguard (|az| < 12 deg) + cheekguards (z < 2.2) + eye holes (12 < |az| < 48, 2.2 <= z <= 5.5)
+		auto [ironBvh, ironAabb] = MakeHelmetWithCutouts(origin, 7.2f, [](float a_frontAz, float a_z) {
+			if (a_z >= 2.2f && a_z <= 5.5f && std::abs(a_frontAz) > 12.0f && std::abs(a_frontAz) < 48.0f) {
+				return false;  // open eye cutouts!
+			}
+			return true;
+		});
+		const RimProfile ironRim = BuildRimProfile(ironBvh, origin, ironAabb);
+		const CutoutGrid ironGrid = BuildCutoutGrid(ironBvh, origin, ironAabb);
+		Require(ironGrid.valid && ironGrid.cutoutCellCount > 0u, "Iron-style helmet eye holes must be detected as enclosed cutouts");
+
+		// Vert 0: crown sentinel pushed 3.0u by DHH
+		// Vert 1: bang vertex protruding outside right eye cutout (az=+30 deg from +Y, z=3.8, dist=9.0 > shell ~7.0)
+		// Vert 2: bang vertex protruding outside left eye cutout (az=-30 deg from +Y, z=3.8, dist=9.0)
+		// Vert 3: loose tip well below helmet rim (z=-10)
+		const std::vector<Vec3> rest{
+			{ 0.0f, 3.0f, 10.5f },
+			{ 4.3f, 3.0f + 7.45f, 3.8f },
+			{ -4.3f, 3.0f + 7.45f, 3.8f },
+			{ 0.0f, -6.5f, -10.0f }
+		};
+		std::vector<Vec3> fitted = rest;
+		fitted[0] = { 0.0f, 3.0f, 7.5f };  // DHH pushed sentinel by 3.0u
+
+		DhhSettings s;
+		const PinParams params = MakePinParams(s, origin, false, false);
+		PinResult       pins = ComputeHeadgearPins(ironBvh, ironRim, ironAabb, params, rest, fitted);
+		Require(pins.hasSentinel && pins.sentinelIndex == 0u, "Crown vertex must be detected as DHH sentinel");
+		Require(pins.pins[1] < 0.1f && pins.pins[2] < 0.1f, "Before refinement, eye-cutout leakers are unpinned");
+
+		const Vec3               sentinelBefore = fitted[0];
+		const FitRefinementStats ref = RefineHeadgearFit(
+			ironGrid, ironBvh, params, rest, {}, true, { 0.0f, 2.5f, 5.0f }, { 6.5f, 7.0f, 6.0f }, fitted, pins);
+		Require(ref.cutoutTuckedVerts == 2u, "Both eye-cutout leakers must be tucked inside the interpolated helmet shell");
+		Require((fitted[0] - sentinelBefore).Length() == 0.0f, "DHH sentinel must remain bit-exact untouched");
+		Require(pins.pins[1] >= 0.999f && pins.pins[2] >= 0.999f, "Tucked eye-cutout vertices must be pinned so physics keeps them inside");
+		Require((fitted[1] - origin).Length() < 7.0f, "Right eye-cutout hair must be pulled behind the helmet shell");
+		Require((fitted[2] - origin).Length() < 7.0f, "Left eye-cutout hair must be pulled behind the helmet shell");
+		Require((fitted[3] - rest[3]).Length() < 1e-5f, "Loose hair well below rim must stay untouched");
+
+		// 2. Open-face cap mesh: wide 140 deg open front below z=6.2 (no noseguard, no cheekguard below face)
+		auto [capBvh, capAabb] = MakeHelmetWithCutouts(origin, 7.2f, [](float a_frontAz, float a_z) {
+			if (a_z < 6.2f && std::abs(a_frontAz) < 70.0f) {
+				return false;  // wide open face
+			}
+			return true;
+		});
+		const RimProfile capRim = BuildRimProfile(capBvh, origin, capAabb);
+		const CutoutGrid capGrid = BuildCutoutGrid(capBvh, origin, capAabb);
+		std::vector<Vec3> capFitted = rest;
+		capFitted[0] = { 0.0f, 3.0f, 7.5f };
+		PinResult capPins = ComputeHeadgearPins(capBvh, capRim, capAabb, params, rest, capFitted);
+		const FitRefinementStats capRef = RefineHeadgearFit(
+			capGrid, capBvh, params, rest, {}, true, { 0.0f, 2.5f, 5.0f }, { 6.5f, 7.0f, 6.0f }, capFitted, capPins);
+		Require(capRef.cutoutTuckedVerts == 0u, "Wide open-face cap must NOT tuck front-face bangs");
+		Require((capFitted[1] - rest[1]).Length() < 1e-5f && (capFitted[2] - rest[2]).Length() < 1e-5f,
+			"Front bangs under an open-face cap must remain untouched");
+	}
+
+	void Test_Dhh_GeodesicFitRefinementEliminatesBoundarySpikesWithoutMovingSentinel()
+	{
+		const Vec3 origin{ 0.0f, 3.0f, 1.5f };
+		// Build a 10-vertex hair strip hanging downward near a helmet strap/rim cliff:
+		// vert 0: deep crown sentinel pushed 5.5u inward
+		// vert 1..9: vertical strip at (x=9.0, y=3.0, z=0.0..-9.0), where DHH smashed vert 1 inward by 4.0u
+		// (like BB Gray Wolf Cap's dangling strap!) while vert 2..9 were completely untouched -> 16x spike!
+		std::vector<Vec3> rest;
+		rest.push_back({ 0.0f, 3.0f, 12.0f }); // 0: sentinel
+		for (int i = 0; i < 9; ++i) {
+			rest.push_back({ 9.0f, 3.0f, 0.0f - static_cast<float>(i) * 1.0f });
+		}
+		std::vector<MeshEdgeRef> edges;
+		for (std::uint32_t i = 1; i + 1 < rest.size(); ++i) {
+			edges.push_back({ i, i + 1, (rest[i + 1] - rest[i]).Length() });
+		}
+
+		std::vector<Vec3> fitted = rest;
+		fitted[0] = { 0.0f, 3.0f, 6.5f };      // 5.5u inward sentinel
+		fitted[1] = { 5.0f, 3.0f, 0.0f };      // 4.0u inward sharp cliff next to untouched vert 2 (9.0, 3.0, -1.0)!
+
+		const float beforeEdge12 = (fitted[2] - fitted[1]).Length();
+		Require(beforeEdge12 > 4.0f, "Test setup must have a >4x boundary spike before geodesic refinement");
+
+		DhhSettings  s;
+		PinParams    params = MakePinParams(s, origin, false, false);
+		TriangleBVH  emptyBvh;
+		RimProfile   emptyRim;
+		CutoutGrid   emptyGrid;
+		Aabb         dummyBox{ { -10.0f, -10.0f, -4.0f }, { 10.0f, 10.0f, 12.0f } };
+		PinResult    pins = ComputeHeadgearPins(emptyBvh, emptyRim, dummyBox, params, rest, fitted);
+		Require(pins.hasSentinel && pins.sentinelIndex == 0u, "Crown vertex must be sentinel");
+
+		const Vec3               sentinelBefore = fitted[0];
+		const FitRefinementStats ref = RefineHeadgearFit(
+			emptyGrid, emptyBvh, params, rest, edges, false, {}, {}, fitted, pins);
+		Require(ref.smoothedVerts > 0u, "Geodesic smoothing must feather adjacent vertices across a sharp DHH cliff");
+		Require((fitted[0] - sentinelBefore).Length() == 0.0f, "Sentinel vertex must never move during geodesic refinement");
+
+		// Verify every edge along the strip is smoothly feathered (<= 1.35x) and NO vertex moved outward!
+		for (const auto& e : edges) {
+			const float len = (fitted[e.v] - fitted[e.u]).Length();
+			Require(len <= e.restLen * 1.35f, "Geodesic refinement must cap edge stretch smoothly across DHH boundary cliffs");
+		}
+		for (std::size_t i = 0; i < rest.size(); ++i) {
+			const Vec3  ro{ origin.x, origin.y, (std::min)(origin.z, rest[i].z) };
+			const float rRest = (rest[i] - ro).Length();
+			const float rFit = (fitted[i] - ro).Length();
+			Require(rFit <= rRest + 1e-4f, "Geodesic refinement must strictly move inward (never outward through helmet)");
+		}
+	}
 }
 
 int RunDhhCompatTests()
@@ -577,7 +749,9 @@ int RunDhhCompatTests()
 		{ "Dhh_HoodModeTrimAndFalloff", Test_Dhh_HoodModeTrimAndFalloff },
 		{ "Dhh_HashAndDelta", Test_Dhh_HashAndDelta },
 		{ "Dhh_SettleTracker", Test_Dhh_SettleTracker },
-		{ "Dhh_InwardDeformationAndPristineResolve", Test_Dhh_InwardDeformationAndPristineResolve }
+		{ "Dhh_InwardDeformationAndPristineResolve", Test_Dhh_InwardDeformationAndPristineResolve },
+		{ "Dhh_EnclosedEyeCutoutTuckedWhileOpenFaceUntouched", Test_Dhh_EnclosedEyeCutoutTuckedWhileOpenFaceUntouched },
+		{ "Dhh_GeodesicFitRefinementEliminatesBoundarySpikesWithoutMovingSentinel", Test_Dhh_GeodesicFitRefinementEliminatesBoundarySpikesWithoutMovingSentinel }
 	};
 
 	int failed = 0;

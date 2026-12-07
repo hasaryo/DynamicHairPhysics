@@ -655,6 +655,394 @@ namespace DynamicSmpHair::DhhCompat::Core
 		return profile;
 	}
 
+	CutoutGrid BuildCutoutGrid(const TriangleBVH& a_helmet, const Vec3& a_origin, const Aabb& a_helmetAabb)
+	{
+		CutoutGrid grid;
+		if (a_helmet.Empty() || !a_helmetAabb.IsValid()) {
+			return grid;
+		}
+
+		constexpr float kTwoPi = 6.28318530717958647692f;
+		constexpr float kDegPerBin = 360.0f / static_cast<float>(CutoutGrid::kAzBins);
+
+		grid.origin = a_origin;
+		grid.zMin = (std::min)(a_helmetAabb.min.z, a_origin.z - 0.5f);
+		grid.zLoSpan = (std::max)(0.5f, a_origin.z - grid.zMin);
+		grid.cutoutT.fill(0.0f);
+
+		std::array<float, CutoutGrid::kRows * CutoutGrid::kAzBins> hitT{};
+		hitT.fill(0.0f);
+
+		auto idx = [](std::size_t a_r, std::size_t a_a) noexcept -> std::size_t {
+			return a_r * CutoutGrid::kAzBins + a_a;
+		};
+
+		for (std::size_t ir = 0; ir < CutoutGrid::kRows; ++ir) {
+			for (std::size_t ia = 0; ia < CutoutGrid::kAzBins; ++ia) {
+				const float ang = (static_cast<float>(ia) + 0.5f) * (kTwoPi / static_cast<float>(CutoutGrid::kAzBins));
+				const float ca = std::cos(ang);
+				const float sa = std::sin(ang);
+				Vec3        ro{};
+				Vec3        dir{};
+				if (ir < CutoutGrid::kLoRows) {
+					const float z = grid.zMin + ((static_cast<float>(ir) + 0.5f) / static_cast<float>(CutoutGrid::kLoRows)) * grid.zLoSpan;
+					ro = { a_origin.x, a_origin.y, z };
+					dir = { ca, sa, 0.0f };
+				} else {
+					const float elev = ((static_cast<float>(ir - CutoutGrid::kLoRows) + 0.5f) / static_cast<float>(CutoutGrid::kHiRows)) * grid.maxElevRad;
+					const float ce = std::cos(elev);
+					const float se = std::sin(elev);
+					ro = a_origin;
+					dir = { ca * ce, sa * ce, se };
+				}
+				float t = 0.0f;
+				if (a_helmet.IntersectClosest(ro, dir, kMinHitDist, 40.0f, t)) {
+					hitT[idx(ir, ia)] = t;
+				}
+			}
+		}
+
+		for (std::size_t ir = 0; ir < CutoutGrid::kRows; ++ir) {
+			for (std::size_t ia = 0; ia < CutoutGrid::kAzBins; ++ia) {
+				if (hitT[idx(ir, ia)] > 0.0f) {
+					continue;
+				}
+				float       aboveT = 0.0f;
+				std::size_t aboveRow = CutoutGrid::kRows;
+				for (std::size_t jr = ir + 1; jr < CutoutGrid::kRows; ++jr) {
+					if (hitT[idx(jr, ia)] > 0.0f) {
+						aboveT = hitT[idx(jr, ia)];
+						aboveRow = jr;
+						break;
+					}
+				}
+				if (aboveT <= 0.0f) {
+					continue;
+				}
+
+				float       belowT = 0.0f;
+				std::size_t belowRow = CutoutGrid::kRows;
+				for (std::size_t jr = ir; jr-- > 0;) {
+					if (hitT[idx(jr, ia)] > 0.0f) {
+						belowT = hitT[idx(jr, ia)];
+						belowRow = jr;
+						break;
+					}
+				}
+
+				float       leftT = 0.0f;
+				std::size_t leftSteps = 999;
+				for (std::size_t st = 1; st <= 15; ++st) {
+					const std::size_t ja = (ia + CutoutGrid::kAzBins - st) % CutoutGrid::kAzBins;
+					if (hitT[idx(ir, ja)] > 0.0f) {
+						leftT = hitT[idx(ir, ja)];
+						leftSteps = st;
+						break;
+					}
+				}
+
+				float       rightT = 0.0f;
+				std::size_t rightSteps = 999;
+				for (std::size_t st = 1; st <= 15; ++st) {
+					const std::size_t ja = (ia + st) % CutoutGrid::kAzBins;
+					if (hitT[idx(ir, ja)] > 0.0f) {
+						rightT = hitT[idx(ir, ja)];
+						rightSteps = st;
+						break;
+					}
+				}
+
+				const float       angSpanDeg = static_cast<float>(leftSteps + rightSteps) * kDegPerBin;
+				const std::size_t aboveGap = aboveRow - ir;
+				const std::size_t rowGap = (belowT > 0.0f) ? (aboveRow - belowRow) : 999u;
+
+				// Criterion A: narrow horizontally-enclosed opening under the dome (eye cutouts beside a noseguard, dome pinholes).
+				// Below origin.z, require solid metal below or a close brow so open lower-face/chin openings stay natural.
+				const bool narrowVerticalOk = (ir >= CutoutGrid::kLoRows)
+				                                  ? (aboveGap <= 6u || belowT > 0.0f)
+				                                  : (belowT > 0.0f || aboveGap <= 4u);
+				const bool enclosedNarrow = (leftT > 0.0f && rightT > 0.0f && angSpanDeg <= 65.0f && narrowVerticalOk);
+
+				// Criterion B: tight vertical visor slit (solid brow above and solid multi-cell cheek/faceguard below
+				// within 8 rows, with a nearby lateral wall so dangling hat straps don't qualify).
+				const bool solidBelow =
+					(belowT > 0.0f) &&
+					((belowRow > 0u && hitT[idx(belowRow - 1u, ia)] > 0.0f) ||
+					 (hitT[idx(belowRow, (ia + CutoutGrid::kAzBins - 1u) % CutoutGrid::kAzBins)] > 0.0f &&
+					  hitT[idx(belowRow, (ia + 1u) % CutoutGrid::kAzBins)] > 0.0f));
+				const bool enclosedSlit =
+					solidBelow && (rowGap <= 8u) &&
+					(static_cast<float>((std::min)(leftSteps, rightSteps)) * kDegPerBin <= 40.0f);
+
+				if (!enclosedNarrow && !enclosedSlit) {
+					continue;
+				}
+
+				float bestT = (std::numeric_limits<float>::max)();
+				if (belowT > 0.0f) {
+					const float f = static_cast<float>(ir - belowRow) / static_cast<float>((std::max<std::size_t>)(1u, aboveRow - belowRow));
+					bestT = (std::min)(bestT, belowT * (1.0f - f) + aboveT * f);
+				}
+				if (leftT > 0.0f && rightT > 0.0f) {
+					const float f = static_cast<float>(leftSteps) / static_cast<float>((std::max<std::size_t>)(1u, leftSteps + rightSteps));
+					bestT = (std::min)(bestT, leftT * (1.0f - f) + rightT * f);
+				}
+				if (bestT > 1e6f) {
+					bestT = aboveT;
+				}
+				if (bestT > kMinHitDist) {
+					grid.cutoutT[idx(ir, ia)] = bestT;
+					++grid.cutoutCellCount;
+				}
+			}
+		}
+
+		grid.valid = (grid.cutoutCellCount > 0u);
+		return grid;
+	}
+
+	bool SampleCutoutT(const CutoutGrid& a_grid, const Vec3& a_headPos, float& a_outShellT) noexcept
+	{
+		if (!a_grid.valid || !a_headPos.IsFinite()) {
+			return false;
+		}
+		constexpr float kTwoPi = 6.28318530717958647692f;
+		const float     dx = a_headPos.x - a_grid.origin.x;
+		const float     dy = a_headPos.y - a_grid.origin.y;
+		float           ang = std::atan2(dy, dx);
+		if (ang < 0.0f) {
+			ang += kTwoPi;
+		}
+		const std::size_t ia = (std::min)(
+			static_cast<std::size_t>(ang * (static_cast<float>(CutoutGrid::kAzBins) / kTwoPi)),
+			CutoutGrid::kAzBins - 1u);
+
+		std::size_t ir = 0;
+		if (a_headPos.z < a_grid.origin.z) {
+			if (a_headPos.z < a_grid.zMin) {
+				return false;
+			}
+			const float frac = (a_headPos.z - a_grid.zMin) / a_grid.zLoSpan;
+			ir = (std::min)(
+				static_cast<std::size_t>(std::clamp(frac, 0.0f, 0.9999f) * static_cast<float>(CutoutGrid::kLoRows)),
+				CutoutGrid::kLoRows - 1u);
+		} else {
+			const float h = std::hypot(dx, dy);
+			const float elev = std::atan2(a_headPos.z - a_grid.origin.z, (std::max)(h, 1e-4f));
+			if (elev >= a_grid.maxElevRad) {
+				return false;
+			}
+			const float frac = elev / a_grid.maxElevRad;
+			ir = CutoutGrid::kLoRows + (std::min)(
+				                           static_cast<std::size_t>(std::clamp(frac, 0.0f, 0.9999f) * static_cast<float>(CutoutGrid::kHiRows)),
+				                           CutoutGrid::kHiRows - 1u);
+		}
+
+		const float t = a_grid.cutoutT[ir * CutoutGrid::kAzBins + ia];
+		if (t <= 0.0f) {
+			return false;
+		}
+		a_outShellT = t;
+		return true;
+	}
+
+	namespace
+	{
+		float EvalHeadEllipsoidSD(const Vec3& a_p, const Vec3& a_center, const Vec3& a_radii) noexcept
+		{
+			const float rx = (std::max)(a_radii.x, 1e-3f);
+			const float ry = (std::max)(a_radii.y, 1e-3f);
+			const float rz = (std::max)(a_radii.z, 1e-3f);
+			const float dx = (a_p.x - a_center.x) / rx;
+			const float dy = (a_p.y - a_center.y) / ry;
+			const float dz = (a_p.z - a_center.z) / rz;
+			const float k0 = std::sqrt(dx * dx + dy * dy + dz * dz);
+			if (k0 < 1e-6f) {
+				return -(std::min)({ rx, ry, rz });
+			}
+			const float gx = dx / rx;
+			const float gy = dy / ry;
+			const float gz = dz / rz;
+			const float k1 = std::sqrt(gx * gx + gy * gy + gz * gz);
+			return k0 * (k0 - 1.0f) / (std::max)(k1, 1e-6f);
+		}
+	}
+
+	FitRefinementStats RefineHeadgearFit(
+		const CutoutGrid&               a_cutouts,
+		const TriangleBVH&              a_helmet,
+		const PinParams&                a_params,
+		const std::vector<Vec3>&        a_restHead,
+		const std::vector<MeshEdgeRef>& a_edges,
+		bool                            a_hasHeadEllipsoid,
+		const Vec3&                     a_headCenter,
+		const Vec3&                     a_headRadii,
+		std::vector<Vec3>&              a_ioFittedHead,
+		PinResult&                      a_ioPins)
+	{
+		FitRefinementStats stats;
+		const std::size_t  n = a_ioFittedHead.size();
+		if (n == 0 || a_params.hoodMode || a_ioPins.pins.size() != n) {
+			return stats;
+		}
+
+		const bool restKnown = (a_restHead.size() == n);
+
+		// Determine DHH's maximum push so its sentinel (and any near-tie candidates) remain strictly immutable.
+		std::vector<float> origDisp(n, 0.0f);
+		float              maxDisp = 0.0f;
+		if (restKnown) {
+			for (std::size_t i = 0; i < n; ++i) {
+				if (a_restHead[i].IsFinite() && a_ioFittedHead[i].IsFinite()) {
+					const float d = (a_ioFittedHead[i] - a_restHead[i]).Length();
+					origDisp[i] = d;
+					maxDisp = (std::max)(maxDisp, d);
+				}
+			}
+		}
+
+		auto isImmutable = [&](std::size_t a_i) noexcept -> bool {
+			if (a_ioPins.hasSentinel && a_i == static_cast<std::size_t>(a_ioPins.sentinelIndex)) {
+				return true;
+			}
+			if (restKnown && maxDisp > kDhhPlacedEpsilon && origDisp[a_i] >= maxDisp - 0.15f) {
+				return true;
+			}
+			return false;
+		};
+
+		std::vector<float> restR(n, 0.0f);
+		std::vector<Vec3>  rayDir(n, Vec3{ 0.0f, 1.0f, 0.0f });
+		std::vector<float> origPushIn(n, 0.0f);
+		std::vector<float> pushIn(n, 0.0f);
+
+		for (std::size_t i = 0; i < n; ++i) {
+			const Vec3& rPos = restKnown ? a_restHead[i] : a_ioFittedHead[i];
+			const Vec3& fPos = a_ioFittedHead[i];
+			if (!rPos.IsFinite() || !fPos.IsFinite()) {
+				continue;
+			}
+			const Vec3  ro{ a_params.origin.x, a_params.origin.y, (std::min)(a_params.origin.z, rPos.z) };
+			const Vec3  rv = rPos - ro;
+			const float rr = rv.Length();
+			restR[i] = rr;
+			if (rr > 1e-4f) {
+				rayDir[i] = rv * (1.0f / rr);
+			}
+			const float fr = (fPos - ro).Length();
+			origPushIn[i] = (std::max)(0.0f, rr - fr);
+			pushIn[i] = origPushIn[i];
+		}
+
+		// 1. Enclosed cutout / eye-slit / pinhole containment.
+		//    When rest is unknown, only tuck vertices whose ray misses the helmet (guaranteed never to be DHH's sentinel).
+		if (a_cutouts.valid) {
+			for (std::size_t i = 0; i < n; ++i) {
+				if (isImmutable(i) || restR[i] < kMinRayDist) {
+					continue;
+				}
+				const Vec3& refPos = restKnown ? a_restHead[i] : a_ioFittedHead[i];
+				if (!restKnown && !a_helmet.Empty() &&
+				    HitsHelmetWithin(a_helmet, a_params.origin, a_ioFittedHead[i], a_params.activeMargin + a_params.surfaceSlack)) {
+					continue;
+				}
+				float shellT = 0.0f;
+				if (!SampleCutoutT(a_cutouts, refPos, shellT)) {
+					continue;
+				}
+				const float targetR = (std::max)(kMinRadius, shellT - a_params.activeMargin);
+				const float needIn = restR[i] - targetR;
+				if (needIn > pushIn[i] + 1e-3f) {
+					pushIn[i] = needIn;
+					a_ioPins.pins[i] = 1.0f;
+					++stats.cutoutTuckedVerts;
+				}
+			}
+		}
+
+		// 2. Geodesic inward-only 1-Lipschitz smoothing along mesh edges (requires known pristine rest pose).
+		//    Monotonically inward: never moves any vertex outward through helmet metal and never moves DHH's sentinel.
+		if (restKnown && !a_edges.empty() && maxDisp > kDhhPlacedEpsilon) {
+			std::vector<float> maxPushAllow(n, 0.0f);
+			for (std::size_t i = 0; i < n; ++i) {
+				if (isImmutable(i) || restR[i] < kMinRayDist) {
+					maxPushAllow[i] = pushIn[i];
+					continue;
+				}
+				float avail = (std::max)(0.0f, restR[i] - kMinRadius);
+				if (a_hasHeadEllipsoid) {
+					const float sdRest = EvalHeadEllipsoidSD(a_restHead[i], a_headCenter, a_headRadii);
+					avail = (std::max)(0.0f, sdRest - 0.08f);
+					// Inside the upper helmet dome, allow tight helmets (e.g. Blades Helmet) to flatten crest edges cleanly
+					if (a_restHead[i].z > a_params.origin.z + 4.8f) {
+						avail = (std::max)(avail, (std::max)(0.0f, restR[i] - 3.5f));
+					}
+				}
+				maxPushAllow[i] = (std::max)(pushIn[i], avail);
+			}
+
+			constexpr float kMaxSlope = 0.70f;
+			constexpr int   kPasses = 10;
+			for (int pass = 0; pass < kPasses; ++pass) {
+				bool changed = false;
+				for (const auto& e : a_edges) {
+					if (e.u >= n || e.v >= n || e.restLen < 0.02f) {
+						continue;
+					}
+					const float lim = kMaxSlope * e.restLen;
+					const float pu = pushIn[e.u];
+					const float pv = pushIn[e.v];
+					if (pu - pv > lim) {
+						const float cand = (std::min)(pu - lim, maxPushAllow[e.v]);
+						if (cand > pv + 1e-4f) {
+							pushIn[e.v] = cand;
+							changed = true;
+						}
+					} else if (pv - pu > lim) {
+						const float cand = (std::min)(pv - lim, maxPushAllow[e.u]);
+						if (cand > pu + 1e-4f) {
+							pushIn[e.u] = cand;
+							changed = true;
+						}
+					}
+				}
+				if (!changed) {
+					break;
+				}
+			}
+		}
+
+		// Reconstruct only refined non-immutable vertices; leave every other vertex bit-identical to DHH's write.
+		for (std::size_t i = 0; i < n; ++i) {
+			if (isImmutable(i)) {
+				continue;
+			}
+			const float added = pushIn[i] - origPushIn[i];
+			if (added > 1e-4f) {
+				const Vec3& rPos = restKnown ? a_restHead[i] : a_ioFittedHead[i];
+				const Vec3  ro{ a_params.origin.x, a_params.origin.y, (std::min)(a_params.origin.z, rPos.z) };
+				const float newR = (std::max)(1.5f, restR[i] - pushIn[i]);
+				a_ioFittedHead[i] = ro + rayDir[i] * newR;
+				if (a_ioPins.pins[i] < 0.999f) {
+					// Hold smoothed vertices near/above the rim gently; lower strands still simulate around the smooth rest
+					if (rPos.z > a_ioPins.rimMinZ - 2.5f) {
+						const float pAdd = SmoothStep01(added / kFullPinDisplacement) * 0.75f;
+						a_ioPins.pins[i] = (std::max)(a_ioPins.pins[i], pAdd);
+					}
+					++stats.smoothedVerts;
+				}
+			}
+		}
+
+		a_ioPins.fullyPinnedVerts = 0;
+		for (const float p : a_ioPins.pins) {
+			if (p >= 0.999f) {
+				++a_ioPins.fullyPinnedVerts;
+			}
+		}
+		return stats;
+	}
+
 	Vec3 SkullOriginFromHeadAabb(const Aabb& a_headAabb) noexcept
 	{
 		return {

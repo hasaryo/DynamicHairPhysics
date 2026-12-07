@@ -74,6 +74,7 @@ namespace DynamicSmpHair::DhhCompat
 		Math::Vec3        origin{};
 		bool              originFromHead{ false };
 		Core::RimProfile  rim;
+		Core::CutoutGrid  cutouts;
 		std::size_t       triangleCount{ 0 };
 	};
 

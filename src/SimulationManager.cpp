@@ -399,6 +399,8 @@ namespace DynamicSmpHair
 			std::uint32_t verts{ 0 };
 			std::uint32_t pinned{ 0 };
 			std::uint32_t dhhPlaced{ 0 };
+			std::uint32_t cutoutTucked{ 0 };
+			std::uint32_t smoothed{ 0 };
 			bool          allTrusted{ true };
 			bool          needYield{ false };
 		};
@@ -486,6 +488,7 @@ namespace DynamicSmpHair
 
 			std::scoped_lock lock(g_companionMutex);
 			auto&            c = g_companion;
+			const bool isNewHairCapture = (a_reason && std::string_view(a_reason) == "NewHairUnderDhhFit");
 			if (!c.yielding) {
 				c.yielding = true;
 				c.yieldFirstStart = now;
@@ -494,6 +497,10 @@ namespace DynamicSmpHair
 				c.minWait = a_minWait;
 				c.waitForFit = a_waitForFit;
 			} else {
+				if (isNewHairCapture) {
+					// A brand-new hair appeared (e.g. RaceMenu switch): give DHH a full fresh settle window.
+					c.yieldFirstStart = now;
+				}
 				c.minWait = (std::max)(c.minWait, a_minWait);
 				c.waitForFit = (std::max)(c.waitForFit, a_waitForFit);
 			}
@@ -510,19 +517,43 @@ namespace DynamicSmpHair
 			}
 		}
 
-		Physics::EllipsoidCollider MakeHelmetShell(const DhhCompat::Core::Aabb& a_aabb)
+		Physics::EllipsoidCollider MakeHelmetShell(
+			const DhhCompat::FitContext&      a_fit,
+			const Physics::EllipsoidCollider& a_head)
 		{
 			Physics::EllipsoidCollider shell;
-			if (!a_aabb.IsValid()) {
+			if (!a_fit.helmetAabb.IsValid()) {
 				return shell;
 			}
+			const auto& aabb = a_fit.helmetAabb;
 			shell.valid = true;
-			shell.center = a_aabb.Centroid();
-			shell.radii = {
-				(std::max)((a_aabb.max.x - a_aabb.min.x) * 0.5f, 1.0f),
-				(std::max)((a_aabb.max.y - a_aabb.min.y) * 0.5f, 1.0f),
-				(std::max)((a_aabb.max.z - a_aabb.min.z) * 0.5f, 1.0f)
-			};
+			shell.center = a_head.valid ? a_head.center : aabb.Centroid();
+			float rx = (std::max)((aabb.max.x - aabb.min.x) * 0.5f, 1.0f);
+			float ry = (std::max)((aabb.max.y - aabb.min.y) * 0.5f, 1.0f);
+			float rz = (std::max)((aabb.max.z - aabb.min.z) * 0.5f, 1.0f);
+			// Prevent decorative horns, crests, tall brims, and neck flares from inflating the shell ellipsoid
+			// into a giant forcefield around the shoulders and face.
+			if (a_fit.rim.valid) {
+				std::vector<float> rimRadii;
+				rimRadii.reserve(DhhCompat::Core::RimProfile::kBins);
+				for (std::size_t b = 0; b < DhhCompat::Core::RimProfile::kBins; ++b) {
+					if (a_fit.rim.hasRim[b] && a_fit.rim.rimT[b] > 1.5f) {
+						rimRadii.push_back(a_fit.rim.rimT[b]);
+					}
+				}
+				if (!rimRadii.empty()) {
+					std::nth_element(rimRadii.begin(), rimRadii.begin() + rimRadii.size() / 2, rimRadii.end());
+					const float medR = rimRadii[rimRadii.size() / 2] + 0.6f;
+					rx = (std::min)(rx, medR);
+					ry = (std::min)(ry, medR + 0.6f);
+				}
+			}
+			if (a_head.valid) {
+				rx = (std::min)(rx, a_head.radii.x + 2.2f);
+				ry = (std::min)(ry, a_head.radii.y + 2.4f);
+				rz = (std::min)(rz, a_head.radii.z + 2.5f);
+			}
+			shell.radii = { rx, ry, rz };
 			return shell;
 		}
 
@@ -540,7 +571,7 @@ namespace DynamicSmpHair
 			auto              params = DhhCompat::Core::MakePinParams(settings, a_fit.origin, a_fit.hoodMode, false);
 			params.surfaceSlack = kEscalationSlack[(std::min)(static_cast<std::size_t>(a_escalation), kEscalationSlack.size() - 1)];
 			const bool                     pinAll = a_escalation >= kMaxPinEscalation;
-			const auto                     shell = MakeHelmetShell(a_fit.helmetAabb);
+			const auto                     shell = MakeHelmetShell(a_fit, a_restColliders.head);
 			const std::vector<Math::Vec3>  noRest;
 
 			auto fitShape = [&](RE::BSDynamicTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset, Physics::HairPhysicsInstance* a_solver) {
@@ -555,18 +586,53 @@ namespace DynamicSmpHair
 					stats.needYield = true;
 					return false;
 				}
+				const auto rawFittedSkin = sd.fittedSkin;
+				const auto rawFittedHead = sd.fittedHead;
+				const auto& pristineRef = sd.pristineTrusted ? sd.pristineHead : noRest;
+
 				auto pins = DhhCompat::Core::ComputeHeadgearPins(
 					a_fit.helmet,
 					a_fit.rim,
 					a_fit.helmetAabb,
 					params,
-					sd.pristineTrusted ? sd.pristineHead : noRest,
+					pristineRef,
 					sd.fittedHead);
+
+				if (!a_fit.hoodMode) {
+					std::vector<DhhCompat::Core::MeshEdgeRef> edgeRefs;
+					if (sd.pristineTrusted && !a_asset.meshEdges.empty()) {
+						edgeRefs.reserve(a_asset.meshEdges.size());
+						for (const auto& e : a_asset.meshEdges) {
+							edgeRefs.push_back({ e.u, e.v, e.restLen });
+						}
+					}
+					const auto refStats = DhhCompat::Core::RefineHeadgearFit(
+						a_fit.cutouts,
+						a_fit.helmet,
+						params,
+						pristineRef,
+						edgeRefs,
+						a_restColliders.head.valid,
+						a_restColliders.head.center,
+						a_restColliders.head.radii,
+						sd.fittedHead,
+						pins);
+					stats.cutoutTucked += refStats.cutoutTuckedVerts;
+					stats.smoothed += refStats.smoothedVerts;
+
+					// Convert ONLY refined vertices back to skin space so DHH's sentinel & untouched verts stay bit-exact.
+					for (std::uint32_t v = 0; v < sd.vertexCount; ++v) {
+						if ((sd.fittedHead[v] - rawFittedHead[v]).LengthSq() > 1e-10f) {
+							sd.fittedSkin[v] = sd.headToSkin.ApplyPoint(sd.fittedHead[v]);
+						}
+					}
+				}
+
 				if (pinAll) {
 					std::fill(pins.pins.begin(), pins.pins.end(), 1.0f);
 					pins.fullyPinnedVerts = sd.vertexCount;
 				}
-				if (!MeshUpdater::SetInteropOverride(a_actorID, a_shape, sd.fittedHead, sd.fittedSkin, pins.pins, a_fit.hoodMode)) {
+				if (!MeshUpdater::SetInteropOverride(a_actorID, a_shape, sd.fittedHead, sd.fittedSkin, pins.pins, a_fit.hoodMode, &rawFittedSkin)) {
 					return false;
 				}
 				if (a_solver) {
@@ -845,11 +911,23 @@ namespace DynamicSmpHair
 			}
 
 			// 4. Waiting for DHH: take the hair back once its writes have settled.
+			//    While paused in menus (e.g. RaceMenu / SMF), freeze the yield timers so wall-clock menu time
+			//    never trips the hard cap before DHH has a chance to run its post-menu fit.
+			auto* ui = RE::UI::GetSingleton();
+			const bool inPauseMenu =
+				(ui && (ui->GameIsPaused() || ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME))) ||
+				g_raceSexMenuOpen.load(std::memory_order_acquire);
+
 			bool ready = false;
 			bool yieldingNow = false;
 			{
 				std::scoped_lock lock(g_companionMutex);
 				yieldingNow = g_companion.yielding;
+				if (yieldingNow && inPauseMenu) {
+					g_companion.yieldFirstStart = now;
+					g_companion.settle.Begin(now);
+					yieldingNow = false;
+				}
 			}
 			if (yieldingNow) {
 				const std::uint64_t hash = MeshUpdater::HashActorShapes(playerID);
@@ -1226,7 +1304,7 @@ namespace DynamicSmpHair
 							d.dhhPlacedVerts = stats.dhhPlaced;
 							d.pinEscalation = escalation;
 							logs::info(
-								"[DhhCompanion] Following DHH fit of '{}' ({}, {} helmet tris, origin {}): {} shape(s), {}/{} verts held, {} placed by DHH, rest pose {}{}",
+								"[DhhCompanion] Following DHH fit of '{}' ({}, {} helmet tris, origin {}): {} shape(s), {}/{} verts held, {} placed by DHH, {} cutout-tucked, {} smoothed, rest pose {}{}",
 								d.headgear,
 								dhhFit.hoodMode ? "Hood Mode" : "Open Helmet",
 								dhhFit.triangleCount,
@@ -1235,6 +1313,8 @@ namespace DynamicSmpHair
 								stats.pinned,
 								stats.verts,
 								stats.dhhPlaced,
+								stats.cutoutTucked,
+								stats.smoothed,
 								stats.allTrusted ? "confirmed" : "unconfirmed (contact-only pins)",
 								escalation > 0 ? std::format(", hold level {}", escalation) : std::string{});
 						}
@@ -2101,6 +2181,14 @@ namespace DynamicSmpHair
 				}
 			} else {
 				g_raceSexMenuOpen.store(false, std::memory_order_release);
+				{
+					const double     now = NowSeconds();
+					std::scoped_lock lock(g_companionMutex);
+					if (g_companion.yielding) {
+						g_companion.yieldFirstStart = now;
+						g_companion.settle.Begin(now);
+					}
+				}
 				if (auto* taskInterface = SKSE::GetTaskInterface()) {
 					taskInterface->AddTask([]() {
 						if (HeadgearInterop::GetDhhStatus() == HeadgearInterop::DhhStatus::kInteropActive) {

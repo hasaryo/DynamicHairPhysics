@@ -86,6 +86,13 @@ namespace DynamicSmpHair::Analysis
 		float                        skullStandOff{ 0.0f };
 	};
 
+	struct MeshEdge
+	{
+		std::uint32_t u{ 0 };
+		std::uint32_t v{ 0 };
+		float         restLen{ 0.0f };
+	};
+
 	struct AnalyzedHairAsset
 	{
 		std::uint64_t              cacheKey{ 0 };
@@ -107,6 +114,7 @@ namespace DynamicSmpHair::Analysis
 		std::vector<VertexBinding> bindings;
 		std::vector<std::uint32_t> activeVertexIndices;
 		std::vector<Math::Vec3>    referenceHeadVerts;
+		std::vector<MeshEdge>      meshEdges;
 	};
 
 	[[nodiscard]] const char* RegimeToString(HairRegime a_regime) noexcept;

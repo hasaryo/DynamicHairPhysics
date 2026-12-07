@@ -927,8 +927,11 @@ namespace DynamicSmpHair::DhhCompat
 			ctx.origin = helmetAabb.Centroid();
 		}
 
-		if (!ctx.hoodMode && (s.rimFeatherHeight > 0.0f || s.rimSlopeFactor > 0.0f)) {
-			ctx.rim = Core::BuildRimProfile(ctx.helmet, ctx.origin, ctx.helmetAabb);
+		if (!ctx.hoodMode) {
+			if (s.rimFeatherHeight > 0.0f || s.rimSlopeFactor > 0.0f) {
+				ctx.rim = Core::BuildRimProfile(ctx.helmet, ctx.origin, ctx.helmetAabb);
+			}
+			ctx.cutouts = Core::BuildCutoutGrid(ctx.helmet, ctx.origin, ctx.helmetAabb);
 		}
 		return ctx;
 	}

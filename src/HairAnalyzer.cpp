@@ -317,6 +317,48 @@ namespace DynamicSmpHair::Analysis
 			return g;
 		}
 
+		std::vector<MeshEdge> ExtractUniqueMeshEdges(
+			const std::vector<Math::Vec3>&    a_verts,
+			const std::vector<std::uint32_t>& a_triIndices)
+		{
+			std::vector<MeshEdge> out;
+			const std::size_t     n = a_verts.size();
+			if (n == 0 || a_triIndices.size() < 3) {
+				return out;
+			}
+			std::vector<std::uint64_t> packed;
+			packed.reserve(a_triIndices.size());
+			const std::size_t triCount = a_triIndices.size() / 3;
+			auto              addEdge = [&](std::uint32_t a_a, std::uint32_t a_b) {
+                if (a_a >= n || a_b >= n || a_a == a_b) {
+                    return;
+                }
+                const std::uint32_t lo = (std::min)(a_a, a_b);
+                const std::uint32_t hi = (std::max)(a_a, a_b);
+                packed.push_back((static_cast<std::uint64_t>(lo) << 32u) | static_cast<std::uint64_t>(hi));
+			};
+			for (std::size_t t = 0; t < triCount; ++t) {
+				const std::uint32_t i0 = a_triIndices[t * 3 + 0];
+				const std::uint32_t i1 = a_triIndices[t * 3 + 1];
+				const std::uint32_t i2 = a_triIndices[t * 3 + 2];
+				addEdge(i0, i1);
+				addEdge(i1, i2);
+				addEdge(i2, i0);
+			}
+			std::sort(packed.begin(), packed.end());
+			packed.erase(std::unique(packed.begin(), packed.end()), packed.end());
+			out.reserve(packed.size());
+			for (const std::uint64_t key : packed) {
+				const auto u = static_cast<std::uint32_t>(key >> 32u);
+				const auto v = static_cast<std::uint32_t>(key & 0xFFFFFFFFULL);
+				const float len = (a_verts[v] - a_verts[u]).Length();
+				if (std::isfinite(len) && len >= 0.01f) {
+					out.push_back({ u, v, len });
+				}
+			}
+			return out;
+		}
+
 		void RunDijkstraSubset(
 			const MeshGraph&                  a_graph,
 			const std::vector<Math::Vec3>&    a_verts,
@@ -3905,6 +3947,7 @@ namespace DynamicSmpHair::Analysis
 				asset->tornEdgeCount,
 				asset->maxEdgeWeightJump);
 			asset->referenceHeadVerts = a_input.headVerts;
+			asset->meshEdges = ExtractUniqueMeshEdges(a_input.headVerts, a_input.triIndices);
 		}
 
 		asset->analysisTimeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -3952,6 +3995,7 @@ namespace DynamicSmpHair::Analysis
 				asset->bundleLinks = a_mainAsset.bundleLinks;
 				asset->bindings = a_mainAsset.bindings;
 				asset->activeVertexIndices = a_mainAsset.activeVertexIndices;
+				asset->meshEdges = a_mainAsset.meshEdges;
 				asset->analysisTimeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 				return asset;
 			}
@@ -4016,6 +4060,7 @@ namespace DynamicSmpHair::Analysis
 			}
 		}
 
+		asset->meshEdges = ExtractUniqueMeshEdges(a_companion.headVerts, a_companion.triIndices);
 		asset->analysisTimeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 		return asset;
 	}

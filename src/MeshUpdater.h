@@ -47,9 +47,15 @@ namespace DynamicSmpHair::MeshUpdater
 		bool                                                                      hasBodyCache{ false };
 		std::vector<std::array<std::int16_t, Physics::ColliderSet::kMaxCapsules>> restBodySDCenti;
 		std::vector<float>                                                        restVertSideStrength; // smooth [-1 back .. +1 front]
+		const void*                                                               sideSmoothAsset{ nullptr };
 		std::vector<float>                                                        restVertTorsoFwd;
 		Physics::TorsoFrame                                                       prevTorsoFrame{};  // last write's torso frame
 		float                                                                     walkMargin{ 0.0f }; // back clearance from body motion
+		// Reusable scratch buffers for on-demand collision edge-stretch relaxation (zero per-frame heap allocs)
+		std::vector<Math::Vec3>                                                   workHeadPos;
+		std::vector<float>                                                        workMob;
+		std::vector<std::uint8_t>                                                 workTouched;
+		Physics::EdgeRelaxScratch                                                 workRelaxScratch;
 		// Vertices the analyzer keeps rigid (authored skinning) whose rest pose is below the jaw; refreshed per asset
 		std::vector<std::uint32_t>                                                rigidZoneVerts;
 		const void*                                                               rigidZoneAsset{ nullptr };
@@ -61,6 +67,7 @@ namespace DynamicSmpHair::MeshUpdater
 		bool                    interopIsHoodMode{ false };
 		std::vector<Math::Vec3> fittedHeadPositions;
 		std::vector<Math::Vec3> fittedSkinPositions;
+		std::vector<Math::Vec3> rawDhhFittedSkinPositions; // DHH's untouched buffer (for re-apply detection & re-refinement)
 		std::vector<float>      headgearPinWeights;
 		std::vector<float>      fittedSkullSignedDist;
 		std::uint32_t           interopPinnedVerts{ 0 };
@@ -93,6 +100,7 @@ namespace DynamicSmpHair::MeshUpdater
 		std::vector<Math::Vec3> fittedSkin;    // DHH's fitted pose (skin space)
 		std::vector<Math::Vec3> fittedHead;    // the same in head-bone space
 		std::vector<Math::Vec3> pristineHead;  // DHP's captured rest pose (head-bone space)
+		Math::Transform         headToSkin{};
 		bool                    pristineTrusted{ true };
 		bool                    fromStoredFit{ false };
 		bool                    everWritten{ false };
@@ -155,7 +163,8 @@ namespace DynamicSmpHair::MeshUpdater
 		const std::vector<Math::Vec3>& a_fittedHeadPositions,
 		const std::vector<Math::Vec3>& a_fittedSkinPositions,
 		const std::vector<float>&      a_headgearPinWeights,
-		bool                           a_isHoodMode);
+		bool                           a_isHoodMode,
+		const std::vector<Math::Vec3>* a_rawDhhSkinPositions = nullptr);
 
 	void ClearInteropOverride(RE::FormID a_actorID);
 

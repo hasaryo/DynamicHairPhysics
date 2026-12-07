@@ -445,19 +445,21 @@ namespace DynamicSmpHair::Physics
 			const float wrongComp = (a_sideHint < 0) ? nDotF : -nDotF;
 			if (wrongComp > 0.0f) {
 				const Math::Vec3 preferDir = (a_sideHint < 0) ? -a_colliders.torsoFwd : a_colliders.torsoFwd;
-				if (wrongComp <= 0.60f || a_effectiveOffset < 0.0f) {
-					const float      latSign = (hX >= 0.0f) ? 1.0f : -1.0f;
-					const Math::Vec3 slideDir = (std::abs(hX) > 1e-3f) ? (a_colliders.torsoRight * latSign) : preferDir;
-					const float      proj = (std::max)(0.50f, std::abs(hX));
-					const float      pushNeed = (std::max)(pen2D, radPen * (std::min)(gradLen2D, 1.25f));
-					a_ioPoint += slideDir * (pushNeed / proj);
+				const float      latSign = (hX >= 0.0f) ? 1.0f : -1.0f;
+				const Math::Vec3 slideDir = (std::abs(hX) > 1e-3f) ? (a_colliders.torsoRight * latSign) : preferDir;
+				const float      proj = (std::max)(0.50f, std::abs(hX));
+				const float      pushNeed = (std::max)(pen2D, radPen * (std::min)(gradLen2D, 1.25f));
+				const Math::Vec3 slidePt = a_ioPoint + slideDir * (pushNeed / proj);
+
+				if (wrongComp <= 0.45f || a_effectiveOffset < 0.0f) {
+					a_ioPoint = slidePt;
 					if (a_outPushNormal) {
 						*a_outPushNormal = slideDir;
 					}
 					return true;
 				}
 
-				// Deep cross-over onto wrong side of torso shell: exit cleanly to the allowed side
+				// Deep cross-over onto wrong side of torso shell: smoothly blend into allowed-side exit
 				const float exitYSign = (a_sideHint < 0) ? -1.0f : 1.0f;
 				const float dirX = dx * 0.35f;
 				const float dirY = exitYSign * (std::max)(std::abs(dy), 3.0f);
@@ -466,15 +468,19 @@ namespace DynamicSmpHair::Physics
 				const float uy = dirY / (std::max)(dLen, 1e-4f);
 				float       rExit = 0.0f, dCX = 0.0f, dCY = 0.0f;
 				SampleTorsoGridBilinear(grid, zClamped, std::atan2(uy, ux), rExit, dCX, dCY);
-				const float targetR = (std::max)(rExit, 1.5f) + (std::max)(a_effectiveOffset, 0.1f);
-				const float newXT = cx + ux * targetR;
-				const float newYT = cy + uy * targetR;
-				a_ioPoint = a_colliders.torsoOrigin +
-				            a_colliders.torsoRight * newXT +
-				            a_colliders.torsoFwd * newYT +
-				            a_colliders.torsoUp * zt;
+				const float      targetR = (std::max)(rExit, 1.5f) + (std::max)(a_effectiveOffset, 0.1f);
+				const float      newXT = cx + ux * targetR;
+				const float      newYT = cy + uy * targetR;
+				const Math::Vec3 exitPt = a_colliders.torsoOrigin +
+				                          a_colliders.torsoRight * newXT +
+				                          a_colliders.torsoFwd * newYT +
+				                          a_colliders.torsoUp * zt;
+				const float tBlend = std::clamp((wrongComp - 0.45f) / 0.20f, 0.0f, 1.0f);
+				const float wExit = tBlend * tBlend * (3.0f - 2.0f * tBlend);
+				a_ioPoint = slidePt * (1.0f - wExit) + exitPt * wExit;
 				if (a_outPushNormal) {
-					*a_outPushNormal = (a_colliders.torsoRight * ux + a_colliders.torsoFwd * uy).Normalized();
+					const Math::Vec3 exitN = (a_colliders.torsoRight * ux + a_colliders.torsoFwd * uy).Normalized();
+					*a_outPushNormal = (slideDir * (1.0f - wExit) + exitN * wExit).Normalized();
 				}
 				return true;
 			}
@@ -525,33 +531,44 @@ namespace DynamicSmpHair::Physics
 			const float wrongComp = (a_sideHint < 0) ? nDotF : -nDotF;
 			if (wrongComp > 0.0f) {
 				const Math::Vec3 preferDir = (a_sideHint < 0) ? -a_torsoFwd : a_torsoFwd;
-				if (wrongComp <= 0.60f || a_effectiveOffset < 0.0f) {
-					// Continuous lateral/vertical slide (never pushes toward wrong side, no pop if rest started inside)
-					const Math::Vec3 slide = nrm - a_torsoFwd * nDotF;
-					const float      slideLen = slide.Length();
-					const Math::Vec3 slideDir = (slideLen > 1e-4f) ? (slide * (1.0f / slideLen)) : preferDir;
-					const float      proj = (std::max)(0.50f, nrm.Dot(slideDir));
-					a_ioPoint += slideDir * (pen / proj);
+				const Math::Vec3 slide = nrm - a_torsoFwd * nDotF;
+				const float      slideLen = slide.Length();
+				const Math::Vec3 slideDir = (slideLen > 1e-4f) ? (slide * (1.0f / slideLen)) : preferDir;
+				const float      proj = (std::max)(0.50f, nrm.Dot(slideDir));
+				const Math::Vec3 slidePt = a_ioPoint + slideDir * (pen / proj);
+
+				if (wrongComp <= 0.45f || a_effectiveOffset < 0.0f) {
+					a_ioPoint = slidePt;
 					if (a_outPushNormal) {
 						*a_outPushNormal = slideDir;
 					}
 					return true;
 				}
 
-				// Deep cross-over past capsule centerline onto the wrong side: exact ray-sphere exit to allowed side
+				// Deep cross-over past capsule centerline onto the wrong side: smoothly blend into allowed-side exit
 				const Math::Vec3 lat = diff - a_torsoFwd * diff.Dot(a_torsoFwd);
 				const Math::Vec3 latDir = (lat.LengthSq() > 1e-4f) ? lat.Normalized() : Math::Vec3{};
 				const Math::Vec3 exitDir = (preferDir * 0.85f + latDir * 0.35f).Normalized();
 
-				const float R = (std::max)(a_cap.radius + a_effectiveOffset, 0.1f);
-				const float b = diff.Dot(exitDir);
-				const float c = diff.LengthSq() - R * R;
-				const float disc = (std::max)(0.0f, b * b - c);
-				const float t = (std::max)(0.0f, -b + std::sqrt(disc));
+				const float      R = (std::max)(a_cap.radius + a_effectiveOffset, 0.1f);
+				const float      b = diff.Dot(exitDir);
+				const float      c = diff.LengthSq() - R * R;
+				const float      disc = (std::max)(0.0f, b * b - c);
+				const float      t = (std::max)(0.0f, -b + std::sqrt(disc));
+				const Math::Vec3 exitPt = a_ioPoint + exitDir * t;
 
-				a_ioPoint += exitDir * t;
+				const float tBlend = std::clamp((wrongComp - 0.45f) / 0.20f, 0.0f, 1.0f);
+				const float wExit = tBlend * tBlend * (3.0f - 2.0f * tBlend);
+				a_ioPoint = slidePt * (1.0f - wExit) + exitPt * wExit;
+				// Guarantee surface clearance when blending mid-transition
+				const Math::Vec3 cl2 = ClosestPointOnSegment(a_ioPoint, a_cap.a, a_cap.b);
+				const Math::Vec3 d2 = a_ioPoint - cl2;
+				const float      l2 = d2.Length();
+				if (l2 < R && l2 > 1e-5f) {
+					a_ioPoint += d2 * ((R - l2) / l2);
+				}
 				if (a_outPushNormal) {
-					*a_outPushNormal = exitDir;
+					*a_outPushNormal = (slideDir * (1.0f - wExit) + exitDir * wExit).Normalized();
 				}
 				return true;
 			}
@@ -562,6 +579,260 @@ namespace DynamicSmpHair::Physics
 			*a_outPushNormal = nrm;
 		}
 		return true;
+	}
+
+	bool ProjectPointOutsideCapsuleSmooth(
+		Math::Vec3&            a_ioPoint,
+		const CapsuleCollider& a_cap,
+		float                  a_effectiveOffset,
+		float                  a_sideStrength,
+		bool                   a_useTorsoGuard,
+		const Math::Vec3&      a_torsoFwd,
+		const Math::Vec3&      a_torsoRight,
+		const Math::Vec3&      a_torsoOrigin,
+		Math::Vec3*            a_outPushNormal) noexcept
+	{
+		const Math::Vec3 closest = ClosestPointOnSegment(a_ioPoint, a_cap.a, a_cap.b);
+		const Math::Vec3 diff = a_ioPoint - closest;
+		const float      len = diff.Length();
+		const float      R = a_cap.radius + a_effectiveOffset;
+		const float      pen = R - len;
+		if (pen <= 0.0f) {
+			return false;
+		}
+
+		const Math::Vec3 capMid = (a_cap.a + a_cap.b) * 0.5f;
+		const Math::Vec3 outLat = ((capMid - a_torsoOrigin).Dot(a_torsoRight) >= 0.0f) ? a_torsoRight : -a_torsoRight;
+
+		Math::Vec3 nrm{};
+		if (len > 1e-5f) {
+			nrm = diff * (1.0f / len);
+		} else if (a_useTorsoGuard) {
+			const Math::Vec3 fallback = outLat * 0.5f + a_torsoFwd * std::clamp(a_sideStrength, -1.0f, 1.0f);
+			nrm = (fallback.LengthSq() > 1e-6f) ? fallback.Normalized() : outLat;
+		} else {
+			nrm = outLat;
+		}
+
+		// Gently steer away from the wrong coronal side without ever flipping hemispheres at pen -> 0
+		// (dot(nrm, pushDir) >= 0.75 => displacement <= 1.33 * pen -> 0 continuously across surface).
+		Math::Vec3  pushDir = nrm;
+		const float absSide = std::clamp(std::abs(a_sideStrength), 0.0f, 1.0f);
+		if (a_useTorsoGuard && absSide > 1e-3f && a_effectiveOffset >= 0.0f) {
+			const float nDotF = nrm.Dot(a_torsoFwd);
+			const float wrongComp = (a_sideStrength < 0.0f) ? nDotF : -nDotF;
+			if (wrongComp > 0.0f) {
+				const float depthT = std::clamp(pen / (std::max)(R * 0.4f, 0.5f), 0.0f, 1.0f);
+				const float rem = (std::min)(0.55f, absSide * (0.25f + 0.30f * depthT));
+				const Math::Vec3 slide = nrm - a_torsoFwd * (nDotF * rem);
+				const float      slideLen = slide.Length();
+				if (slideLen > 0.65f) {
+					pushDir = slide * (1.0f / slideLen);
+				}
+			}
+		}
+
+		const float proj = (std::max)(0.75f, nrm.Dot(pushDir));
+		a_ioPoint += pushDir * (pen / proj);
+
+		// Guarantee exact clearance >= a_effectiveOffset in 1 pass
+		const Math::Vec3 cl2 = ClosestPointOnSegment(a_ioPoint, a_cap.a, a_cap.b);
+		const Math::Vec3 d2 = a_ioPoint - cl2;
+		const float      l2 = d2.Length();
+		if (l2 < R && l2 > 1e-5f) {
+			a_ioPoint += d2 * ((R - l2) / l2);
+		}
+		if (a_outPushNormal) {
+			*a_outPushNormal = pushDir;
+		}
+		return true;
+	}
+
+	bool RelaxCollisionEdgeStretch(
+		std::vector<Math::Vec3>&               a_ioHeadPos,
+		const std::vector<Math::Vec3>&         a_restHeadPos,
+		const std::vector<float>&              a_mobility,
+		const std::vector<float>&              a_sideStrength,
+		const std::vector<Analysis::MeshEdge>& a_edges,
+		const std::vector<std::uint8_t>&       a_collidedFlags,
+		const Math::Vec3&                      a_torsoOrigin,
+		const Math::Vec3&                      a_torsoFwd,
+		const Math::Vec3&                      a_torsoRight,
+		const Math::Vec3&                      a_torsoUp,
+		ReprojectVertexFn                      a_reprojectFn,
+		void*                                  a_reprojectCtx,
+		EdgeRelaxScratch&                      a_scratch,
+		int                                    a_maxPasses)
+	{
+		const std::size_t n = a_ioHeadPos.size();
+		if (n == 0 || a_edges.empty() || a_restHeadPos.size() != n ||
+		    a_mobility.size() != n || a_collidedFlags.size() != n || a_maxPasses <= 0) {
+			a_scratch.movedVerts.clear();
+			return false;
+		}
+
+		a_scratch.ringCurr.assign(a_collidedFlags.begin(), a_collidedFlags.end());
+		a_scratch.ringNext.resize(n);
+		for (int ring = 0; ring < 3; ++ring) {
+			std::copy(a_scratch.ringCurr.begin(), a_scratch.ringCurr.end(), a_scratch.ringNext.begin());
+			for (const auto& e : a_edges) {
+				if (e.u < n && e.v < n && (a_scratch.ringCurr[e.u] || a_scratch.ringCurr[e.v])) {
+					a_scratch.ringNext[e.u] = 1;
+					a_scratch.ringNext[e.v] = 1;
+				}
+			}
+			a_scratch.ringCurr.swap(a_scratch.ringNext);
+		}
+
+		a_scratch.activeEdges.clear();
+		bool anyStretched = false;
+		for (std::uint32_t ei = 0; ei < static_cast<std::uint32_t>(a_edges.size()); ++ei) {
+			const auto& e = a_edges[ei];
+			if (e.u >= n || e.v >= n) {
+				continue;
+			}
+			if (!a_scratch.ringCurr[e.u] && !a_scratch.ringCurr[e.v]) {
+				continue;
+			}
+			if (a_mobility[e.u] <= 1e-4f && a_mobility[e.v] <= 1e-4f) {
+				continue;
+			}
+			a_scratch.activeEdges.push_back(ei);
+			if (!anyStretched) {
+				const float curSq = (a_ioHeadPos[e.v] - a_ioHeadPos[e.u]).LengthSq();
+				const float thresh = e.restLen * 1.30f;
+				if (curSq > thresh * thresh) {
+					anyStretched = true;
+				}
+			}
+		}
+
+		a_scratch.movedVerts.clear();
+		if (!anyStretched || a_scratch.activeEdges.empty()) {
+			return false;
+		}
+
+		a_scratch.activeVerts.clear();
+		a_scratch.movedFlag.assign(n, 0);
+		a_scratch.restZt.resize(n);
+		for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(n); ++i) {
+			if (a_scratch.ringCurr[i] && a_mobility[i] > 1e-4f) {
+				a_scratch.activeVerts.push_back(i);
+				a_scratch.restZt[i] = (a_restHeadPos[i] - a_torsoOrigin).Dot(a_torsoUp);
+			}
+		}
+
+		const bool hasSide = (a_sideStrength.size() == n);
+		a_scratch.arcNudge.assign(n, 0.0f);
+		a_scratch.arcDir.assign(n, Math::Vec3{});
+
+		for (int pass = 0; pass < a_maxPasses; ++pass) {
+			bool passStretched = false;
+			bool anyArcNudge = false;
+			if (pass + 1 < a_maxPasses) {
+				for (const std::uint32_t v : a_scratch.activeVerts) {
+					a_scratch.arcNudge[v] = 0.0f;
+				}
+			}
+
+			for (const std::uint32_t ei : a_scratch.activeEdges) {
+				const auto&      e = a_edges[ei];
+				const Math::Vec3 pu = a_ioHeadPos[e.u];
+				const Math::Vec3 pw = a_ioHeadPos[e.v];
+				const Math::Vec3 d = pw - pu;
+				const float      ln = d.Length();
+				const float      maxL = e.restLen * 1.25f;
+				if (ln <= maxL || ln <= 1e-5f) {
+					continue;
+				}
+				passStretched = true;
+
+				const float sAvg = hasSide ? (0.5f * (a_sideStrength[e.u] + a_sideStrength[e.v])) : 0.0f;
+				const float dz = a_scratch.restZt[e.u] - a_scratch.restZt[e.v];
+				float       bias = std::clamp(dz * 0.35f, -0.40f, 0.40f);
+
+				// Break antipodal shoulder/pauldron saddle deadlocks toward the allowed coronal side & outward lateral
+				const bool severeAntipodal = (ln > e.restLen * 2.0f) && ((ln - e.restLen) > 1.8f);
+				if (std::abs(bias) < 0.15f || severeAntipodal) {
+					const float fu = (pu - a_torsoOrigin).Dot(a_torsoFwd) * sAvg;
+					const float fw = (pw - a_torsoOrigin).Dot(a_torsoFwd) * sAvg;
+					const float lu = std::abs((pu - a_torsoOrigin).Dot(a_torsoRight));
+					const float lw = std::abs((pw - a_torsoOrigin).Dot(a_torsoRight));
+					const float scoreDiff = (fu - fw) * 0.50f + (lu - lw) * 0.25f;
+					const float corBias = std::clamp(scoreDiff * 0.18f, -0.38f, 0.38f);
+					bias = severeAntipodal ? corBias : (bias * 0.4f + corBias * 0.6f);
+				}
+
+				const float wu = a_mobility[e.u] * (0.50f - bias);
+				const float ww = a_mobility[e.v] * (0.50f + bias);
+				const float wSum = wu + ww;
+				if (wSum <= 1e-4f) {
+					continue;
+				}
+
+				const float      corr = (ln - maxL) * 0.85f / (ln * wSum);
+				const Math::Vec3 du = d * (corr * wu);
+				const Math::Vec3 dw = d * (corr * ww);
+				a_ioHeadPos[e.u] += du;
+				a_ioHeadPos[e.v] -= dw;
+
+				if (severeAntipodal && pass + 1 < a_maxPasses) {
+					// Record a single capped per-vertex arc lift (MAX, never summed across incident edges!)
+					// so antipodally-split vertices slide smoothly onto the same hemisphere without overshooting.
+					const Math::Vec3 restMid = (a_restHeadPos[e.u] + a_restHeadPos[e.v]) * 0.5f;
+					const float      latSign = ((restMid - a_torsoOrigin).Dot(a_torsoRight) >= 0.0f) ? 1.0f : -1.0f;
+					const Math::Vec3 arcRaw = a_torsoFwd * (sAvg * 0.85f) + a_torsoRight * (latSign * 0.55f) + a_torsoUp * 0.25f;
+					const Math::Vec3 arcDir = (arcRaw.LengthSq() > 1e-6f) ? arcRaw.Normalized() : a_torsoUp;
+					const float      nudge = (std::min)(2.8f, (ln - maxL) * 0.30f);
+					if (a_mobility[e.u] > 1e-4f && nudge > a_scratch.arcNudge[e.u]) {
+						a_scratch.arcNudge[e.u] = nudge;
+						a_scratch.arcDir[e.u] = arcDir;
+						anyArcNudge = true;
+					}
+					if (a_mobility[e.v] > 1e-4f && nudge > a_scratch.arcNudge[e.v]) {
+						a_scratch.arcNudge[e.v] = nudge;
+						a_scratch.arcDir[e.v] = arcDir;
+						anyArcNudge = true;
+					}
+				}
+
+				if (wu > 1e-4f) {
+					a_scratch.movedFlag[e.u] = 1;
+				}
+				if (ww > 1e-4f) {
+					a_scratch.movedFlag[e.v] = 1;
+				}
+			}
+
+			if (!passStretched) {
+				break;
+			}
+
+			if (anyArcNudge) {
+				for (const std::uint32_t v : a_scratch.activeVerts) {
+					const float nudge = a_scratch.arcNudge[v];
+					if (nudge > 1e-4f) {
+						a_ioHeadPos[v] += a_scratch.arcDir[v] * (nudge * a_mobility[v]);
+						a_scratch.movedFlag[v] = 1;
+					}
+				}
+			}
+
+			if (a_reprojectFn) {
+				for (const std::uint32_t v : a_scratch.activeVerts) {
+					if (a_scratch.movedFlag[v]) {
+						a_reprojectFn(a_reprojectCtx, v, a_ioHeadPos[v]);
+					}
+				}
+			}
+		}
+
+		for (const std::uint32_t v : a_scratch.activeVerts) {
+			if (a_scratch.movedFlag[v]) {
+				a_scratch.movedVerts.push_back(v);
+			}
+		}
+		return !a_scratch.movedVerts.empty();
 	}
 
 	bool ProjectPointToTorsoCoronalSide(
@@ -689,13 +960,31 @@ namespace DynamicSmpHair::Physics
 				for (std::size_t j = 0; j < n; ++j) {
 					if (wSums[c][j] > 1e-5f) {
 						const float inv = 1.0f / wSums[c][j];
-						ov.chainNodePins[c][j] = std::clamp(pinAccums[c][j] * inv, 0.0f, 1.0f);
+						float       nodePin = std::clamp(pinAccums[c][j] * inv, 0.0f, 1.0f);
+						// Strongly lock nodes mostly inside the helmet so upper segments don't swing and shear rim hair
+						if (nodePin >= 0.78f) {
+							nodePin = 1.0f;
+						}
+						ov.chainNodePins[c][j] = nodePin;
 						ov.chainFittedRestNodes[c][j] = a_asset.chains[c].restNodes[j] + (deltaAccums[c][j] * inv);
 					}
 				}
 				// Ensure the root node is locked when any upper nodes are pinned
 				if (n >= 2 && ov.chainNodePins[c][1] > ov.chainNodePins[c][0]) {
 					ov.chainNodePins[c][0] = ov.chainNodePins[c][1];
+				}
+				// Prevent degenerate collapsed rest segments when DHH pushes upper nodes sharply inward
+				for (std::size_t j = 1; j < n; ++j) {
+					const float origLen = (a_asset.chains[c].restNodes[j] - a_asset.chains[c].restNodes[j - 1]).Length();
+					const float minLen = origLen * 0.35f;
+					const Math::Vec3 seg = ov.chainFittedRestNodes[c][j] - ov.chainFittedRestNodes[c][j - 1];
+					const float      segLen = seg.Length();
+					if (origLen > 1e-3f && segLen < minLen) {
+						const Math::Vec3 dir = (segLen > 1e-4f)
+						                           ? (seg * (1.0f / segLen))
+						                           : (a_asset.chains[c].restNodes[j] - a_asset.chains[c].restNodes[j - 1]).Normalized();
+						ov.chainFittedRestNodes[c][j] = ov.chainFittedRestNodes[c][j - 1] + dir * minLen;
+					}
 				}
 			}
 		}
@@ -1713,14 +2002,18 @@ namespace DynamicSmpHair::Physics
 
 							if (_hasHelmetShell && _helmetShell.valid &&
 							    sc.currNodes[j].z > _helmetRimMinZ - 0.5f) {
-								float      sd = 0.0f;
-								Math::Vec3 nrm{};
-								EvalEllipsoidSignedDist(sc.currNodes[j], _helmetShell, sd, nrm);
 								const float hRest = _restHelmetShellSD[flatIdx];
-								const float safeOff = (std::min)(nodeRad + 0.15f, hRest - 0.10f);
-								if (sd < safeOff) {
-									sc.currNodes[j] += nrm * (safeOff - sd);
-									recordContact(nrm);
+								// Only deflect nodes whose rest pose actually starts OUTSIDE the helmet shell:
+								// pushing nodes that live under/inside the helmet outward drives hair through the metal.
+								if (hRest > 0.25f) {
+									float      sd = 0.0f;
+									Math::Vec3 nrm{};
+									EvalEllipsoidSignedDist(sc.currNodes[j], _helmetShell, sd, nrm);
+									const float safeOff = (std::min)(nodeRad + 0.15f, hRest - 0.10f);
+									if (sd < safeOff) {
+										sc.currNodes[j] += nrm * (safeOff - sd);
+										recordContact(nrm);
+									}
 								}
 							}
 						}

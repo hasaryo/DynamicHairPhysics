@@ -150,6 +150,53 @@ namespace DynamicSmpHair::Physics
 		const Math::Vec3&      a_torsoFwd,
 		Math::Vec3*            a_outPushNormal = nullptr) noexcept;
 
+	// Boundary-continuous per-vertex capsule projection (continuous in sideStrength [-1..+1],
+	// zero wrongComp teleport cliff, exact radial clearance guarantee).
+	bool ProjectPointOutsideCapsuleSmooth(
+		Math::Vec3&            a_ioPoint,
+		const CapsuleCollider& a_cap,
+		float                  a_effectiveOffset,
+		float                  a_sideStrength,
+		bool                   a_useTorsoGuard,
+		const Math::Vec3&      a_torsoFwd,
+		const Math::Vec3&      a_torsoRight,
+		const Math::Vec3&      a_torsoOrigin,
+		Math::Vec3*            a_outPushNormal = nullptr) noexcept;
+
+	struct EdgeRelaxScratch
+	{
+		std::vector<std::uint8_t>  ringCurr;
+		std::vector<std::uint8_t>  ringNext;
+		std::vector<std::uint8_t>  movedFlag;
+		std::vector<std::uint32_t> activeEdges;
+		std::vector<std::uint32_t> activeVerts;
+		std::vector<std::uint32_t> movedVerts;
+		std::vector<float>         restZt;
+		std::vector<float>         arcNudge;
+		std::vector<Math::Vec3>    arcDir;
+	};
+
+	using ReprojectVertexFn = void (*)(void* a_ctx, std::uint32_t a_vertIdx, Math::Vec3& a_ioHeadPos);
+
+	// Fast on-demand PBD edge-stretch relaxation for vertices pushed over shoulders/pauldrons/arms.
+	// Early-outs at near-zero cost when no active edge exceeds stretch threshold; locks zero-mobility
+	// vertices (scalp, DHH-pinned, sentinel) and re-projects moved vertices outside colliders each pass.
+	bool RelaxCollisionEdgeStretch(
+		std::vector<Math::Vec3>&                 a_ioHeadPos,
+		const std::vector<Math::Vec3>&           a_restHeadPos,
+		const std::vector<float>&                a_mobility,
+		const std::vector<float>&                a_sideStrength,
+		const std::vector<Analysis::MeshEdge>&   a_edges,
+		const std::vector<std::uint8_t>&         a_collidedFlags,
+		const Math::Vec3&                        a_torsoOrigin,
+		const Math::Vec3&                        a_torsoFwd,
+		const Math::Vec3&                        a_torsoRight,
+		const Math::Vec3&                        a_torsoUp,
+		ReprojectVertexFn                        a_reprojectFn,
+		void*                                    a_reprojectCtx,
+		EdgeRelaxScratch&                        a_scratch,
+		int                                      a_maxPasses = 5);
+
 	bool ProjectPointToTorsoCoronalSide(
 		Math::Vec3&       a_ioPoint,
 		std::int8_t       a_sideHint,

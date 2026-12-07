@@ -135,6 +135,42 @@ namespace DynamicSmpHair::DhhCompat::Core
 	[[nodiscard]] std::size_t AzimuthToBin(float a_dx, float a_dy) noexcept;
 	[[nodiscard]] RimProfile  BuildRimProfile(const TriangleBVH& a_helmet, const Vec3& a_origin, const Aabb& a_helmetAabb);
 
+	// 2D capsule-axis helmet shell profile matching DHH's ray geometry (horizontal below origin.z,
+	// spherical elevation above origin.z). Identifies enclosed cutouts (eye holes, visor slits, dome pinholes)
+	// while leaving wide open-face caps/hoods untouched.
+	struct CutoutGrid
+	{
+		static constexpr std::size_t kAzBins = 72;  // 5 deg per bin
+		static constexpr std::size_t kLoRows = 12;  // horizontal slices below origin.z
+		static constexpr std::size_t kHiRows = 16;  // spherical elevation slices above origin.z (0..85 deg)
+		static constexpr std::size_t kRows = kLoRows + kHiRows;
+
+		bool  valid{ false };
+		Vec3  origin{};
+		float zMin{ 0.0f };
+		float zLoSpan{ 1.0f };
+		float maxElevRad{ 1.48352986f };  // 85 deg
+		// > 0 when cell (r, a) is an enclosed cutout with interpolated inner shell distance along DHH's ray; 0 otherwise.
+		std::array<float, kRows * kAzBins> cutoutT{};
+		std::uint32_t                      cutoutCellCount{ 0 };
+	};
+
+	[[nodiscard]] CutoutGrid BuildCutoutGrid(const TriangleBVH& a_helmet, const Vec3& a_origin, const Aabb& a_helmetAabb);
+	[[nodiscard]] bool       SampleCutoutT(const CutoutGrid& a_grid, const Vec3& a_headPos, float& a_outShellT) noexcept;
+
+	struct MeshEdgeRef
+	{
+		std::uint32_t u{ 0 };
+		std::uint32_t v{ 0 };
+		float         restLen{ 0.0f };
+	};
+
+	struct FitRefinementStats
+	{
+		std::uint32_t cutoutTuckedVerts{ 0 };
+		std::uint32_t smoothedVerts{ 0 };
+	};
+
 	// DHH's skull origin from the face mesh's head-bone-space bounds.
 	[[nodiscard]] Vec3 SkullOriginFromHeadAabb(const Aabb& a_headAabb) noexcept;
 
@@ -191,6 +227,22 @@ namespace DynamicSmpHair::DhhCompat::Core
 		const PinParams&         a_params,
 		const std::vector<Vec3>& a_restHead,
 		const std::vector<Vec3>& a_fittedHead);
+
+	// Sentinel-safe post-fit refinement in head-bone space:
+	//  1) Tucks hair leaking through enclosed eye cutouts / visor slits / dome pinholes behind the interpolated shell.
+	//  2) Runs inward-only geodesic 1-Lipschitz smoothing along mesh edges (when a_restHead is known) to eliminate
+	//     sharp DHH boundary/strap/crest spikes without ever moving any vertex outward or moving DHH's sentinel.
+	FitRefinementStats RefineHeadgearFit(
+		const CutoutGrid&               a_cutouts,
+		const TriangleBVH&              a_helmet,
+		const PinParams&                a_params,
+		const std::vector<Vec3>&        a_restHead,
+		const std::vector<MeshEdgeRef>& a_edges,
+		bool                            a_hasHeadEllipsoid,
+		const Vec3&                     a_headCenter,
+		const Vec3&                     a_headRadii,
+		std::vector<Vec3>&              a_ioFittedHead,
+		PinResult&                      a_ioPins);
 
 	// DHH hides a hair vertex in Hood Mode when it lies below/behind the cut planes.
 	[[nodiscard]] bool IsHoodTrimmed(const Vec3& a_head, const PinParams& a_params) noexcept;

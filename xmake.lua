@@ -55,14 +55,28 @@ target("DynamicSmpHair")
         print("Staged MO2 package -> " .. final_dir)
 
         -- Package installable .7z archive from final/ (containing SKSE/)
-        local archive_name = "DynamicSmpHair_Test.7z"
+        -- Nexus naming, same as Dynamic Helmet Hair: "<Mod Name> v<version>[_Test].7z"
+        local base_name = "Dynamic Hair Physics v" .. (target:version() or "0.0.0")
+        local suffix = "_Test"
         if os.isdir(path.join(os.projectdir(), ".git")) then
             try {
                 function()
                     local git_out = os.iorun("git status --porcelain")
                     if git_out and git_out:match("^%s*$") then
-                        archive_name = "DynamicSmpHair.7z"
+                        suffix = ""
                     end
+                end
+            }
+        end
+        local archive_name = base_name .. suffix .. ".7z"
+        if suffix == "" then
+            -- Matching "<Mod Name> v<version> - Source.zip" for GPL source release
+            try {
+                function()
+                    local src_zip = path.join(final_root, base_name .. " - Source.zip")
+                    os.tryrm(src_zip)
+                    os.execv("git", {"archive", "--format=zip", "-o", src_zip, "HEAD"})
+                    print("Packaged source -> " .. src_zip)
                 end
             }
         end

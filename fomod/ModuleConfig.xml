@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://qconsulting.ca/fo3/ModConfig5.0.xsd">
+    <moduleName>Dynamic Hair Physics</moduleName>
+    <requiredInstallFiles>
+        <file source="README.txt" destination="README.txt" priority="0" />
+        <file source="NOTICE.txt" destination="NOTICE.txt" priority="0" />
+    </requiredInstallFiles>
+    <installSteps order="Explicit">
+        <installStep name="Installation Options">
+            <optionalFileGroups order="Explicit">
+                <group name="Core Plugin" type="SelectAll">
+                    <plugins order="Explicit">
+                        <plugin name="Dynamic Hair Physics SKSE Plugin (Required)">
+                            <description>Installs the DynamicHairPhysics.dll SKSE plugin. Required for all configurations.</description>
+                            <files>
+                                <folder source="00 Core" destination="" priority="0" />
+                            </files>
+                            <typeDescriptor>
+                                <type name="Required" />
+                            </typeDescriptor>
+                        </plugin>
+                    </plugins>
+                </group>
+                <group name="NPC &amp; Follower Support" type="SelectExactlyOne">
+                    <plugins order="Explicit">
+                        <plugin name="Player Only (Lightweight)">
+                            <description>Applies hair physics only to the player character (bEnableNPCs = false, bFollowersOnly = false). Lightest on performance.</description>
+                            <conditionFlags>
+                                <flag name="npc_mode">player_only</flag>
+                            </conditionFlags>
+                            <typeDescriptor>
+                                <type name="Optional" />
+                            </typeDescriptor>
+                        </plugin>
+                        <plugin name="Player + Followers Only">
+                            <description>Applies hair physics to the player and active followers/teammates (bEnableNPCs = true, bFollowersOnly = true).</description>
+                            <conditionFlags>
+                                <flag name="npc_mode">followers_only</flag>
+                            </conditionFlags>
+                            <typeDescriptor>
+                                <type name="Optional" />
+                            </typeDescriptor>
+                        </plugin>
+                        <plugin name="Player + All NPCs (Default)">
+                            <description>Applies hair physics to the player and nearby NPCs within fMaxNPCDistance, up to iMaxSimulatedActors at once (bEnableNPCs = true, bFollowersOnly = false). Matches the plugin defaults.</description>
+                            <conditionFlags>
+                                <flag name="npc_mode">all_npcs</flag>
+                            </conditionFlags>
+                            <typeDescriptor>
+                                <type name="Recommended" />
+                            </typeDescriptor>
+                        </plugin>
+                    </plugins>
+                </group>
+                <group name="Optional In-Game Menu" type="SelectExactlyOne">
+                    <plugins order="Explicit">
+                        <plugin name="SKSE Menu Framework (No ESP)">
+                            <description>Adds a full in-game settings menu under SKSE Menu Framework (NPC limits, hair analysis, physics tuning, collisions, DHH compatibility, plus Save &amp; Reset) with zero ESP plugins. Requires SKSE Menu Framework.</description>
+                            <conditionFlags>
+                                <flag name="menu_mode">smf</flag>
+                            </conditionFlags>
+                            <typeDescriptor>
+                                <type name="Recommended" />
+                            </typeDescriptor>
+                        </plugin>
+                        <plugin name="None (INI Only — No ESP)">
+                            <description>Configures Dynamic Hair Physics via Data/SKSE/Plugins/DynamicHairPhysics.ini only, with no in-game menu and no ESP plugin.</description>
+                            <conditionFlags>
+                                <flag name="menu_mode">none</flag>
+                            </conditionFlags>
+                            <typeDescriptor>
+                                <type name="Optional" />
+                            </typeDescriptor>
+                        </plugin>
+                    </plugins>
+                </group>
+            </optionalFileGroups>
+        </installStep>
+    </installSteps>
+    <conditionalFileInstalls>
+        <patterns>
+            <pattern>
+                <dependencies operator="And">
+                    <flagDependency flag="menu_mode" value="none" />
+                    <flagDependency flag="npc_mode" value="player_only" />
+                </dependencies>
+                <files>
+                    <folder source="01 INI Preset - Player Only" destination="" priority="1" />
+                </files>
+            </pattern>
+            <pattern>
+                <dependencies operator="And">
+                    <flagDependency flag="menu_mode" value="none" />
+                    <flagDependency flag="npc_mode" value="followers_only" />
+                </dependencies>
+                <files>
+                    <folder source="02 INI Preset - Followers Only" destination="" priority="1" />
+                </files>
+            </pattern>
+            <pattern>
+                <dependencies operator="And">
+                    <flagDependency flag="menu_mode" value="none" />
+                    <flagDependency flag="npc_mode" value="all_npcs" />
+                </dependencies>
+                <files>
+                    <folder source="03 INI Preset - All NPCs" destination="" priority="1" />
+                </files>
+            </pattern>
+            <pattern>
+                <dependencies operator="And">
+                    <flagDependency flag="menu_mode" value="smf" />
+                    <flagDependency flag="npc_mode" value="player_only" />
+                </dependencies>
+                <files>
+                    <folder source="04 SMF Preset - Player Only" destination="" priority="1" />
+                </files>
+            </pattern>
+            <pattern>
+                <dependencies operator="And">
+                    <flagDependency flag="menu_mode" value="smf" />
+                    <flagDependency flag="npc_mode" value="followers_only" />
+                </dependencies>
+                <files>
+                    <folder source="05 SMF Preset - Followers Only" destination="" priority="1" />
+                </files>
+            </pattern>
+            <pattern>
+                <dependencies operator="And">
+                    <flagDependency flag="menu_mode" value="smf" />
+                    <flagDependency flag="npc_mode" value="all_npcs" />
+                </dependencies>
+                <files>
+                    <folder source="06 SMF Preset - All NPCs" destination="" priority="1" />
+                </files>
+            </pattern>
+        </patterns>
+    </conditionalFileInstalls>
+</config>

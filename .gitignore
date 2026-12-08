@@ -1,0 +1,11 @@
+build/
+.xmake/
+.vs/
+*.user
+*.pdb
+*.ilk
+*.exp
+*.lib
+final/
+*.7z
+*.zip

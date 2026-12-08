@@ -1,0 +1,29 @@
+Dynamic Hair Physics (DynamicHairPhysics) - SKSE Plugin
+Copyright (C) 2026 hasaryo
+
+Licensed under the GNU General Public License v3.0 or later, with the
+CommonLibSSE-NG Modding Exception. See LICENSE.txt and EXCEPTIONS.md.
+
+Third-party code and credits
+----------------------------
+- SMP Hair Auto 1.1.0, Copyright (C) 2026 traugdor
+  https://github.com/traugdor/SMP-Hair-Auto
+  Licensed under the GNU General Public License v3.0 or later.
+  The hair segmentation and rigging logic in src/HairAnalyzer.cpp contains
+  code and constants ported from SMP Hair Auto and modified to run inside
+  this plugin at runtime. Those portions remain under GPL-3.0-or-later.
+  Dynamic Hair Physics is a separate SKSE plugin, not a version of SMP Hair
+  Auto, and is not made or endorsed by its author.
+  No SMP Hair Auto BodySlide collision assets (which are derived from
+  KS Hairdos SMP and are not covered by SMP Hair Auto's GPL grant) are
+  included in this mod.
+
+- CommonLibSSE-NG, https://github.com/alandtse/CommonLibSSE-NG
+  Statically linked. Licensed under the MIT License.
+
+- SKSE Menu Framework API header (src/SKSEMenuFramework.h), used only to
+  register the optional in-game menu. SKSE Menu Framework itself is not
+  included and must be installed separately.
+
+No hair meshes, textures or other game assets are included in this mod.
+It works on the hairs installed on the user's own PC at runtime.

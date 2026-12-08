@@ -1,3 +1,22 @@
+```text
+Dynamic Hair Physics - SKSE Plugin
+Copyright (C) 2026 hasaryo
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version, with the CommonLibSSE-NG Modding
+Exception (see EXCEPTIONS.md).
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU General Public License in LICENSE.txt for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program. If not, see [https://www.gnu.org/licenses/](https://www.gnu.org/licenses/).
+```
+
 # Dynamic Hair Physics
 
 Universal SKSE plugin (CommonLibSSE-NG) that adds native, real-time hair physics to static hair in Skyrim SE/AE/VR at runtime — with no offline patcher, no generated NIF/XML files, and no external physics engine dependencies.
@@ -24,3 +43,13 @@ With `bDebugLogging = true` in `DynamicHairPhysics.ini` (off by default; turn it
 - `DynamicHelmetHair` detection and SKSE interop handshake status.
 - Player and nearby NPC hair shape discovery: vertex/triangle counts, `pureHead` vs `multiBone` skinning, weight source, head-space AABB, rough hang depth, hairline companion flags, and skip reasons.
 - Live head ellipsoid fit and head-space positions of cached collision bones.
+
+## License & Credits
+
+Dynamic Hair Physics is licensed under the [GNU General Public License v3.0 or later](LICENSE.txt), with the CommonLibSSE-NG Modding Exception ([EXCEPTIONS.md](EXCEPTIONS.md)).
+
+- **[SMP Hair Auto](https://github.com/traugdor/SMP-Hair-Auto)**, Copyright (C) 2026 traugdor, GPL-3.0-or-later. The hair segmentation and rigging logic in `src/HairAnalyzer.cpp` contains code and constants ported from SMP Hair Auto. Those portions remain under GPL-3.0-or-later. Dynamic Hair Physics is a separate SKSE plugin, not a version of SMP Hair Auto, and is not made or endorsed by its author. No SMP Hair Auto BodySlide collision assets are included.
+- **[CommonLibSSE-NG](https://github.com/alandtse/CommonLibSSE-NG)** by alandtse and contributors, MIT License. Statically linked.
+- **SKSE Menu Framework** API header (`src/SKSEMenuFramework.h`), used only for the optional in-game menu. SKSE Menu Framework itself is not included.
+
+See [NOTICE.txt](NOTICE.txt) for the full notice.

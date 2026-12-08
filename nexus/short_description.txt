@@ -1,1 +1,1 @@
-SKSE plugin that adds real-time physics to static, non-SMP hair at runtime. No patcher, no generated NIF/XML, no HDT-SMP required. Gravity, inertia, head/body collisions, NPC support and live SKSE Menu Framework tuning. v1.0 is out, but expect some bugs. Please report them!
+SKSE plugin that adds real-time physics to static, non-SMP hair at runtime. No patcher, no generated NIF/XML, no HDT-SMP required. Gravity, inertia, head/body collisions, NPC support and live SKSE Menu Framework tuning. v0.1 is experimental, expect bugs. Please report them!

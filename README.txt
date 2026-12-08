@@ -23,8 +23,8 @@ third-party credits.
 
 # Dynamic Hair Physics
 
-*** v1.0 - RELEASED, BUT EXPECT SOME BUGS ***
-Version 1.0 is out, but it is still a young mod. Tested with vanilla
+*** v0.1 - EXPERIMENTAL, EXPECT BUGS ***
+Version 0.1 is an experimental early build. Tested with vanilla
 hairstyles and KS Hairdo's. Expect some bugs and
 visual glitches, and settings may change between updates. It uses no ESP and writes nothing to your save, so it can be
 installed or removed at any time.

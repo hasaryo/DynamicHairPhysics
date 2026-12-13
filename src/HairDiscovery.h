@@ -20,7 +20,8 @@ namespace DynamicHairPhysics::HairDiscovery
 		kNonHairName,
 		kUserExcluded,
 		kNoHeadBone,
-		kStaticNonDynamic,
+		kStaticUnreadable,     // a static mesh that cannot be animated; skipDetail says why
+		kStaticPartOfSmpHair,  // clasps, hair bands: authored to stay rigid while SMP moves the strands
 		kTooShortRough,
 		kInvalidDynamicData
 	};
@@ -35,9 +36,11 @@ namespace DynamicHairPhysics::HairDiscovery
 
 	struct HairShapeReport
 	{
-		std::string            shapeName;
-		RE::BSDynamicTriShape* shape{ nullptr };
-		SkipReason             skipReason{ SkipReason::kNone };
+		std::string     shapeName;
+		RE::BSTriShape* shape{ nullptr };
+		bool            isStatic{ false };  // a plain BSTriShape (HG Hairdos, wigs): its vertices are in its skin partition
+		SkipReason      skipReason{ SkipReason::kNone };
+		const char*     skipDetail{ nullptr };
 
 		std::uint32_t vertexCount{ 0 };
 		std::uint32_t triangleCount{ 0 };
@@ -155,7 +158,7 @@ namespace DynamicHairPhysics::HairDiscovery
 		SkeletonBoneCache                    bones{};
 		BodySurfaceProfile                   bodySurface{};
 
-		std::vector<HairShapeReport> candidateDynamicShapes;
+		std::vector<HairShapeReport> candidateShapes;
 		std::vector<HairShapeReport> allShapeReports;
 		std::uint32_t                skippedStaticCount{ 0 };
 		std::uint32_t                skippedProxyCount{ 0 };

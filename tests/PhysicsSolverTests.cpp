@@ -2,6 +2,8 @@
 #include "PhysicsSolver.h"
 #include "RestFrame.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -639,7 +641,7 @@ namespace
 
 		const EllipsoidCollider helmetShell{ true, { 0.0f, 2.2f, 6.0f }, { 7.4f, 8.8f, 7.6f } };
 		const HeadgearOverride  hg = BuildHeadgearOverrideFromPose(
-            asset, asset.referenceHeadVerts, fittedVerts, vertPins, false, true, helmetShell, -13.0f);
+            { { &asset, asset.referenceHeadVerts, fittedVerts, vertPins } }, false, true, helmetShell, -13.0f);
 
 		const ColliderSet col = MakeDefaultColliders();
 		Transform         headWorld{};
@@ -672,6 +674,56 @@ namespace
 		const auto& settledNodes = sim.GetChainCurrentNodes(0);
 		Require((settledNodes[1] - asset.chains[0].restNodes[1]).Length() < 0.15f,
 			"Node 1 must relax back toward original rest pose after headgear is cleared");
+	}
+
+	void Test_Physics_HeadgearFitOfSeveralMeshesHoldsEveryGuide()
+	{
+		// Two guides; the second one carries only hair of the second mesh, which the helmet pushes in and holds.
+		AnalyzedHairAsset hair = MakeLongChainAsset();
+		hair.chains.push_back(hair.chains[0]);
+		hair.chains[1].id = 1;
+		for (auto& node : hair.chains[1].restNodes) {
+			node.x += 8.0f;
+		}
+		const std::size_t              nodes = hair.chains[0].restNodes.size();
+		std::vector<AnalyzedHairAsset> assets(2, hair);
+		std::vector<FittedMesh>        meshes(2);
+		FittedMesh                     joined;
+		for (std::uint16_t c = 0; c < 2; ++c) {
+			for (std::size_t i = 0; i < nodes; ++i) {
+				VertexBinding b;
+				b.chainIdx[0] = c;
+				b.segIdx[0] = static_cast<std::uint8_t>((std::min)(i, nodes - 2));
+				b.weight[0] = 1.0f;
+				b.influenceCount = 1;
+				b.pinWeight = 0.0f;
+				assets[c].bindings.push_back(b);
+				hair.bindings.push_back(b);
+
+				const bool held = c == 1 && i < 3;
+				const Vec3 rest = hair.chains[c].restNodes[i];
+				for (auto* mesh : { &meshes[c], &joined }) {
+					mesh->origHeadVerts.push_back(rest);
+					mesh->fittedHeadVerts.push_back(held ? rest + Vec3{ -1.0f, 0.5f, 0.0f } : rest);
+					mesh->headgearPins.push_back(held ? 1.0f : 0.0f);
+				}
+			}
+			meshes[c].asset = &assets[c];
+		}
+		joined.asset = &hair;
+
+		const EllipsoidCollider shell{ true, { 0.0f, 2.2f, 6.0f }, { 7.4f, 8.8f, 7.6f } };
+		const auto              ov = BuildHeadgearOverrideFromPose(meshes, false, true, shell, -13.0f);
+		Require(ov.active && ov.chainNodePins.size() == 2, "The fit must cover every guide of the hair");
+		for (std::size_t i = 0; i < nodes; ++i) {
+			const bool held = i < 3;
+			Require(ov.chainNodePins[0][i] == 0.0f, "A guide the helmet does not touch must stay free");
+			Require(ov.chainNodePins[1][i] == (held ? 1.0f : 0.0f), "The second mesh's hold must reach its guide");
+			Require((ov.chainFittedRestNodes[1][i] - meshes[1].fittedHeadVerts[i]).Length() < 1e-4f, "The guide must follow the second mesh's fit");
+		}
+		const auto whole = BuildHeadgearOverrideFromPose({ joined }, false, true, shell, -13.0f);
+		Require(ov.chainNodePins == whole.chainNodePins, "Hair cut into meshes must be held like the same hair in one mesh");
+		Require(!BuildHeadgearOverrideFromPose({}, false, true, shell, -13.0f).active, "Without a fitted mesh there is no fit");
 	}
 
 	void Test_Physics_SteadyForwardRunningFrontAndBackHair()
@@ -2113,6 +2165,254 @@ namespace
 		}
 	}
 
+	// Dense long hair (two card layers, about 26k vertices, the size of a dense long hairstyle) hanging from the nape
+	// down a bare back and over the shoulders, nodding and twisting into the body. Each frame rebuilds the pushed
+	// pose the way MeshUpdater does (every vertex clamped out of the body on its own, so neighbours pushed apart
+	// stretch their edges) and relaxes it with a scratch kept across frames.
+	constexpr float kDrapeMargin = 0.40f;
+
+	struct DenseDrape
+	{
+		ColliderSet           col;
+		std::vector<Vec3>     rest;
+		std::vector<float>    weight;  // body push weight, also the relax mobility (0 above the collar)
+		std::vector<float>    side;
+		std::vector<float>    flutterAmp;
+		std::vector<float>    flutterPhase;
+		std::vector<MeshEdge> edges;
+	};
+
+	// The body clamp in the shape of MeshUpdater's: the torso surface, then the fitted neck and pauldron capsules,
+	// twice, each push scaled by the vertex's weight. True when it moved the point.
+	bool ClampDrapeToBody(const ColliderSet& a_col, float a_weight, float a_side, float a_margin, Vec3& a_io) noexcept
+	{
+		if (a_weight <= 1e-3f) {
+			return false;
+		}
+		const std::int8_t sideHint = (a_side > 0.35f) ? 1 : ((a_side < -0.35f) ? -1 : 0);
+		bool              hit = false;
+		for (int pass = 0; pass < 2; ++pass) {
+			bool hitPass = false;
+			Vec3 p = a_io;
+			if (ProjectPointOutsideTorsoSurfaceDirectional(p, a_col, a_margin, sideHint, true)) {
+				const Vec3 d = (p - a_io) * a_weight;
+				if (d.LengthSq() > 1e-6f) {
+					a_io += d;
+					hitPass = true;
+				}
+			}
+			for (const auto& cap : a_col.capsules) {
+				if (!cap.valid) {
+					continue;
+				}
+				Vec3 q = a_io;
+				if (ProjectPointOutsideCapsuleSmooth(q, cap, a_margin, a_side, true, a_col.torsoFwd, a_col.torsoRight, a_col.torsoOrigin)) {
+					const Vec3 d = (q - a_io) * a_weight;
+					if (d.LengthSq() > 1e-6f) {
+						a_io += d;
+						hitPass = true;
+					}
+				}
+			}
+			if (!hitPass) {
+				break;
+			}
+			hit = true;
+		}
+		return hit;
+	}
+
+	DenseDrape MakeDenseDrape()
+	{
+		DenseDrape d;
+		d.col = MakeBodySurfaceColliders(10.0f, 7.5f, 9.0f, 4.2f);
+
+		constexpr int kLayers = 2;
+		constexpr int kCols = 110;
+		constexpr int kRows = 120;
+		for (int layer = 0; layer < kLayers; ++layer) {
+			const auto base = static_cast<std::uint32_t>(d.rest.size());
+			for (int r = 0; r < kRows; ++r) {
+				const float rowT = static_cast<float>(r) / static_cast<float>(kRows - 1);
+				const float z = 2.0f - 46.0f * rowT;
+				for (int c = 0; c < kCols; ++c) {
+					const float colT = static_cast<float>(c) / static_cast<float>(kCols - 1);
+					const float phi = -kPi * (0.04f + 0.92f * colT);
+					const float hang = 7.2f + 0.35f * static_cast<float>(layer);
+					Vec3        p{ hang * 1.2f * std::cos(phi), -1.1f + hang * std::sin(phi), z };
+					// Back -1, fading toward the sides; the body zone fades out above the collar (MeshUpdater's zone mask).
+					const float side = -std::clamp(-std::sin(phi) * 1.6f, 0.0f, 1.0f);
+					const float zt = (p - d.col.torsoOrigin).Dot(d.col.torsoUp);
+					const float tz = std::clamp((zt - 1.0f + 1.5f) / 3.0f, 0.0f, 1.0f);
+					const float w = 1.0f - tz * tz * (3.0f - 2.0f * tz);
+					(void)ClampDrapeToBody(d.col, 1.0f, side, 0.6f + 0.35f * static_cast<float>(layer), p);  // draped at rest
+					d.rest.push_back(p);
+					d.weight.push_back(w);
+					d.side.push_back(side);
+					d.flutterAmp.push_back(0.6f * rowT);
+					d.flutterPhase.push_back(0.09f * static_cast<float>(c) + 0.9f * static_cast<float>(layer) + 2.0f * rowT);
+				}
+			}
+			auto vid = [&](int r, int c) { return base + static_cast<std::uint32_t>(r * kCols + c); };
+			auto addE = [&](std::uint32_t u, std::uint32_t v) { d.edges.push_back({ u, v, (d.rest[v] - d.rest[u]).Length() }); };
+			for (int r = 0; r < kRows; ++r) {
+				for (int c = 0; c < kCols; ++c) {
+					if (c + 1 < kCols) addE(vid(r, c), vid(r, c + 1));
+					if (r + 1 < kRows) addE(vid(r, c), vid(r + 1, c));
+					if (r + 1 < kRows && c + 1 < kCols) addE(vid(r, c), vid(r + 1, c + 1));
+				}
+			}
+		}
+		return d;
+	}
+
+	// The swung pose at time a_t: a nod into the back about the nape, a twist across the shoulders, and a slow
+	// flutter that moves the lower strands in and out.
+	void DenseDrapePose(const DenseDrape& a_d, float a_t, std::vector<Vec3>& a_out)
+	{
+		const float nod = 0.02f + 0.045f * std::sin(2.0f * kPi * a_t / 1.4f);
+		const float twist = 0.10f * std::sin(2.0f * kPi * a_t / 2.2f);
+		const Mat3  rx = RotX(nod);
+		const Mat3  rz = RotZ(twist);
+		const Vec3  pivot{ 0.0f, -2.0f, 1.0f };
+		a_out.resize(a_d.rest.size());
+		for (std::size_t i = 0; i < a_d.rest.size(); ++i) {
+			const Vec3 rel = a_d.rest[i] - pivot;
+			Vec3       p = pivot + rz.MulVec(rx.MulVec(rel));
+			Vec3       radial{ p.x, p.y + 1.1f, 0.0f };
+			const float rl = radial.Length();
+			if (rl > 1e-4f) {
+				p += radial * (a_d.flutterAmp[i] * std::sin(a_d.flutterPhase[i] + 2.0f * kPi * a_t / 0.9f) / rl);
+			}
+			a_out[i] = p;
+		}
+	}
+
+	void Test_Physics_DenseDrapedSheetRelaxBenchmark()
+	{
+		const DenseDrape d = MakeDenseDrape();
+		const std::size_t n = d.rest.size();
+
+		struct Ctx
+		{
+			const DenseDrape* d;
+		} ctx{ &d };
+		auto reproj = [](void* a_raw, std::uint32_t a_v, Vec3& a_ioP) {
+			const auto* c = static_cast<const Ctx*>(a_raw);
+			(void)ClampDrapeToBody(c->d->col, c->d->weight[a_v], c->d->side[a_v], kDrapeMargin, a_ioP);
+		};
+
+		const Vec3 torsoOrigin = d.col.torsoOrigin;
+		const Vec3 torsoFwd = d.col.torsoFwd;
+		const Vec3 torsoRight = d.col.torsoRight;
+		const Vec3 torsoUp = d.col.torsoUp;
+
+		EdgeRelaxScratch          scratch;
+		std::vector<Vec3>         input;
+		std::vector<Vec3>         pushed;
+		std::vector<Vec3>         work;
+		std::vector<Vec3>         final;
+		std::vector<std::uint8_t> collided(n, 0);
+
+		constexpr int kWarmup = 5;
+		constexpr int kFrames = 180;
+		std::vector<double> frameMs;
+		double        totalMs = 0.0;
+		double        maxMs = 0.0;
+		int           ranFrames = 0;
+		std::size_t   seedSum = 0;
+		std::size_t   movedSum = 0;
+		std::size_t   stretchedBefore = 0;
+		std::size_t   stretchedAfter = 0;
+		float         worstRatioAfter = 0.0f;
+		float         worstClip = 0.0f;
+		float         worstClipPushed = 0.0f;
+
+		const auto stretchedEdges = [&](const std::vector<Vec3>& a_p, float* a_worst) {
+			std::size_t count = 0;
+			for (const auto& e : d.edges) {
+				if (d.weight[e.u] <= 1e-4f && d.weight[e.v] <= 1e-4f) {
+					continue;
+				}
+				const float ratio = (a_p[e.v] - a_p[e.u]).Length() / e.restLen;
+				if (ratio > 1.30f) {
+					++count;
+				}
+				if (a_worst) {
+					*a_worst = (std::max)(*a_worst, ratio);
+				}
+			}
+			return count;
+		};
+
+		for (int f = 0; f < kWarmup + kFrames; ++f) {
+			const float t = static_cast<float>(f) / 60.0f;
+			DenseDrapePose(d, t, input);
+			pushed = input;
+			std::size_t seeds = 0;
+			for (std::size_t i = 0; i < n; ++i) {
+				collided[i] = ClampDrapeToBody(d.col, d.weight[i], d.side[i], kDrapeMargin, pushed[i]) ? 1 : 0;
+				seeds += collided[i];
+			}
+			work = pushed;
+
+			const auto t0 = std::chrono::steady_clock::now();
+			const bool ran = RelaxCollisionEdgeStretch(
+				work, d.rest, d.weight, d.side, d.edges, collided, torsoOrigin, torsoFwd, torsoRight, torsoUp, reproj, &ctx, scratch);
+			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+			// What MeshUpdater writes: the relaxed position of each reported vertex, the pushed one elsewhere.
+			final = pushed;
+			if (ran) {
+				for (const std::uint32_t v : scratch.movedVerts) {
+					final[v] = work[v];
+				}
+			}
+			if (f < kWarmup) {
+				continue;
+			}
+			frameMs.push_back(ms);
+			totalMs += ms;
+			maxMs = (std::max)(maxMs, ms);
+			ranFrames += ran ? 1 : 0;
+			seedSum += seeds;
+			movedSum += ran ? scratch.movedVerts.size() : 0;
+			stretchedBefore += stretchedEdges(pushed, nullptr);
+			stretchedAfter += stretchedEdges(final, &worstRatioAfter);
+
+			// How far a fully pushed vertex reaches into the torso margin: after the relax, and as the per-vertex
+			// push alone left it (the push gives up after two rounds against the shoulder domes, so it can leave a
+			// little).
+			for (std::size_t i = 0; i < n; ++i) {
+				if (d.weight[i] < 0.999f) {
+					continue;
+				}
+				float sd = 0.0f;
+				Vec3  nrm{};
+				if (EvalTorsoSurfaceSignedDist(final[i], d.col, sd, nrm)) {
+					worstClip = (std::max)(worstClip, kDrapeMargin - sd);
+				}
+				if (EvalTorsoSurfaceSignedDist(pushed[i], d.col, sd, nrm)) {
+					worstClipPushed = (std::max)(worstClipPushed, kDrapeMargin - sd);
+				}
+			}
+		}
+
+		std::sort(frameMs.begin(), frameMs.end());
+		std::printf(
+			"  [Bench] dense drape relax: %zu verts, %zu edges | avg %.3f ms, median %.3f, p95 %.3f, max %.3f | "
+			"ran %d/%d frames | avg seeds %zu, avg moved %zu | edges >1.3x: %zu before, %zu after (worst %.2fx) | "
+			"worst margin intrusion %.3f (push alone %.3f)\n",
+			n, d.edges.size(), totalMs / kFrames, frameMs[frameMs.size() / 2], frameMs[frameMs.size() * 95 / 100], maxMs,
+			ranFrames, kFrames, seedSum / kFrames, movedSum / kFrames, stretchedBefore / kFrames, stretchedAfter / kFrames,
+			worstRatioAfter, worstClip, worstClipPushed);
+
+		Require(ranFrames > kFrames / 4, "The draped sheet must tear at the collar often enough to exercise the relax");
+		Require(stretchedAfter * 10 < stretchedBefore * 6, "The relax must take out most of the edges the body push over-stretched");
+		Require(worstRatioAfter < 3.0f, "No edge of the relaxed sheet may stay torn past three times its rest length");
+		Require(worstClip <= worstClipPushed + 0.02f, "The relax must never leave hair deeper in the body than the push did");
+	}
+
 	void Test_Physics_HelmetShellDoesNotPushInteriorNodesOutward()
 	{
 		AnalyzedHairAsset asset;
@@ -2633,6 +2933,7 @@ int RunPhysicsSolverTests()
 		{ "Physics_CurledChainStabilityAndNoOscillation", Test_Physics_CurledChainStabilityAndNoOscillation },
 		{ "Physics_JumpVerticalImpulseAndSkullClamp", Test_Physics_JumpVerticalImpulseAndSkullClamp },
 		{ "Physics_HeadgearInteropPinningAndClear", Test_Physics_HeadgearInteropPinningAndClear },
+		{ "Physics_HeadgearFitOfSeveralMeshesHoldsEveryGuide", Test_Physics_HeadgearFitOfSeveralMeshesHoldsEveryGuide },
 		{ "Physics_SteadyForwardRunningFrontAndBackHair", Test_Physics_SteadyForwardRunningFrontAndBackHair },
 		{ "Physics_FrontalChestDrapedRestAndChestCollision", Test_Physics_FrontalChestDrapedRestAndChestCollision },
 		{ "Physics_BackHairNeverCrossesToFrontUnderDecelAndTorsoTwist", Test_Physics_BackHairNeverCrossesToFrontUnderDecelAndTorsoTwist },
@@ -2654,6 +2955,7 @@ int RunPhysicsSolverTests()
 		{ "Physics_RestDrapeInBindFrameNoFrontFloatOrBackClip", Test_Physics_RestDrapeInBindFrameNoFrontFloatOrBackClip },
 		{ "Physics_SmoothCapsuleProjectionNoCliffOrSideStep", Test_Physics_SmoothCapsuleProjectionNoCliffOrSideStep },
 		{ "Physics_CollisionEdgeRelaxationEliminatesShoulderRip", Test_Physics_CollisionEdgeRelaxationEliminatesShoulderRip },
+		{ "Physics_DenseDrapedSheetRelaxBenchmark", Test_Physics_DenseDrapedSheetRelaxBenchmark },
 		{ "Physics_HelmetShellDoesNotPushInteriorNodesOutward", Test_Physics_HelmetShellDoesNotPushInteriorNodesOutward },
 		{ "Physics_FinalizeTorsoGridRejectsPauldronHornsAndPreservesCollars", Test_Physics_FinalizeTorsoGridRejectsPauldronHornsAndPreservesCollars },
 		{ "Physics_TorsoTopCapProjectionContinuousNoShelfCliff", Test_Physics_TorsoTopCapProjectionContinuousNoShelfCliff },

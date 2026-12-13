@@ -11,7 +11,7 @@ end
 
 -- set project constants
 set_project("DynamicHairPhysics")
-set_version("0.1.0")
+set_version("0.2.0")
 set_license("GPL-3.0")
 set_languages("c++23")
 set_warnings("allextra")
@@ -171,5 +171,6 @@ target("DynamicHairPhysicsTests")
     set_kind("binary")
     set_default(false)
     set_arch("x64")
-    add_files("src/HairAnalyzer.cpp", "src/PhysicsSolver.cpp", "src/DhhCompatCore.cpp", "tests/HairAnalyzerTests.cpp", "tests/PhysicsSolverTests.cpp", "tests/DhhCompatTests.cpp")
+    add_files("src/HairAnalyzer.cpp", "src/PhysicsSolver.cpp", "src/DhhCompatCore.cpp", "src/StaticHairBuffers.cpp", "tests/HairAnalyzerTests.cpp", "tests/PhysicsSolverTests.cpp", "tests/DhhCompatTests.cpp", "tests/StaticHairTests.cpp")
     add_includedirs("src")
+    add_syslinks("d3d11")

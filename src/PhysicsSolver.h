@@ -208,6 +208,8 @@ namespace DynamicHairPhysics::Physics
 	// Fast on-demand PBD edge-stretch relaxation for vertices pushed over shoulders/pauldrons/arms.
 	// Early-outs at near-zero cost when no active edge exceeds stretch threshold; locks zero-mobility
 	// vertices (scalp, DHH-pinned, sentinel) and re-projects moved vertices outside colliders each pass.
+	// Works within three rings of the pushed vertices that have an over-stretched edge, and runs up to
+	// a_maxPasses passes, stopping early once a pass takes less than a tenth off the remaining stretch.
 	bool RelaxCollisionEdgeStretch(
 		std::vector<Math::Vec3>&                 a_ioHeadPos,
 		const std::vector<Math::Vec3>&           a_restHeadPos,
@@ -294,15 +296,23 @@ namespace DynamicHairPhysics::Physics
 		float                                 helmetRimMinZ{ -100.0f };
 	};
 
+	// One mesh of a hair under headgear: its own pose, the fitted one (both in head space) and how firmly the
+	// headgear holds each vertex.
+	struct FittedMesh
+	{
+		const Analysis::AnalyzedHairAsset* asset{ nullptr };
+		std::vector<Math::Vec3>            origHeadVerts;
+		std::vector<Math::Vec3>            fittedHeadVerts;
+		std::vector<float>                 headgearPins;
+	};
+
+	// Carries the fit over to the guides. The meshes are those of one hair, so they share the guides.
 	[[nodiscard]] HeadgearOverride BuildHeadgearOverrideFromPose(
-		const Analysis::AnalyzedHairAsset& a_asset,
-		const std::vector<Math::Vec3>&     a_origHeadVerts,
-		const std::vector<Math::Vec3>&     a_fittedHeadVerts,
-		const std::vector<float>&          a_vertexHeadgearPins,
-		bool                               a_isHoodMode,
-		bool                               a_hasHelmetShell,
-		const EllipsoidCollider&           a_helmetShell,
-		float                              a_helmetRimMinZ);
+		const std::vector<FittedMesh>& a_meshes,
+		bool                           a_isHoodMode,
+		bool                           a_hasHelmetShell,
+		const EllipsoidCollider&       a_helmetShell,
+		float                          a_helmetRimMinZ);
 
 	class HairPhysicsInstance
 	{

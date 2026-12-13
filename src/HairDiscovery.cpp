@@ -3,12 +3,12 @@
 #include "REMathBridge.h"
 #include "RestFrame.h"
 #include "Settings.h"
+#include "StaticHairMesh.h"
 
 #include "REX/W32/D3D11.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -171,13 +171,32 @@ namespace DynamicHairPhysics::HairDiscovery
 			       ContainsCaseInsensitive(a_name, "Breast");
 		}
 
-		bool IsNonHairPartName(std::string_view a_name)
+		// "horn" or "horns", but not the end of "thorns".
+		bool IsHornName(std::string_view a_name, std::string_view a_token)
+		{
+			for (std::size_t i = 0; i + a_token.size() <= a_name.size(); ++i) {
+				if (StartsWithCaseInsensitive(a_name.substr(i), a_token) && (i == 0 || (a_name[i - 1] != 't' && a_name[i - 1] != 'T'))) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// Horns, beards, scalp caps and clasps that come with a hair. The hair's own main part is hair whatever its
+		// name mentions ("IvoryShaved", "TheWolfNoScalp"), unless the hair is a set of horns.
+		bool IsNonHairPartName(std::string_view a_name, bool a_isMainPart)
 		{
 			if (a_name.empty()) {
 				return false;
 			}
-			constexpr std::array<std::string_view, 13> kNonHairTokens{
-				"horns", "scalp", "shaved", "beard", "mustache", "moustache", "sideburn", "stubble", "tusk", "collision", "hairpin", "barrette", "tiara"
+			if (a_isMainPart) {
+				return IsHornName(a_name, "horns");
+			}
+			if (IsHornName(a_name, "horn")) {
+				return true;
+			}
+			constexpr std::array<std::string_view, 12> kNonHairTokens{
+				"scalp", "shaved", "beard", "mustache", "moustache", "sideburn", "stubble", "tusk", "collision", "hairpin", "barrette", "tiara"
 			};
 			for (const auto tok : kNonHairTokens) {
 				if (ContainsCaseInsensitive(a_name, tok)) {
@@ -310,33 +329,7 @@ namespace DynamicHairPhysics::HairDiscovery
 			RE::BIPED_OBJECTS::kModMisc2
 		};
 
-		float HalfToFloat(std::uint16_t a_h) noexcept
-		{
-			const std::uint32_t sign = static_cast<std::uint32_t>(a_h & 0x8000u) << 16;
-			const std::uint32_t exp = (a_h >> 10) & 0x1Fu;
-			const std::uint32_t mant = a_h & 0x03FFu;
-
-			std::uint32_t outBits = 0;
-			if (exp == 0) {
-				if (mant == 0) {
-					outBits = sign;
-				} else {
-					std::uint32_t m = mant;
-					std::uint32_t e = 127 - 14;
-					while ((m & 0x0400u) == 0) {
-						m <<= 1;
-						--e;
-					}
-					m &= 0x03FFu;
-					outBits = sign | (e << 23) | (m << 13);
-				}
-			} else if (exp == 31) {
-				outBits = sign | 0x7F800000u | (mant << 13);
-			} else {
-				outBits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
-			}
-			return std::bit_cast<float>(outBits);
-		}
+		using StaticHair::HalfToFloat;
 
 		std::uint32_t ComputePositionByteWidth(RE::BSGraphics::VertexDesc& a_vdesc, std::uint32_t a_stride)
 		{
@@ -1977,8 +1970,10 @@ namespace DynamicHairPhysics::HairDiscovery
 			return "UserExcluded";
 		case SkipReason::kNoHeadBone:
 			return "NoHeadBone";
-		case SkipReason::kStaticNonDynamic:
-			return "StaticNonDynamic";
+		case SkipReason::kStaticUnreadable:
+			return "StaticUnreadable";
+		case SkipReason::kStaticPartOfSmpHair:
+			return "StaticPartOfSmpHair";
 		case SkipReason::kTooShortRough:
 			return "TooShortRough";
 		case SkipReason::kInvalidDynamicData:
@@ -2061,6 +2056,7 @@ namespace DynamicHairPhysics::HairDiscovery
 		std::vector<RE::BSGeometry*>              discoveredGeoms;
 		std::unordered_set<const RE::BSGeometry*> seenGeoms;
 		std::unordered_set<std::string>           hairPartNames;
+		std::unordered_set<std::string>           extraPartNames;
 		std::unordered_set<const RE::TESForm*>    wornArmorSet(
             res.headgearStatus.wornHeadArmors.begin(),
             res.headgearStatus.wornHeadArmors.end());
@@ -2115,6 +2111,7 @@ namespace DynamicHairPhysics::HairDiscovery
 				for (auto* extra : a_part->extraParts) {
 					if (extra && !extra->formEditorID.empty()) {
 						hairPartNames.emplace(extra->formEditorID.c_str());
+						extraPartNames.emplace(extra->formEditorID.c_str());
 					}
 				}
 			};
@@ -2211,7 +2208,8 @@ namespace DynamicHairPhysics::HairDiscovery
 			report.shapeName = SafeStr(geom->name.c_str());
 			report.isLikelyHairlineCompanion = IsLikelyHairlineName(report.shapeName);
 
-			if (IsNonHairPartName(report.shapeName)) {
+			const bool isMainPart = hairPartNames.contains(report.shapeName) && !extraPartNames.contains(report.shapeName);
+			if (IsNonHairPartName(report.shapeName, isMainPart)) {
 				report.skipReason = SkipReason::kNonHairName;
 				res.allShapeReports.push_back(std::move(report));
 				continue;
@@ -2270,23 +2268,23 @@ namespace DynamicHairPhysics::HairDiscovery
 				continue;
 			}
 
-			auto* dynShape = geom->AsDynamicTriShape();
-			if (!dynShape) {
-				if (auto* tri = geom->AsTriShape()) {
-					const auto& ts = tri->GetTrishapeRuntimeData();
-					report.vertexCount = ts.vertexCount;
-					report.triangleCount = ts.triangleCount;
+			auto*              dynShape = geom->AsDynamicTriShape();
+			auto*              triShape = dynShape ? dynShape : geom->AsTriShape();
+			StaticHair::Source staticSource;
+			report.isStatic = !dynShape;
+			if (report.isStatic) {
+				report.skipDetail = triShape ? StaticHair::ReadSource(*triShape, staticSource) : "not a triangle mesh";
+				if (report.skipDetail) {
+					report.skipReason = SkipReason::kStaticUnreadable;
+					++res.skippedStaticCount;
+					res.allShapeReports.push_back(std::move(report));
+					continue;
 				}
-				report.skipReason = SkipReason::kStaticNonDynamic;
-				++res.skippedStaticCount;
-				res.allShapeReports.push_back(std::move(report));
-				continue;
 			}
 
-			report.shape = dynShape;
-			const auto& tsData = dynShape->GetTrishapeRuntimeData();
-			auto&       dynData = dynShape->GetDynamicTrishapeRuntimeData();
-			report.vertexCount = tsData.vertexCount;
+			report.shape = triShape;
+			const auto& tsData = triShape->GetTrishapeRuntimeData();
+			report.vertexCount = report.isStatic ? staticSource.layout.vertexCount : tsData.vertexCount;
 			report.triangleCount = tsData.triangleCount;
 
 			if (report.vertexCount == 0) {
@@ -2350,7 +2348,7 @@ namespace DynamicHairPhysics::HairDiscovery
 
 				if (a_td->rawIndexData) {
 					idxPtr = a_td->rawIndexData;
-					if (a_td->indexBuffer) {
+					if (a_td->indexBuffer && !report.isStatic) {
 						REX::W32::D3D11_BUFFER_DESC ibDesc{};
 						reinterpret_cast<REX::W32::ID3D11Buffer*>(a_td->indexBuffer)->GetDesc(&ibDesc);
 						if (ibDesc.byteWidth >= 6) {
@@ -2431,48 +2429,50 @@ namespace DynamicHairPhysics::HairDiscovery
 			}
 			report.triangleCount = static_cast<std::uint32_t>(report.triIndices.size() / 3u);
 
-			// Read rest positions (preferring captured rest pose if MeshUpdater already modified dynamicData)
-			bool validDynData = false;
-			const void* dynPtr = nullptr;
-			{
-				RE::BSSpinLockGuard locker(dynData.lock);
-				dynPtr = dynData.dynamicData;
-			}
-
-			std::vector<Math::Vec3> origPositions;
-			if (dynPtr && MeshUpdater::TryGetOriginalPositions(res.actorFormID, dynShape, dynPtr, origPositions) &&
-			    origPositions.size() == report.vertexCount) {
+			// Read rest positions: the authored ones for static hair, else the captured rest pose if MeshUpdater already
+			// modified dynamicData, else dynamicData.
+			const auto addRestPosition = [&](std::uint32_t a_v, const Math::Vec3& a_pos) {
+				if (a_pos.IsFinite()) {
+					const Math::Vec3 pHead = Math::FromNi(report.skinToHeadBone * RE::NiPoint3(a_pos.x, a_pos.y, a_pos.z));
+					report.headVerts[a_v] = pHead;
+					report.headSpaceAABB.Expand(pHead);
+				}
+			};
+			if (report.isStatic) {
+				std::vector<StaticHair::Position> positions(report.vertexCount);
+				StaticHair::ReadPositions(staticSource.layout, staticSource.vertices, positions.data());
 				report.headVerts.resize(report.vertexCount);
 				for (std::uint32_t v = 0; v < report.vertexCount; ++v) {
-					const auto& op = origPositions[v];
-					if (op.IsFinite()) {
-						const Math::Vec3 pHead = Math::FromNi(report.skinToHeadBone * RE::NiPoint3(op.x, op.y, op.z));
-						report.headVerts[v] = pHead;
-						report.headSpaceAABB.Expand(pHead);
-					}
+					addRestPosition(v, { positions[v][0], positions[v][1], positions[v][2] });
 				}
-				validDynData = report.headSpaceAABB.IsValid();
 			} else {
-				RE::BSSpinLockGuard locker(dynData.lock);
-				if (dynData.dynamicData &&
-				    dynData.dataSize >= static_cast<std::uint32_t>(report.vertexCount) * 16u) {
+				auto&       dynData = dynShape->GetDynamicTrishapeRuntimeData();
+				const void* dynPtr = nullptr;
+				{
+					RE::BSSpinLockGuard locker(dynData.lock);
+					dynPtr = dynData.dynamicData;
+				}
+				std::vector<Math::Vec3> origPositions;
+				if (dynPtr && MeshUpdater::TryGetOriginalPositions(res.actorFormID, dynShape, dynPtr, origPositions) &&
+				    origPositions.size() == report.vertexCount) {
 					report.headVerts.resize(report.vertexCount);
-					const auto* floats = static_cast<const float*>(dynData.dynamicData);
 					for (std::uint32_t v = 0; v < report.vertexCount; ++v) {
-						const float x = floats[v * 4 + 0];
-						const float y = floats[v * 4 + 1];
-						const float z = floats[v * 4 + 2];
-						if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
-							const Math::Vec3 pHead = Math::FromNi(report.skinToHeadBone * RE::NiPoint3(x, y, z));
-							report.headVerts[v] = pHead;
-							report.headSpaceAABB.Expand(pHead);
+						addRestPosition(v, origPositions[v]);
+					}
+				} else {
+					RE::BSSpinLockGuard locker(dynData.lock);
+					if (dynData.dynamicData &&
+					    dynData.dataSize >= static_cast<std::uint32_t>(report.vertexCount) * 16u) {
+						report.headVerts.resize(report.vertexCount);
+						const auto* floats = static_cast<const float*>(dynData.dynamicData);
+						for (std::uint32_t v = 0; v < report.vertexCount; ++v) {
+							addRestPosition(v, { floats[v * 4 + 0], floats[v * 4 + 1], floats[v * 4 + 2] });
 						}
 					}
-					validDynData = report.headSpaceAABB.IsValid();
 				}
 			}
 
-			if (!validDynData) {
+			if (!report.headSpaceAABB.IsValid()) {
 				report.skipReason = SkipReason::kInvalidDynamicData;
 				res.allShapeReports.push_back(std::move(report));
 				continue;
@@ -2486,8 +2486,22 @@ namespace DynamicHairPhysics::HairDiscovery
 			}
 
 			report.skipReason = SkipReason::kNone;
-			res.candidateDynamicShapes.push_back(report);
 			res.allShapeReports.push_back(std::move(report));
+		}
+
+		const bool hasSmpStrands = std::any_of(res.allShapeReports.begin(), res.allShapeReports.end(), [](const HairShapeReport& a_r) {
+			return a_r.skipReason == SkipReason::kAlreadySmpBones || a_r.skipReason == SkipReason::kAlreadySmpExtraData;
+		});
+		for (auto& report : res.allShapeReports) {
+			if (report.skipReason != SkipReason::kNone) {
+				continue;
+			}
+			if (hasSmpStrands && report.isStatic) {
+				report.skipReason = SkipReason::kStaticPartOfSmpHair;
+				++res.skippedStaticCount;
+				continue;
+			}
+			res.candidateShapes.push_back(report);
 		}
 
 		return res;

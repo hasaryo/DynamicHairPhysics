@@ -30,7 +30,7 @@ namespace DynamicHairPhysics::HeadgearInterop
 
 		struct ActorInteropState
 		{
-			std::unordered_map<const RE::BSDynamicTriShape*, CachedInteropPose> shapes;
+			std::unordered_map<const RE::BSTriShape*, CachedInteropPose>        shapes;
 		};
 
 		std::atomic<bool>          g_dhhModulePresent{ false };
@@ -188,7 +188,7 @@ namespace DynamicHairPhysics::HeadgearInterop
 					    payload->shapePtr != nullptr &&
 					    payload->vertexCount > 0 &&
 					    payload->fittedHeadPositions != nullptr) {
-						const auto*       shape = static_cast<const RE::BSDynamicTriShape*>(payload->shapePtr);
+						const auto*       shape = static_cast<const RE::BSTriShape*>(payload->shapePtr);
 						CachedInteropPose entry;
 						entry.headgearFormID = payload->headgearFormID;
 						entry.shapeName = (payload->shapeName && payload->shapeName[0] != '\0') ? payload->shapeName : "";
@@ -267,7 +267,7 @@ namespace DynamicHairPhysics::HeadgearInterop
 					    payload->outSkinPositions != nullptr &&
 					    payload->vertexCount > 0) {
 						std::vector<Math::Vec3> origPos;
-						const auto*             shape = static_cast<const RE::BSDynamicTriShape*>(payload->shapePtr);
+						const auto*             shape = static_cast<const RE::BSTriShape*>(payload->shapePtr);
 						if (MeshUpdater::TryGetOriginalPositions(
 								payload->actorFormID,
 								shape,
@@ -414,7 +414,7 @@ namespace DynamicHairPhysics::HeadgearInterop
 
 	bool TryGetInteropPose(
 		RE::FormID                   a_actorID,
-		const RE::BSDynamicTriShape* a_shape,
+		const RE::BSTriShape*        a_shape,
 		CachedInteropPose&           a_outPose)
 	{
 		if (a_actorID == 0 || !a_shape) {
@@ -435,7 +435,7 @@ namespace DynamicHairPhysics::HeadgearInterop
 
 	void SendInteropClaim(
 		RE::FormID                   a_actorID,
-		const RE::BSDynamicTriShape* a_shape,
+		const RE::BSTriShape*        a_shape,
 		std::uint32_t                a_vertexCount)
 	{
 		if (!g_interopActive.load(std::memory_order_acquire) || a_actorID == 0 || !a_shape) {
@@ -456,7 +456,7 @@ namespace DynamicHairPhysics::HeadgearInterop
 
 	void SendInteropRelease(
 		RE::FormID                   a_actorID,
-		const RE::BSDynamicTriShape* a_shape)
+		const RE::BSTriShape*        a_shape)
 	{
 		if (!g_interopActive.load(std::memory_order_acquire) || a_actorID == 0) {
 			return;

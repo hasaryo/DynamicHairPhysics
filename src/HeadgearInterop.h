@@ -75,17 +75,17 @@ namespace DynamicHairPhysics::HeadgearInterop
 
 	[[nodiscard]] bool TryGetInteropPose(
 		RE::FormID                   a_actorID,
-		const RE::BSDynamicTriShape* a_shape,
+		const RE::BSTriShape*        a_shape,
 		CachedInteropPose&           a_outPose);
 
 	void SendInteropClaim(
 		RE::FormID                   a_actorID,
-		const RE::BSDynamicTriShape* a_shape,
+		const RE::BSTriShape*        a_shape,
 		std::uint32_t                a_vertexCount);
 
 	void SendInteropRelease(
 		RE::FormID                   a_actorID,
-		const RE::BSDynamicTriShape* a_shape);
+		const RE::BSTriShape*        a_shape);
 
 	void SendPoseResendRequest(RE::FormID a_actorID);
 

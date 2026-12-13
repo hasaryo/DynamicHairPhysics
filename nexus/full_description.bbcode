@@ -1,14 +1,14 @@
 [center][b][size=5]Dynamic Hair Physics[/size][/b][/center]
-[center][b][size=3][color=#ff9900]v0.1 EXPERIMENTAL · EXPECT BUGS[/color][/size][/b][/center]
+[center][b][size=3][color=#ff9900]v0.2 EXPERIMENTAL · EXPECT BUGS[/color][/size][/b][/center]
 [center][/center]
 [i]Real-time physics for static hair, added at runtime. No offline patcher, no generated NIF/XML files and no HDT-SMP dependency.[/i]
 
 [line]
 
 [center][size=4][b][color=#ff9900]⚠ Please read before downloading ⚠[/color][/b][/size][/center]
-[b]Dynamic Hair Physics 0.1 is an experimental release[/b], an early build, and [b]you should expect bugs[/b]. Feedback and bug reports keep shaping future updates.
+[b]Dynamic Hair Physics 0.2 is an experimental release[/b], an early build, and [b]you should expect bugs[/b]. Feedback and bug reports keep shaping future updates.
 [list]
-[*]It has been tested with [b]vanilla hairstyles and KS Hairdo's[/b], on a small set of setups and game versions. Many combinations have [b]never[/b] been tested.[/*]
+[*]It has been tested with [b]vanilla hairstyles, KS Hairdo's and some HG Hairdos styles[/b], on a small set of setups and game versions. Many combinations have [b]never[/b] been tested.[/*]
 [*]Expect [b]visual glitches[/b]: stretched or jittery strands, hair clipping into the body, odd motion on some styles, or hair that gets no physics at all.[/*]
 [*]Settings, defaults and behavior [b]can change a lot[/b] between updates. Your INI may need to be reset after an update.[/*]
 [*]Detailed debug logging is [b]off by default[/b]. Turn on [font=Courier New]bDebugLogging[/font] in the INI before reporting a bug.[/*]
@@ -45,7 +45,7 @@ Most hairstyles in Skyrim are static. They sit on the head like a helmet and nev
 [*][b]HDT-SMP / FSMP Hairs:[/b] Hairs that already use SMP physics are detected and left alone. The two can run side by side.[/*]
 [*][b]RaceMenu / High Poly Head:[/b] The head collider is fitted to the live face mesh at runtime.[/*]
 [*][b]Wigs:[/b] Wig armors are discovered and can be simulated like regular hair.[/*]
-[*][b]Tested hairstyles:[/b] Vanilla hairstyles and [b]KS Hairdo's[/b].[/*]
+[*][b]Tested hairstyles:[/b] Vanilla hairstyles, [b]KS Hairdo's[/b] and [b]HG Hairdos[/b] (tested on some HG styles; it should work fine with most of them).[/*]
 [*][b]Untested:[/b] Other modded hair packs, unusual skeletons, custom races and creature-like races. Reports are very welcome.[/*]
 [/list]
 [line]
@@ -98,6 +98,7 @@ Your feedback matters a lot. When reporting a problem, please include:
 [*]Your [font=Courier New]DynamicHairPhysics.log[/font] (found in [font=Courier New]Documents\My Games\Skyrim Special Edition\SKSE\[/font])[/*]
 [*]A screenshot or short clip if the issue is visual[/*]
 [/list]
+You can post reports in the Nexus Bugs tab or open an issue on [url=https://github.com/hasaryo/DynamicHairPhysics/issues]GitHub[/url].
 [line]
 
 [size=4][b]FAQ[/b][/size]
@@ -119,6 +120,7 @@ Dynamic Hair Physics statically links [url=https://github.com/alandtse/CommonLib
 [*][b]SMP Hair Auto:[/b] The hair segmentation and rigging logic includes code ported from and informed by [url=https://github.com/traugdor/SMP-Hair-Auto]SMP Hair Auto[/url], Copyright (C) 2026 traugdor, licensed under the [url=https://www.gnu.org/licenses/gpl-3.0.en.html]GNU GPL v3 or later[/url]. Dynamic Hair Physics is a separate runtime SKSE plugin, not a version of that tool. It does not include any of SMP Hair Auto's BodySlide collision assets.[/*]
 [*][b]Special Thanks:[/b] [url=https://github.com/alandtse]alandtse[/url] for CommonLibSSE-NG and the Skyrim VR groundwork.[/*]
 [*][b]Official License Text:[/b] [url=https://www.gnu.org/licenses/gpl-3.0.en.html]GNU General Public License v3.0[/url][/*]
+[*][b]Source Code:[/b] [url=https://github.com/hasaryo/DynamicHairPhysics]github.com/hasaryo/DynamicHairPhysics[/url] (also included as the Source.zip download on this page).[/*]
 [/list]
 [line]
 

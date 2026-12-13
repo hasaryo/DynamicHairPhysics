@@ -1,4 +1,5 @@
 #include "DhhCompat.h"
+#include "StaticHairBuffers.h"
 
 #include "REX/W32/D3D11.h"
 
@@ -13,7 +14,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -298,33 +298,7 @@ namespace DynamicHairPhysics::DhhCompat
 		// -----------------------------------------------------------------------------------------
 		// Geometry (DHH HairSolver helpers)
 		// -----------------------------------------------------------------------------------------
-		float HalfToFloat(std::uint16_t a_h) noexcept
-		{
-			const std::uint32_t sign = static_cast<std::uint32_t>(a_h & 0x8000u) << 16;
-			const std::uint32_t exp = (a_h >> 10) & 0x1Fu;
-			const std::uint32_t mant = a_h & 0x03FFu;
-
-			std::uint32_t outBits = 0;
-			if (exp == 0) {
-				if (mant == 0) {
-					outBits = sign;
-				} else {
-					std::uint32_t m = mant;
-					std::uint32_t e = 127 - 14;
-					while ((m & 0x0400u) == 0) {
-						m <<= 1;
-						--e;
-					}
-					m &= 0x03FFu;
-					outBits = sign | (e << 23) | (m << 13);
-				}
-			} else if (exp == 31) {
-				outBits = sign | 0x7F800000u | (mant << 13);
-			} else {
-				outBits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
-			}
-			return std::bit_cast<float>(outBits);
-		}
+		using StaticHair::HalfToFloat;
 
 		bool FindHeadBoneSkinToBone(RE::BSGeometry* a_geom, RE::NiTransform& a_outSkinToBone)
 		{

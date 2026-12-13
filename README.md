@@ -23,7 +23,7 @@ Universal SKSE plugin (CommonLibSSE-NG) that adds native, real-time hair physics
 
 ## Features (Phase 1 — Scaffold & Runtime Inspection)
 - Universal CommonLibSSE-NG build targeting SE (`1.5.97`), AE (`1.6.640`, `1.6.1170`, `1.7.104.0`), and VR (`1.4.15`).
-- Runtime discovery of `BSDynamicTriShape` hair meshes across FaceGen (`BSFaceGenNiNodeSkinned`), `BipedAnim`, and wig armors, while skipping existing SMP/HDT hairs, collision proxies, and non-hair parts.
+- Runtime discovery of hair meshes, both `BSDynamicTriShape` and plain skinned `BSTriShape` (e.g. HG Hairdos), across FaceGen (`BSFaceGenNiNodeSkinned`), `BipedAnim`, and wig armors, while skipping existing SMP/HDT hairs, collision proxies, and non-hair parts.
 - Live skeleton collision bone caching (`Head`, `Neck`, `Spine2`, `Spine1`, `L/R Clavicle`, `L/R UpperArm`, `L/R Forearm`) and live `kFace` head ellipsoid fitting.
 - Clean `DynamicHelmetHair` interoperability contract (`HeadgearInterop`) with safe fallback for legacy builds.
 - In-game SKSE Menu Framework (SMF) settings & live Phase 1 inspection panel.

@@ -1022,35 +1022,59 @@ namespace DynamicHairPhysics::Physics
 			}
 		}
 
-		// A collision push stretches the edges at the pushed vertices before any other. When none of those is
-		// over-stretched there is nothing to relax.
-		{
-			bool directStretch = false;
+		// A collision push stretches the edges at the pushed vertices before any other, so the relax grows from the
+		// pushed vertices that have an over-stretched edge. On dense hair most of a contact patch is pushed out
+		// evenly and keeps its edge lengths; growing rings from all of it would make the relax walk the whole patch
+		// for a few torn spots. When no pushed vertex has an over-stretched edge there is nothing to relax.
+		// Each seed kept is marked as part of this relax.
+		if (S.seeds.size() * 8 > n) {
+			// Much of the mesh was pushed: one walk down the edge list measures each edge once, in memory order.
+			S.seeds.clear();
+			for (const auto& e : a_edges) {
+				if (e.u >= n || e.v >= n) {
+					continue;
+				}
+				const bool pushedU = a_collidedFlags[e.u] != 0;
+				const bool pushedV = a_collidedFlags[e.v] != 0;
+				if (!pushedU && !pushedV) {
+					continue;
+				}
+				const float thresh = e.restLen * 1.25f;
+				if ((a_ioHeadPos[e.v] - a_ioHeadPos[e.u]).LengthSq() <= thresh * thresh) {
+					continue;
+				}
+				if (pushedU && S.vertMark[e.u] != stamp) {
+					S.vertMark[e.u] = stamp;
+					S.seeds.push_back(e.u);
+				}
+				if (pushedV && S.vertMark[e.v] != stamp) {
+					S.vertMark[e.v] = stamp;
+					S.seeds.push_back(e.v);
+				}
+			}
+		} else {
+			std::size_t kept = 0;
 			for (const std::uint32_t s : S.seeds) {
-				for (std::uint32_t k = S.adjStart[s]; k < S.adjStart[s + 1] && !directStretch; ++k) {
+				for (std::uint32_t k = S.adjStart[s]; k < S.adjStart[s + 1]; ++k) {
 					const auto& e = a_edges[S.adjList[k]];
 					const float curSq = (a_ioHeadPos[e.v] - a_ioHeadPos[e.u]).LengthSq();
 					const float thresh = e.restLen * 1.25f;
 					if (curSq > thresh * thresh) {
-						directStretch = true;
+						S.vertMark[s] = stamp;
+						S.seeds[kept++] = s;
+						break;
 					}
 				}
-				if (directStretch) {
-					break;
-				}
 			}
-			if (!directStretch) {
-				S.movedVerts.clear();
-				return false;
-			}
+			S.seeds.resize(kept);
+		}
+		if (S.seeds.empty()) {
+			S.movedVerts.clear();
+			return false;
 		}
 
-		// Three rings of neighbours around the collided vertices (breadth-first: only the new ring expands).
-		S.ringVerts.clear();
-		for (const std::uint32_t s : S.seeds) {
-			S.vertMark[s] = stamp;
-			S.ringVerts.push_back(s);
-		}
+		// Three rings of neighbours around those vertices (breadth-first: only the new ring expands).
+		S.ringVerts.assign(S.seeds.begin(), S.seeds.end());
 		std::size_t frontierBegin = 0;
 		for (int ring = 0; ring < 3; ++ring) {
 			const std::size_t frontierEnd = S.ringVerts.size();
@@ -1172,6 +1196,7 @@ namespace DynamicHairPhysics::Physics
 		constexpr std::uint32_t kEndOfPass = 0xFFFFFFFFu;
 
 		const bool hasSide = (a_sideStrength.size() == n);
+		float      prevExcess = 0.0f;
 
 		for (int pass = 0; pass < a_maxPasses; ++pass) {
 			bool                passStretched = false;
@@ -1342,6 +1367,29 @@ namespace DynamicHairPhysics::Physics
 				}
 			}
 
+			// Stop once the relax and the re-projection have settled against each other. The edges the next pass
+			// would measure hold all the stretch left; when this pass took less than a tenth off it (an edge pulled
+			// in and the collider pushing it back out), more passes would only repeat that. A pass that lifted
+			// vertices along the arc always gets the next pass to smooth them in. Every pass ends re-projected, so
+			// stopping early never leaves a vertex inside a collider.
+			if (pass + 1 < a_maxPasses) {
+				float excess = 0.0f;
+				for (std::size_t w = 0; w < words; ++w) {
+					for (std::uint64_t bits = S.nextBits[w] & S.activeBits[w]; bits != 0; bits &= bits - 1) {
+						const auto& e = a_edges[(w << 6) + static_cast<std::size_t>(std::countr_zero(bits))];
+						const float maxL = e.restLen * 1.25f;
+						const float curSq = (a_ioHeadPos[e.v] - a_ioHeadPos[e.u]).LengthSq();
+						if (curSq > maxL * maxL) {
+							excess += std::sqrt(curSq) - maxL;
+						}
+					}
+				}
+				if (excess <= 0.0f || (!anyArcNudge && pass > 0 && excess > prevExcess * 0.9f)) {
+					break;
+				}
+				prevExcess = excess;
+			}
+
 			// The next pass measures what this one flagged.
 			std::swap(S.curBits, S.nextBits);
 			std::fill(S.nextBits.begin(), S.nextBits.end(), 0ull);
@@ -1391,23 +1439,24 @@ namespace DynamicHairPhysics::Physics
 	}
 
 	HeadgearOverride BuildHeadgearOverrideFromPose(
-		const Analysis::AnalyzedHairAsset& a_asset,
-		const std::vector<Math::Vec3>&     a_origHeadVerts,
-		const std::vector<Math::Vec3>&     a_fittedHeadVerts,
-		const std::vector<float>&          a_vertexHeadgearPins,
-		bool                               a_isHoodMode,
-		bool                               a_hasHelmetShell,
-		const EllipsoidCollider&           a_helmetShell,
-		float                              a_helmetRimMinZ)
+		const std::vector<FittedMesh>& a_meshes,
+		bool                           a_isHoodMode,
+		bool                           a_hasHelmetShell,
+		const EllipsoidCollider&       a_helmetShell,
+		float                          a_helmetRimMinZ)
 	{
 		HeadgearOverride ov;
-		ov.active = !a_asset.chains.empty();
+		if (a_meshes.empty()) {
+			return ov;
+		}
+		const auto& chains = a_meshes.front().asset->chains;
+		ov.active = !chains.empty();
 		ov.isHoodMode = a_isHoodMode;
 		ov.hasHelmetShell = a_hasHelmetShell && a_helmetShell.valid;
 		ov.helmetShell = a_helmetShell;
 		ov.helmetRimMinZ = a_helmetRimMinZ;
 
-		const std::size_t chainCount = a_asset.chains.size();
+		const std::size_t chainCount = chains.size();
 		ov.chainNodePins.resize(chainCount);
 		ov.chainFittedRestNodes.resize(chainCount);
 
@@ -1416,26 +1465,28 @@ namespace DynamicHairPhysics::Physics
 		std::vector<std::vector<Math::Vec3>> deltaAccums(chainCount);
 
 		for (std::size_t c = 0; c < chainCount; ++c) {
-			const std::size_t n = a_asset.chains[c].restNodes.size();
+			const std::size_t n = chains[c].restNodes.size();
 			ov.chainNodePins[c].assign(n, 0.0f);
-			ov.chainFittedRestNodes[c] = a_asset.chains[c].restNodes;
+			ov.chainFittedRestNodes[c] = chains[c].restNodes;
 			wSums[c].assign(n, 0.0f);
 			pinAccums[c].assign(n, 0.0f);
 			deltaAccums[c].assign(n, Math::Vec3{});
 		}
 
-		const std::size_t vertCount = a_asset.bindings.size();
-		const bool        hasDeltas = (a_origHeadVerts.size() == vertCount && a_fittedHeadVerts.size() == vertCount);
-		const bool        hasPins = (a_vertexHeadgearPins.size() == vertCount);
-
-		if (hasPins || hasDeltas) {
+		for (const auto& mesh : a_meshes) {
+			const std::size_t vertCount = mesh.asset->bindings.size();
+			const bool        hasDeltas = (mesh.origHeadVerts.size() == vertCount && mesh.fittedHeadVerts.size() == vertCount);
+			const bool        hasPins = (mesh.headgearPins.size() == vertCount);
+			if (!hasPins && !hasDeltas) {
+				continue;
+			}
 			for (std::size_t v = 0; v < vertCount; ++v) {
-				const auto& b = a_asset.bindings[v];
+				const auto& b = mesh.asset->bindings[v];
 				if (b.influenceCount == 0) {
 					continue;
 				}
-				const float      vPin = hasPins ? std::clamp(a_vertexHeadgearPins[v], 0.0f, 1.0f) : 0.0f;
-				const Math::Vec3 vDelta = hasDeltas ? (a_fittedHeadVerts[v] - a_origHeadVerts[v]) : Math::Vec3{};
+				const float      vPin = hasPins ? std::clamp(mesh.headgearPins[v], 0.0f, 1.0f) : 0.0f;
+				const Math::Vec3 vDelta = hasDeltas ? (mesh.fittedHeadVerts[v] - mesh.origHeadVerts[v]) : Math::Vec3{};
 
 				for (std::uint8_t k = 0; k < b.influenceCount; ++k) {
 					const std::uint16_t cid = b.chainIdx[k];
@@ -1443,7 +1494,7 @@ namespace DynamicHairPhysics::Physics
 					if (cid >= chainCount || bw <= 1e-5f) {
 						continue;
 					}
-					const std::size_t nNodes = a_asset.chains[cid].restNodes.size();
+					const std::size_t nNodes = chains[cid].restNodes.size();
 					if (nNodes == 0) {
 						continue;
 					}
@@ -1451,12 +1502,12 @@ namespace DynamicHairPhysics::Physics
 					const std::size_t n1 = (std::min)(n0 + 1, nNodes - 1);
 					float             tSeg = 0.5f;
 					if (n1 != n0 && hasDeltas) {
-						const Math::Vec3 p0 = a_asset.chains[cid].restNodes[n0];
-						const Math::Vec3 p1 = a_asset.chains[cid].restNodes[n1];
+						const Math::Vec3 p0 = chains[cid].restNodes[n0];
+						const Math::Vec3 p1 = chains[cid].restNodes[n1];
 						const Math::Vec3 seg = p1 - p0;
 						const float      segSq = seg.LengthSq();
 						if (segSq > 1e-6f) {
-							tSeg = std::clamp((a_origHeadVerts[v] - p0).Dot(seg) / segSq, 0.0f, 1.0f);
+							tSeg = std::clamp((mesh.origHeadVerts[v] - p0).Dot(seg) / segSq, 0.0f, 1.0f);
 						}
 					}
 					const float hw0 = bw * (1.0f - tSeg);
@@ -1474,37 +1525,37 @@ namespace DynamicHairPhysics::Physics
 					}
 				}
 			}
+		}
 
-			for (std::size_t c = 0; c < chainCount; ++c) {
-				const std::size_t n = a_asset.chains[c].restNodes.size();
-				for (std::size_t j = 0; j < n; ++j) {
-					if (wSums[c][j] > 1e-5f) {
-						const float inv = 1.0f / wSums[c][j];
-						float       nodePin = std::clamp(pinAccums[c][j] * inv, 0.0f, 1.0f);
-						// Strongly lock nodes mostly inside the helmet so upper segments don't swing and shear rim hair
-						if (nodePin >= 0.78f) {
-							nodePin = 1.0f;
-						}
-						ov.chainNodePins[c][j] = nodePin;
-						ov.chainFittedRestNodes[c][j] = a_asset.chains[c].restNodes[j] + (deltaAccums[c][j] * inv);
+		for (std::size_t c = 0; c < chainCount; ++c) {
+			const std::size_t n = chains[c].restNodes.size();
+			for (std::size_t j = 0; j < n; ++j) {
+				if (wSums[c][j] > 1e-5f) {
+					const float inv = 1.0f / wSums[c][j];
+					float       nodePin = std::clamp(pinAccums[c][j] * inv, 0.0f, 1.0f);
+					// Strongly lock nodes mostly inside the helmet so upper segments don't swing and shear rim hair
+					if (nodePin >= 0.78f) {
+						nodePin = 1.0f;
 					}
+					ov.chainNodePins[c][j] = nodePin;
+					ov.chainFittedRestNodes[c][j] = chains[c].restNodes[j] + (deltaAccums[c][j] * inv);
 				}
-				// Ensure the root node is locked when any upper nodes are pinned
-				if (n >= 2 && ov.chainNodePins[c][1] > ov.chainNodePins[c][0]) {
-					ov.chainNodePins[c][0] = ov.chainNodePins[c][1];
-				}
-				// Prevent degenerate collapsed rest segments when DHH pushes upper nodes sharply inward
-				for (std::size_t j = 1; j < n; ++j) {
-					const float origLen = (a_asset.chains[c].restNodes[j] - a_asset.chains[c].restNodes[j - 1]).Length();
-					const float minLen = origLen * 0.35f;
-					const Math::Vec3 seg = ov.chainFittedRestNodes[c][j] - ov.chainFittedRestNodes[c][j - 1];
-					const float      segLen = seg.Length();
-					if (origLen > 1e-3f && segLen < minLen) {
-						const Math::Vec3 dir = (segLen > 1e-4f)
-						                           ? (seg * (1.0f / segLen))
-						                           : (a_asset.chains[c].restNodes[j] - a_asset.chains[c].restNodes[j - 1]).Normalized();
-						ov.chainFittedRestNodes[c][j] = ov.chainFittedRestNodes[c][j - 1] + dir * minLen;
-					}
+			}
+			// Ensure the root node is locked when any upper nodes are pinned
+			if (n >= 2 && ov.chainNodePins[c][1] > ov.chainNodePins[c][0]) {
+				ov.chainNodePins[c][0] = ov.chainNodePins[c][1];
+			}
+			// Prevent degenerate collapsed rest segments when DHH pushes upper nodes sharply inward
+			for (std::size_t j = 1; j < n; ++j) {
+				const float origLen = (chains[c].restNodes[j] - chains[c].restNodes[j - 1]).Length();
+				const float minLen = origLen * 0.35f;
+				const Math::Vec3 seg = ov.chainFittedRestNodes[c][j] - ov.chainFittedRestNodes[c][j - 1];
+				const float      segLen = seg.Length();
+				if (origLen > 1e-3f && segLen < minLen) {
+					const Math::Vec3 dir = (segLen > 1e-4f)
+					                           ? (seg * (1.0f / segLen))
+					                           : (chains[c].restNodes[j] - chains[c].restNodes[j - 1]).Normalized();
+					ov.chainFittedRestNodes[c][j] = ov.chainFittedRestNodes[c][j - 1] + dir * minLen;
 				}
 			}
 		}

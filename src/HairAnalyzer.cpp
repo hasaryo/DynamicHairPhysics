@@ -57,6 +57,8 @@ namespace DynamicHairPhysics::Analysis
 		constexpr float kFrontY = 2.0f;
 		constexpr float kMinRegionShare = 0.10f;
 		constexpr float kWideBackWidth = 14.0f;
+		constexpr float kFrontLockMinShare = 0.025f;
+		constexpr float kFrontLockMinHang = 12.0f;
 		constexpr float kRopeLengthMin = 12.0f;
 		constexpr float kRopeWidthMax = 6.0f;
 		constexpr float kRopeMassWidthMax = 10.0f;
@@ -177,16 +179,37 @@ namespace DynamicHairPhysics::Analysis
 				return bestIdx;
 			}
 
+			// Distance to the nearest accepted vertex, or kInf. Only distances below a_below have to be found: a caller
+			// after the minimum over many points passes its best so far, which rules out most cells.
 			template <typename Pred>
-			[[nodiscard]] float NearestDistance(const Math::Vec3& a_p, Pred&& a_accept, int a_maxRings = 4) const
+			[[nodiscard]] float NearestDistance(const Math::Vec3& a_p, Pred&& a_accept, float a_below = kInf, int a_maxRings = 4) const
 			{
 				const auto [cx, cy, cz] = Coords(a_p);
 				float bestSq = kInf;
+				float limitSq = (a_below < kInf * 0.5f) ? a_below * a_below * 1.0001f : kInf;
+				// Least squared distance along one axis to the cells a_offset away (a vertex may sit a rounding error outside).
+				const auto axisSq = [this](float a_x, std::int32_t a_cell, int a_offset) {
+					if (a_offset == 0) {
+						return 0.0f;
+					}
+					const float edge = static_cast<float>(a_cell + a_offset + (a_offset < 0 ? 1 : 0)) * _cell;
+					const float d = (std::max)(0.0f, std::abs(edge - a_x) - 1e-3f);
+					return d * d;
+				};
 				for (int r = 0; r <= a_maxRings; ++r) {
 					for (int i = -r; i <= r; ++i) {
+						const float xSq = axisSq(a_p.x, cx, i);
+						if (xSq > limitSq) {
+							continue;
+						}
 						for (int j = -r; j <= r; ++j) {
-							for (int k = -r; k <= r; ++k) {
-								if ((std::max)({ std::abs(i), std::abs(j), std::abs(k) }) != r) {
+							const float xySq = xSq + axisSq(a_p.y, cy, j);
+							if (xySq > limitSq) {
+								continue;
+							}
+							const bool wholeRow = std::abs(i) == r || std::abs(j) == r;
+							for (int k = -r; k <= r; k += (wholeRow || r == 0) ? 1 : 2 * r) {
+								if (xySq + axisSq(a_p.z, cz, k) > limitSq) {
 									continue;
 								}
 								const auto it = _cells.find(PackCellKey(cx + i, cy + j, cz + k));
@@ -198,6 +221,7 @@ namespace DynamicHairPhysics::Analysis
 										const float dSq = DistanceSq(a_p, _verts[q]);
 										if (dSq < bestSq) {
 											bestSq = dSq;
+											limitSq = (std::min)(limitSq, dSq);
 										}
 									}
 								}
@@ -971,7 +995,8 @@ namespace DynamicHairPhysics::Analysis
 					if (!a_scalp) {
 						const float d = a_anchors.NearestDistance(
 							a_verts[r],
-							[&](std::uint32_t a_j) { return a_pieceOf[a_j] != a_piece.id; });
+							[&](std::uint32_t a_j) { return a_pieceOf[a_j] != a_piece.id; },
+							attach);
 						attach = (std::min)(attach, d);
 					}
 				}
@@ -2809,8 +2834,20 @@ namespace DynamicHairPhysics::Analysis
 				};
 
 				const std::size_t minSectorVerts = (std::max<std::size_t>)(40, hangVerts.size() / 10);
-				const bool        splitFrontL = isBackGroup && frontLHang.size() >= minSectorVerts && maxDepthOf(frontLHang) >= kMinChainLength;
-				const bool        splitFrontR = isBackGroup && frontRHang.size() >= minSectorVerts && maxDepthOf(frontRHang) >= kMinChainLength;
+				// A lock draped over one shoulder onto the chest can hold only a few percent of a dense back
+				// curtain's verts (KS "Kyne": 986 of 20,524). Left on the back chain it swings with the back,
+				// through the shoulder, so a long front lock gets its own chain even below the 10% share.
+				const std::size_t minFrontLockVerts = (std::max<std::size_t>)(40, static_cast<std::size_t>(kFrontLockMinShare * static_cast<float>(hangVerts.size())));
+				auto              frontSectorSplits = [&](const std::vector<std::uint32_t>& a_vs) {
+					if (!isBackGroup) {
+						return false;
+					}
+					const float md = maxDepthOf(a_vs);
+					return (a_vs.size() >= minSectorVerts && md >= kMinChainLength) ||
+					       (a_vs.size() >= minFrontLockVerts && md >= kFrontLockMinHang);
+				};
+				const bool splitFrontL = frontSectorSplits(frontLHang);
+				const bool splitFrontR = frontSectorSplits(frontRHang);
 
 				if (!splitFrontL) {
 					backHangAll.insert(backHangAll.end(), frontLHang.begin(), frontLHang.end());
@@ -2836,15 +2873,28 @@ namespace DynamicHairPhysics::Analysis
 				}
 
 				std::vector<std::uint32_t> backLHang, backRHang;
+				double                     sumXL = 0.0;
+				double                     sumXR = 0.0;
 				for (const std::uint32_t v : backHangAll) {
 					if (a_verts[v].x > 0.0f) {
 						backLHang.push_back(v);
+						sumXL += a_verts[v].x;
 					} else {
 						backRHang.push_back(v);
+						sumXR += a_verts[v].x;
 					}
 				}
+				// Card hair often piles its layers into a few dense columns and thins toward tapered edges, so
+				// the 5th-95th percentile under-reads the curtain's width (KS "Kyne": 12.5, while it is 15-17
+				// edge to edge). The gap between the two halves' centroids is where BackL/BackR would sit, and
+				// is half the width of an evenly filled sheet, so it reads such curtains at their real width.
+				const float halfCentroidGap = (!backLHang.empty() && !backRHang.empty())
+				                                  ? static_cast<float>(sumXL / static_cast<double>(backLHang.size()) -
+				                                                       sumXR / static_cast<double>(backRHang.size()))
+				                                  : 0.0f;
+				const bool        wideBack = backXSpan > kWideBackWidth || halfCentroidGap > 0.5f * kWideBackWidth;
 				const std::size_t minBackHalf = (std::max<std::size_t>)(40, (backHangAll.size() * 15) / 100);
-				const bool        splitBackLR = (backXSpan > kWideBackWidth) &&
+				const bool        splitBackLR = wideBack &&
 				                         backLHang.size() >= minBackHalf && backRHang.size() >= minBackHalf &&
 				                         maxDepthOf(backLHang) >= kMinChainLength && maxDepthOf(backRHang) >= kMinChainLength;
 
@@ -3162,13 +3212,54 @@ namespace DynamicHairPhysics::Analysis
 			return true;
 		}
 
+		// Guide through the middle of strands that are all too thin to carry a guide of their own.
+		bool MakeCenterGuide(
+			const std::vector<std::uint32_t>& a_strands,
+			const std::vector<Math::Vec3>&    a_verts,
+			RigLine&                          a_out)
+		{
+			float topZ = -kInf;
+			for (const std::uint32_t v : a_strands) {
+				topZ = (std::max)(topZ, a_verts[v].z);
+			}
+			std::map<int, std::vector<std::uint32_t>> zBands;
+			for (const std::uint32_t v : a_strands) {
+				zBands[static_cast<int>(topZ - a_verts[v].z)].push_back(v);
+			}
+			std::vector<Math::Vec3> pts;
+			for (const auto& [_, bvs] : zBands) {
+				Math::Vec3 sum{};
+				for (const std::uint32_t v : bvs) {
+					sum += a_verts[v];
+				}
+				pts.push_back(sum * (1.0f / static_cast<float>(bvs.size())));
+			}
+			if (pts.size() < 2) {
+				return false;
+			}
+			std::vector<float> arc(pts.size(), 0.0f);
+			for (std::size_t i = 1; i < pts.size(); ++i) {
+				arc[i] = arc[i - 1] + Distance(pts[i - 1], pts[i]);
+			}
+			if (arc.back() < kMinLineLength) {
+				return false;
+			}
+			a_out.piece = -1;
+			a_out.points = std::move(pts);
+			a_out.arc = std::move(arc);
+			a_out.synthetic = true;
+			a_out.isShortHold = true;
+			return true;
+		}
+
 		// --- Short / Medium Strand Regime ---
 		void PlanShortStrandRegime(
-			const Segmentation&            a_seg,
-			const MeshGraph&               a_graph,
-			const std::vector<Math::Vec3>& a_verts,
-			const AnalyzerConfig&          a_cfg,
-			AnalyzedHairAsset&             a_out)
+			const Segmentation&               a_seg,
+			const MeshGraph&                  a_graph,
+			const std::vector<Math::Vec3>&    a_verts,
+			const std::vector<std::uint32_t>& a_partStarts,
+			const AnalyzerConfig&             a_cfg,
+			AnalyzedHairAsset&                a_out)
 		{
 			const std::size_t n = a_verts.size();
 			std::vector<RigLine> lines;
@@ -3212,8 +3303,7 @@ namespace DynamicHairPhysics::Analysis
 			// Fallback synthetic centerline if many small pieces yielded 0 lines
 			if (lines.empty()) {
 				std::vector<std::uint32_t> moving;
-				float                      topZ = -kInf;
-				std::uint32_t              biggestCard = 0;
+				RigLine                    l;
 				std::size_t                biggestSize = 0;
 				for (const auto& c : a_seg.cards) {
 					if (a_seg.pieces[c.pieceId].kind == PieceKind::kScalpCap) {
@@ -3221,43 +3311,64 @@ namespace DynamicHairPhysics::Analysis
 					}
 					if (c.verts.size() > biggestSize) {
 						biggestSize = c.verts.size();
-						biggestCard = c.id;
+						l.card = c.id;
 					}
-					for (const std::uint32_t v : c.verts) {
-						moving.push_back(v);
-						topZ = (std::max)(topZ, a_verts[v].z);
-					}
+					moving.insert(moving.end(), c.verts.begin(), c.verts.end());
 				}
-				if (!moving.empty()) {
-					std::map<int, std::vector<std::uint32_t>> zBands;
-					for (const std::uint32_t v : moving) {
-						zBands[static_cast<int>(topZ - a_verts[v].z)].push_back(v);
-					}
-					std::vector<Math::Vec3> pts;
-					for (const auto& [_, bvs] : zBands) {
-						Math::Vec3 sum{};
-						for (const std::uint32_t v : bvs) {
-							sum += a_verts[v];
+				if (MakeCenterGuide(moving, a_verts, l)) {
+					lines.push_back(std::move(l));
+				}
+			}
+
+			// Same fallback for one mesh of a larger hair: when most of its loose hair is out of reach of every
+			// guide found so far it would stay stiff, so it gets the center guide it would have had by itself.
+			std::unordered_map<std::uint32_t, std::uint32_t> centerGuideOf;  // card -> line
+			if (a_partStarts.size() > 1 && !lines.empty()) {
+				const std::size_t guideCount = lines.size();
+				for (std::size_t part = 0; part < a_partStarts.size(); ++part) {
+					const std::size_t beg = a_partStarts[part];
+					const std::size_t end = (part + 1 < a_partStarts.size()) ? a_partStarts[part + 1] : n;
+
+					std::vector<std::uint32_t>           moving;
+					std::vector<std::uint32_t>           loose;
+					std::map<std::uint32_t, std::size_t> cardSize;
+					float                                maxHang = 0.0f;
+					for (std::size_t v = beg; v < end; ++v) {
+						const std::int32_t c = a_seg.cardOf[v];
+						if (c < 0 || a_seg.pieces[a_seg.cards[static_cast<std::size_t>(c)].pieceId].kind == PieceKind::kScalpCap) {
+							continue;
 						}
-						pts.push_back(sum * (1.0f / static_cast<float>(bvs.size())));
-					}
-					if (pts.size() >= 2) {
-						std::vector<float> arc(pts.size(), 0.0f);
-						for (std::size_t i = 1; i < pts.size(); ++i) {
-							arc[i] = arc[i - 1] + Distance(pts[i - 1], pts[i]);
+						moving.push_back(static_cast<std::uint32_t>(v));
+						++cardSize[static_cast<std::uint32_t>(c)];
+						if (a_seg.hang[v] < kInf * 0.5f) {
+							maxHang = (std::max)(maxHang, a_seg.hang[v]);
 						}
-						if (arc.back() >= kMinLineLength) {
-							RigLine l;
-							l.id = 0;
-							l.card = biggestCard;
-							l.piece = -1;
-							l.points = std::move(pts);
-							l.arc = std::move(arc);
-							l.synthetic = true;
-							l.isShortHold = true;
-							lines.push_back(std::move(l));
+						if (a_seg.hang[v] > a_cfg.rigidHang + 0.5f) {
+							loose.push_back(static_cast<std::uint32_t>(v));
 						}
 					}
+					if (maxHang < a_cfg.minHangLength || loose.size() < (std::max<std::size_t>)(20, (end - beg) / 100)) {
+						continue;
+					}
+
+					const std::size_t step = (std::max<std::size_t>)(1, loose.size() / 500);
+					std::size_t       sampled = 0;
+					std::size_t       outOfReach = 0;
+					for (std::size_t i = 0; i < loose.size(); i += step, ++sampled) {
+						outOfReach += std::none_of(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(guideCount), [&](const RigLine& a_l) {
+							return a_l.Project(a_verts[loose[i]]).second <= kWispRadius;
+						});
+					}
+					RigLine l;
+					if (outOfReach * 2 <= sampled || !MakeCenterGuide(moving, a_verts, l)) {
+						continue;
+					}
+					l.id = static_cast<std::uint32_t>(lines.size());
+					l.card = std::ranges::max_element(cardSize, {}, [](const auto& a_c) { return a_c.second; })->first;
+					for (const auto& [c, _] : cardSize) {
+						centerGuideOf.emplace(c, l.id);
+					}
+					lines.push_back(std::move(l));
 				}
 			}
 
@@ -3385,17 +3496,17 @@ namespace DynamicHairPhysics::Analysis
 					if (ra == rb) {
 						continue;
 					}
-					std::vector<std::size_t> all = members[ra];
-					all.insert(all.end(), members[rb].begin(), members[rb].end());
-					float maxW = 0.0f;
-					for (const std::size_t x : all) {
-						for (const std::size_t y : all) {
-							maxW = (std::max)(maxW, Distance(lines[x].points.front(), lines[y].points.front()));
-						}
-					}
-					if (maxW <= kBundleMaxWidth) {
+					// Each bundle is within the limit by itself, so only the distances between the two can exceed it.
+					auto&       into = members[ra];
+					const auto& from = members[rb];
+					const bool  fits = std::ranges::all_of(into, [&](std::size_t a_x) {
+                        return std::ranges::all_of(from, [&](std::size_t a_y) {
+                            return Distance(lines[a_x].points.front(), lines[a_y].points.front()) <= kBundleMaxWidth;
+                        });
+                    });
+					if (fits) {
 						uf[rb] = ra;
-						members[ra] = std::move(all);
+						into.insert(into.end(), from.begin(), from.end());
 						members.erase(rb);
 					}
 				}
@@ -3682,7 +3793,14 @@ namespace DynamicHairPhysics::Analysis
 					}
 				};
 
-				if (c.parentCard >= 0) {
+				if (const auto it = centerGuideOf.find(c.id); it != centerGuideOf.end()) {
+					tryCand(lines[it->second]);
+					if (bestD > kWispRadius) {
+						bestL = -1;
+						bestD = kInf;
+					}
+				}
+				if (bestL < 0 && c.parentCard >= 0) {
 					if (const auto it = linesOfCard.find(static_cast<std::uint32_t>(c.parentCard)); it != linesOfCard.end()) {
 						for (const std::uint32_t lid : it->second) {
 							tryCand(lines[lid]);
@@ -3875,34 +3993,53 @@ namespace DynamicHairPhysics::Analysis
 			// Compute OffHeadShare (when head ellipsoid is available)
 			std::vector<float> offHeadShare(n, 1.0f);
 			if (a_graph.hasHeadDist) {
-				std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> cells;
-				auto cellKey = [](const Math::Vec3& a_p) {
-					return PackCellKey(
-						static_cast<std::int32_t>(std::floor(a_p.x / kStrandReachDist)),
-						static_cast<std::int32_t>(std::floor(a_p.y / kStrandReachDist)),
-						static_cast<std::int32_t>(std::floor(a_p.z / kStrandReachDist)));
+				struct ReachVertex
+				{
+					Math::Vec3    pos;
+					std::uint32_t id;
 				};
-				for (const std::uint32_t r : a_graph.uniqueReps) {
-					cells[cellKey(a_verts[r])].push_back(r);
-				}
+				struct ReachCell
+				{
+					std::vector<ReachVertex>   open;    // vertices whose distance may still shrink
+					std::vector<std::uint32_t> around;  // this cell and its neighbors, looked up once
+				};
+				std::vector<ReachCell>                           cells;
+				std::unordered_map<std::uint64_t, std::uint32_t> cellAt;
+				std::vector<std::uint32_t>                       cellOf(n, 0);
+				auto cellKey = [](const Math::Vec3& a_p, int a_dx = 0, int a_dy = 0, int a_dz = 0) {
+					return PackCellKey(
+						static_cast<std::int32_t>(std::floor(a_p.x / kStrandReachDist)) + a_dx,
+						static_cast<std::int32_t>(std::floor(a_p.y / kStrandReachDist)) + a_dy,
+						static_cast<std::int32_t>(std::floor(a_p.z / kStrandReachDist)) + a_dz);
+				};
 
 				std::vector<float> dist(n, kInf);
 				using Pair = std::pair<float, std::uint32_t>;
 				std::priority_queue<Pair, std::vector<Pair>, std::greater<Pair>> pq;
 				for (const std::uint32_t r : a_graph.uniqueReps) {
+					const auto [it, fresh] = cellAt.try_emplace(cellKey(a_verts[r]), static_cast<std::uint32_t>(cells.size()));
+					if (fresh) {
+						cells.emplace_back();
+					}
+					cellOf[r] = it->second;
 					if (a_graph.headDist[r] < kLiftOffDist && a_verts[r].z >= kSkullBottomZ) {
 						dist[r] = 0.0f;
 						pq.emplace(0.0f, r);
+					} else {
+						cells[it->second].open.push_back({ a_verts[r], r });
 					}
 				}
 				while (!pq.empty()) {
 					const auto [d, u] = pq.top();
+					if (d >= kLiftBlendDist) {
+						break;  // the share is 1 from here on, however far the rest is
+					}
 					pq.pop();
 					if (d > dist[u]) {
 						continue;
 					}
-					auto relax = [&](std::uint32_t a_b) {
-						const float nd = d + Distance(a_verts[u], a_verts[a_b]);
+					auto relax = [&](std::uint32_t a_b, float a_stepSq) {
+						const float nd = d + std::sqrt(a_stepSq);
 						if (nd < dist[a_b]) {
 							dist[a_b] = nd;
 							pq.emplace(nd, a_b);
@@ -3911,24 +4048,35 @@ namespace DynamicHairPhysics::Analysis
 					const std::uint32_t beg = a_graph.adjOffsets[u];
 					const std::uint32_t end = a_graph.adjOffsets[u + 1];
 					for (std::uint32_t k = beg; k < end; ++k) {
-						relax(a_graph.adjNeighbors[k]);
+						const std::uint32_t b = a_graph.adjNeighbors[k];
+						relax(b, DistanceSq(a_verts[u], a_verts[b]));
 					}
-					const auto cx = static_cast<std::int32_t>(std::floor(a_verts[u].x / kStrandReachDist));
-					const auto cy = static_cast<std::int32_t>(std::floor(a_verts[u].y / kStrandReachDist));
-					const auto cz = static_cast<std::int32_t>(std::floor(a_verts[u].z / kStrandReachDist));
-					for (int dx = -1; dx <= 1; ++dx) {
-						for (int dy = -1; dy <= 1; ++dy) {
-							for (int dz = -1; dz <= 1; ++dz) {
-								const auto it = cells.find(PackCellKey(cx + dx, cy + dy, cz + dz));
-								if (it == cells.end()) {
-									continue;
-								}
-								for (const std::uint32_t b : it->second) {
-									if (b != u && DistanceSq(a_verts[u], a_verts[b]) <= kStrandReachDist * kStrandReachDist) {
-										relax(b);
+					auto& around = cells[cellOf[u]].around;
+					if (around.empty()) {
+						for (int dx = -1; dx <= 1; ++dx) {
+							for (int dy = -1; dy <= 1; ++dy) {
+								for (int dz = -1; dz <= 1; ++dz) {
+									if (const auto it = cellAt.find(cellKey(a_verts[u], dx, dy, dz)); it != cellAt.end()) {
+										around.push_back(it->second);
 									}
 								}
 							}
+						}
+					}
+					for (const std::uint32_t c : around) {
+						auto& open = cells[c].open;
+						for (std::size_t k = 0; k < open.size();) {
+							if (open[k].id == u) {
+								// Its distance is final now. Dropping it keeps dense hair fast.
+								open[k] = open.back();
+								open.pop_back();
+								continue;
+							}
+							const float stepSq = DistanceSq(a_verts[u], open[k].pos);
+							if (stepSq <= kStrandReachDist * kStrandReachDist) {
+								relax(open[k].id, stepSq);
+							}
+							++k;
 						}
 					}
 				}
@@ -4393,7 +4541,7 @@ namespace DynamicHairPhysics::Analysis
 				asset->curlCount = seg.curlCount;
 				asset->wispCount = seg.wispCount;
 			}
-			PlanShortStrandRegime(seg, graph, a_input.headVerts, a_cfg, *asset);
+			PlanShortStrandRegime(seg, graph, a_input.headVerts, a_input.partStarts, a_cfg, *asset);
 		}
 
 		if (asset->regime != HairRegime::kRigidSkip && !asset->chains.empty()) {
@@ -4414,6 +4562,188 @@ namespace DynamicHairPhysics::Analysis
 		return asset;
 	}
 
+	namespace
+	{
+		std::uint64_t ComputeHairstyleKey(const std::vector<const HairMeshInput*>& a_meshes, const AnalyzerConfig& a_cfg) noexcept
+		{
+			std::uint64_t h = 0xcbf29ce484222325ULL ^ static_cast<std::uint64_t>(a_cfg.hasSmpStrands);
+			for (const auto* mesh : a_meshes) {
+				h = (h ^ ComputeMeshKey(*mesh, a_cfg)) * 0x100000001b3ULL;
+				h = (h ^ static_cast<std::uint64_t>(mesh->isHairline)) * 0x100000001b3ULL;
+			}
+			return h;
+		}
+
+		// True when both meshes are the same hair, vertex for vertex (a second layer, a hairline copy).
+		bool IsVertexCopy(
+			const std::vector<Math::Vec3>& a_mesh,
+			const std::vector<Math::Vec3>& a_other,
+			const AnalyzerConfig&          a_cfg) noexcept
+		{
+			const std::size_t n = a_mesh.size();
+			if (n == 0 || a_other.size() != n) {
+				return false;
+			}
+			double      distSum = 0.0;
+			std::size_t withinHalf = 0;
+			for (std::size_t i = 0; i < n; ++i) {
+				const float d = Distance(a_mesh[i], a_other[i]);
+				distSum += d;
+				if (d <= 0.50f) {
+					++withinHalf;
+				}
+			}
+			return distSum / static_cast<double>(n) <= static_cast<double>(a_cfg.duplicatePartMaxDist) &&
+			       static_cast<double>(withinHalf) >= 0.98 * static_cast<double>(n);
+		}
+
+		// The vertices of a strand mesh, as something a hairline can lie on.
+		class StrandSurface
+		{
+		public:
+			explicit StrandSurface(const std::vector<Math::Vec3>& a_verts) :
+				_verts(a_verts),
+				_grid(a_verts, AllIndices(a_verts.size()), 1.5f)
+			{}
+
+			// The nearest vertex and its distance. a_hint, the same index in a near copy of the mesh, wins a tie.
+			[[nodiscard]] std::pair<std::size_t, float> Nearest(const Math::Vec3& a_p, std::size_t a_hint) const
+			{
+				if (a_hint < _verts.size()) {
+					const float hintSq = DistanceSq(a_p, _verts[a_hint]);
+					if (hintSq <= 1e-4f) {
+						return { a_hint, std::sqrt(hintSq) };
+					}
+				}
+				std::int32_t idx = _grid.NearestIndex(a_p, 4);
+				float        bestSq = (idx >= 0) ? DistanceSq(a_p, _verts[static_cast<std::size_t>(idx)]) : kInf;
+				if (idx < 0) {
+					for (std::size_t i = 0; i < _verts.size(); ++i) {
+						const float dSq = DistanceSq(a_p, _verts[i]);
+						if (dSq < bestSq) {
+							bestSq = dSq;
+							idx = static_cast<std::int32_t>(i);
+						}
+					}
+				}
+				const float tol = std::sqrt(bestSq) + 1e-3f;
+				if (a_hint < _verts.size() && DistanceSq(a_p, _verts[a_hint]) <= tol * tol) {
+					return { a_hint, Distance(a_p, _verts[a_hint]) };
+				}
+				return { static_cast<std::size_t>(idx), std::sqrt(bestSq) };
+			}
+
+			// True when the mesh lies on this one: its vertices are, on average, as close as those of a duplicate.
+			[[nodiscard]] bool Carries(const std::vector<Math::Vec3>& a_mesh, const AnalyzerConfig& a_cfg) const
+			{
+				if (_verts.empty() || a_mesh.empty()) {
+					return false;
+				}
+				const std::size_t step = (std::max<std::size_t>)(1, a_mesh.size() / 400);
+				double            distSum = 0.0;
+				std::size_t       count = 0;
+				for (std::size_t i = 0; i < a_mesh.size(); i += step) {
+					distSum += Nearest(a_mesh[i], i).second;
+					++count;
+				}
+				return distSum / static_cast<double>(count) <= static_cast<double>(a_cfg.duplicatePartMaxDist);
+			}
+
+		private:
+			static std::vector<std::uint32_t> AllIndices(std::size_t a_count)
+			{
+				std::vector<std::uint32_t> ids(a_count);
+				std::iota(ids.begin(), ids.end(), 0);
+				return ids;
+			}
+
+			const std::vector<Math::Vec3>& _verts;
+			PointGrid                      _grid;
+		};
+
+		// A hairline lies on the scalp. One with over a quarter of its vertices below the shortest hair that gets
+		// physics hangs like strands do.
+		bool HangsLikeStrands(const HairMeshInput& a_mesh, const AnalyzerConfig& a_cfg)
+		{
+			const float z = a_cfg.rootHeight - a_cfg.minHangLength;
+			const auto  low = std::ranges::count_if(a_mesh.headVerts, [z](const Math::Vec3& a_p) { return a_p.z < z; });
+			return static_cast<std::size_t>(low) * 4 > a_mesh.headVerts.size();
+		}
+
+		// Joins the meshes, analyzes them as one hair and splits the result up again, one asset per mesh.
+		std::vector<std::shared_ptr<const AnalyzedHairAsset>> AnalyzeJoined(
+			const std::vector<const HairMeshInput*>& a_meshes,
+			const AnalyzerConfig&                    a_cfg)
+		{
+			std::vector<std::shared_ptr<const AnalyzedHairAsset>> out;
+			if (a_meshes.size() == 1) {
+				out.push_back(AnalyzeHair(*a_meshes.front(), a_cfg));
+			}
+			if (a_meshes.size() < 2) {
+				return out;
+			}
+
+			HairMeshInput hair;
+			hair.hasHeadEllipsoid = a_meshes.front()->hasHeadEllipsoid;
+			hair.headCenter = a_meshes.front()->headCenter;
+			hair.headRadii = a_meshes.front()->headRadii;
+			for (const auto* mesh : a_meshes) {
+				const auto first = static_cast<std::uint32_t>(hair.headVerts.size());
+				const auto count = static_cast<std::uint32_t>(mesh->headVerts.size());
+				hair.partStarts.push_back(first);
+				hair.headVerts.insert(hair.headVerts.end(), mesh->headVerts.begin(), mesh->headVerts.end());
+				for (std::size_t t = 0; t + 2 < mesh->triIndices.size(); t += 3) {
+					const std::uint32_t* tri = &mesh->triIndices[t];
+					if (tri[0] < count && tri[1] < count && tri[2] < count) {
+						hair.triIndices.insert(hair.triIndices.end(), { first + tri[0], first + tri[1], first + tri[2] });
+					}
+				}
+			}
+
+			// Nobody else has this asset yet: take the per-vertex data out, the rest is the same for every mesh.
+			const auto whole = std::const_pointer_cast<AnalyzedHairAsset>(AnalyzeHair(hair, a_cfg));
+			const auto bindings = std::exchange(whole->bindings, {});
+			const auto active = std::exchange(whole->activeVertexIndices, {});
+			const auto edges = std::exchange(whole->meshEdges, {});
+			whole->referenceHeadVerts.clear();
+
+			const std::uint64_t key = ComputeHairstyleKey(a_meshes, a_cfg);
+			auto                nextActive = active.begin();
+			auto                nextEdge = edges.begin();
+			for (std::size_t i = 0; i < a_meshes.size(); ++i) {
+				const std::uint32_t first = hair.partStarts[i];
+				const std::uint32_t last = first + static_cast<std::uint32_t>(a_meshes[i]->headVerts.size());
+
+				auto part = std::make_shared<AnalyzedHairAsset>(*whole);
+				part->cacheKey = key ^ ((i + 1) * 0x9e3779b97f4a7c15ULL);
+				part->bindings.assign(bindings.begin() + first, bindings.begin() + last);
+				for (; nextActive != active.end() && *nextActive < last; ++nextActive) {
+					part->activeVertexIndices.push_back(*nextActive - first);
+				}
+				for (; nextEdge != edges.end() && nextEdge->u < last; ++nextEdge) {
+					part->meshEdges.push_back({ nextEdge->u - first, nextEdge->v - first, nextEdge->restLen });
+				}
+				if (!part->activeVertexIndices.empty()) {
+					part->referenceHeadVerts = a_meshes[i]->headVerts;
+				} else {
+					if (part->regime != HairRegime::kRigidSkip) {
+						part->regime = HairRegime::kRigidSkip;
+						part->summaryReason = "no loose hair in this mesh";
+					}
+					part->chains.clear();
+					part->bundleLinks.clear();
+					part->meshEdges.clear();
+				}
+				part->summaryReason += " (one hair of " + std::to_string(a_meshes.size()) + " meshes)";
+				if (i > 0) {
+					part->analysisTimeMs = 0.0;  // counted once, on the first mesh
+				}
+				out.push_back(std::move(part));
+			}
+			return out;
+		}
+	}
+
 	std::shared_ptr<const AnalyzedHairAsset> TryBindCompanionHairline(
 		const HairMeshInput&     a_companion,
 		const AnalyzedHairAsset& a_mainAsset,
@@ -4430,76 +4760,26 @@ namespace DynamicHairPhysics::Analysis
 		const auto& refVerts = a_mainAsset.referenceHeadVerts;
 
 		// Fast exact 1:1 indexed correspondence check (prevents cross-card swaps on overlapping curly *HL layers)
-		if (a_companion.headVerts.size() == refVerts.size() &&
-		    a_mainAsset.bindings.size() == refVerts.size()) {
-			const std::size_t n = refVerts.size();
-			double            distSum = 0.0;
-			std::size_t       withinHalf = 0;
-			for (std::size_t i = 0; i < n; ++i) {
-				const float d = Distance(a_companion.headVerts[i], refVerts[i]);
-				distSum += d;
-				if (d <= 0.50f) {
-					++withinHalf;
-				}
-			}
-			const double meanIdxDist = distSum / static_cast<double>(n);
-			if (meanIdxDist <= static_cast<double>(a_cfg.duplicatePartMaxDist) &&
-			    static_cast<double>(withinHalf) >= 0.98 * static_cast<double>(n)) {
-				auto asset = std::make_shared<AnalyzedHairAsset>();
-				asset->cacheKey = ComputeMeshKey(a_companion, a_cfg) ^ (a_mainAsset.cacheKey * 0x9e3779b97f4a7c15ULL);
-				asset->regime = HairRegime::kCompanionInherited;
-				asset->summaryReason = "duplicate companion hairline (1:1 index)";
-				asset->indexDuplicate = true;
-				asset->maxHangDepth = a_mainAsset.maxHangDepth;
-				asset->maxGeodesicHang = a_mainAsset.maxGeodesicHang;
-				asset->chains = a_mainAsset.chains;
-				asset->bundleLinks = a_mainAsset.bundleLinks;
-				asset->bindings = a_mainAsset.bindings;
-				asset->activeVertexIndices = a_mainAsset.activeVertexIndices;
-				asset->meshEdges = a_mainAsset.meshEdges;
-				asset->analysisTimeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-				return asset;
-			}
+		if (a_mainAsset.bindings.size() == refVerts.size() &&
+		    IsVertexCopy(a_companion.headVerts, refVerts, a_cfg)) {
+			auto asset = std::make_shared<AnalyzedHairAsset>();
+			asset->cacheKey = ComputeMeshKey(a_companion, a_cfg) ^ (a_mainAsset.cacheKey * 0x9e3779b97f4a7c15ULL);
+			asset->regime = HairRegime::kCompanionInherited;
+			asset->summaryReason = "duplicate companion hairline (1:1 index)";
+			asset->indexDuplicate = true;
+			asset->maxHangDepth = a_mainAsset.maxHangDepth;
+			asset->maxGeodesicHang = a_mainAsset.maxGeodesicHang;
+			asset->chains = a_mainAsset.chains;
+			asset->bundleLinks = a_mainAsset.bundleLinks;
+			asset->bindings = a_mainAsset.bindings;
+			asset->activeVertexIndices = a_mainAsset.activeVertexIndices;
+			asset->meshEdges = a_mainAsset.meshEdges;
+			asset->analysisTimeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+			return asset;
 		}
 
-		std::vector<std::uint32_t> refIds(refVerts.size());
-		std::iota(refIds.begin(), refIds.end(), 0);
-		PointGrid grid(refVerts, refIds, 1.5f);
-
-		auto findNearest = [&](const Math::Vec3& a_p, std::size_t a_hint) -> std::pair<std::size_t, float> {
-			if (a_hint < refVerts.size()) {
-				const float hintSq = DistanceSq(a_p, refVerts[a_hint]);
-				if (hintSq <= 1e-4f) {
-					return { a_hint, std::sqrt(hintSq) };
-				}
-			}
-			std::int32_t idx = grid.NearestIndex(a_p, 4);
-			float        bestSq = (idx >= 0) ? DistanceSq(a_p, refVerts[static_cast<std::size_t>(idx)]) : kInf;
-			if (idx < 0) {
-				for (std::size_t i = 0; i < refVerts.size(); ++i) {
-					const float dSq = DistanceSq(a_p, refVerts[i]);
-					if (dSq < bestSq) {
-						bestSq = dSq;
-						idx = static_cast<std::int32_t>(i);
-					}
-				}
-			}
-			const float tol = std::sqrt(bestSq) + 1e-3f;
-			if (a_hint < refVerts.size() && DistanceSq(a_p, refVerts[a_hint]) <= tol * tol) {
-				return { a_hint, Distance(a_p, refVerts[a_hint]) };
-			}
-			return { static_cast<std::size_t>(idx), std::sqrt(bestSq) };
-		};
-
-		const std::size_t sampleStep = (std::max<std::size_t>)(1, a_companion.headVerts.size() / 400);
-		double            distSum = 0.0;
-		std::size_t       sampleCount = 0;
-		for (std::size_t i = 0; i < a_companion.headVerts.size(); i += sampleStep) {
-			distSum += findNearest(a_companion.headVerts[i], i).second;
-			++sampleCount;
-		}
-		const double meanDist = (sampleCount > 0) ? (distSum / static_cast<double>(sampleCount)) : kInf;
-		if (meanDist > static_cast<double>(a_cfg.duplicatePartMaxDist)) {
+		const StrandSurface strands(refVerts);
+		if (!strands.Carries(a_companion.headVerts, a_cfg)) {
 			return nullptr;
 		}
 
@@ -4514,7 +4794,7 @@ namespace DynamicHairPhysics::Analysis
 		asset->bindings.resize(a_companion.headVerts.size());
 
 		for (std::size_t i = 0; i < a_companion.headVerts.size(); ++i) {
-			const auto [j, _] = findNearest(a_companion.headVerts[i], i);
+			const auto [j, _] = strands.Nearest(a_companion.headVerts[i], i);
 			asset->bindings[i] = a_mainAsset.bindings[j];
 			if (asset->bindings[i].pinWeight < 0.999f && asset->bindings[i].influenceCount > 0) {
 				asset->activeVertexIndices.push_back(static_cast<std::uint32_t>(i));
@@ -4526,48 +4806,95 @@ namespace DynamicHairPhysics::Analysis
 		return asset;
 	}
 
-	std::shared_ptr<const AnalyzedHairAsset> HairAnalysisCache::GetOrAnalyze(
-		const HairMeshInput&  a_input,
-		const AnalyzerConfig& a_cfg,
-		bool*                 a_outCacheHit)
+	std::vector<HairPart> AnalyzeHairstyle(
+		const std::vector<HairMeshInput>& a_meshes,
+		const AnalyzerConfig&             a_cfg)
 	{
-		const std::uint64_t key = ComputeMeshKey(a_input, a_cfg);
-		{
-			std::shared_lock lock(_mutex);
-			if (const auto it = _map.find(key); it != _map.end()) {
-				_hits.fetch_add(1, std::memory_order_relaxed);
-				if (a_outCacheHit) {
-					*a_outCacheHit = true;
+		std::vector<HairPart>             out(a_meshes.size());
+		std::vector<std::size_t>          strands;
+		std::vector<const HairMeshInput*> strandMeshes;
+		const auto addStrands = [&](std::size_t a_i) {
+			strands.push_back(a_i);
+			strandMeshes.push_back(&a_meshes[a_i]);
+		};
+		const auto repeatsStrands = [&](std::size_t a_i) {
+			const auto it = std::ranges::find_if(strands, [&](std::size_t a_s) {
+				return IsVertexCopy(a_meshes[a_i].headVerts, a_meshes[a_s].headVerts, a_cfg);
+			});
+			if (it != strands.end()) {
+				out[a_i].copyOf = static_cast<std::int32_t>(*it);
+			}
+			return it != strands.end();
+		};
+		for (std::size_t i = 0; i < a_meshes.size(); ++i) {
+			if (!a_meshes[i].isHairline && !repeatsStrands(i)) {
+				addStrands(i);
+			}
+		}
+		// A hairline that lies on strands follows them exactly. One that hangs beside them has nothing to follow: it is
+		// a layer of strands, whatever its name says (HG Hairdos' Eowyn).
+		const bool mayHaveLayers = !strands.empty() && !a_cfg.hasSmpStrands;
+		const auto liesOnStrands = [&](std::size_t a_i) {
+			return std::ranges::any_of(strandMeshes, [&](const HairMeshInput* a_s) {
+				return StrandSurface(a_s->headVerts).Carries(a_meshes[a_i].headVerts, a_cfg);
+			});
+		};
+		for (std::size_t i = 0; i < a_meshes.size(); ++i) {
+			if (a_meshes[i].isHairline && !repeatsStrands(i) && mayHaveLayers && HangsLikeStrands(a_meshes[i], a_cfg) && !liesOnStrands(i)) {
+				addStrands(i);
+			}
+		}
+
+		const auto assets = AnalyzeJoined(strandMeshes, a_cfg);
+		bool       anyMoves = false;
+		for (std::size_t k = 0; k < strands.size(); ++k) {
+			out[strands[k]].asset = assets[k];
+			anyMoves = anyMoves || assets[k]->regime != HairRegime::kRigidSkip;
+		}
+
+		// A copy follows the mesh it repeats, any other hairline the first strand mesh it lies on.
+		for (std::size_t i = 0; i < a_meshes.size(); ++i) {
+			auto& part = out[i];
+			if (part.asset) {
+				continue;
+			}
+			if (part.copyOf >= 0) {
+				part.asset = TryBindCompanionHairline(a_meshes[i], *out[static_cast<std::size_t>(part.copyOf)].asset, a_cfg);
+			} else {
+				for (std::size_t k = 0; k < strands.size() && !part.asset; ++k) {
+					part.asset = TryBindCompanionHairline(a_meshes[i], *assets[k], a_cfg);
 				}
-				return it->second;
 			}
-		}
-
-		auto built = AnalyzeHair(a_input, a_cfg);
-
-		std::unique_lock lock(_mutex);
-		if (const auto it = _map.find(key); it != _map.end()) {
-			++_hits;
-			if (a_outCacheHit) {
-				*a_outCacheHit = true;
+			if (part.asset) {
+				continue;
 			}
-			return it->second;
+			auto still = std::make_shared<AnalyzedHairAsset>();
+			still->bindings.resize(a_meshes[i].headVerts.size());
+			if (part.copyOf >= 0) {
+				still->summaryReason = "copy of a mesh that stays still";
+			} else if (a_cfg.hasSmpStrands) {
+				still->summaryReason = "companion hairline skipped (primary hair uses native SMP)";
+			} else if (anyMoves) {
+				still->summaryReason = "scalp/non-matching hairline (kept rigid on head)";
+			} else {
+				still->summaryReason = "orphan companion hairline (no active primary hair)";
+			}
+			part.asset = std::move(still);
+			part.copyOf = -1;
 		}
-		++_misses;
-		_map.emplace(key, built);
-		if (a_outCacheHit) {
-			*a_outCacheHit = false;
-		}
-		return built;
+		return out;
 	}
 
-	std::shared_ptr<const AnalyzedHairAsset> HairAnalysisCache::GetOrBindCompanion(
-		const HairMeshInput&     a_companion,
-		const AnalyzedHairAsset& a_mainAsset,
-		const AnalyzerConfig&    a_cfg,
-		bool*                    a_outCacheHit)
+	std::vector<HairPart> HairAnalysisCache::GetOrAnalyze(
+		const std::vector<HairMeshInput>& a_meshes,
+		const AnalyzerConfig&             a_cfg,
+		bool*                             a_outCacheHit)
 	{
-		const std::uint64_t key = ComputeMeshKey(a_companion, a_cfg) ^ (a_mainAsset.cacheKey * 0x9e3779b97f4a7c15ULL);
+		std::vector<const HairMeshInput*> meshes;
+		for (const auto& mesh : a_meshes) {
+			meshes.push_back(&mesh);
+		}
+		const std::uint64_t key = ComputeHairstyleKey(meshes, a_cfg);
 		{
 			std::shared_lock lock(_mutex);
 			if (const auto it = _map.find(key); it != _map.end()) {
@@ -4579,25 +4906,15 @@ namespace DynamicHairPhysics::Analysis
 			}
 		}
 
-		auto bound = TryBindCompanionHairline(a_companion, a_mainAsset, a_cfg);
-		if (!bound) {
-			return nullptr;
-		}
+		auto built = AnalyzeHairstyle(a_meshes, a_cfg);
 
 		std::unique_lock lock(_mutex);
-		if (const auto it = _map.find(key); it != _map.end()) {
-			++_hits;
-			if (a_outCacheHit) {
-				*a_outCacheHit = true;
-			}
-			return it->second;
-		}
-		++_misses;
-		_map.emplace(key, bound);
+		const auto [it, added] = _map.try_emplace(key, std::move(built));
+		++(added ? _misses : _hits);
 		if (a_outCacheHit) {
-			*a_outCacheHit = false;
+			*a_outCacheHit = !added;
 		}
-		return bound;
+		return it->second;
 	}
 
 	void HairAnalysisCache::Clear()

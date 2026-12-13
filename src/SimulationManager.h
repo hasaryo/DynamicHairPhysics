@@ -114,7 +114,9 @@ namespace DynamicHairPhysics
 		static void               SetModEnabled(bool a_enabled);
 		static void               SetEnableNPCs(bool a_enabled);
 		static void               SetFollowersOnly(bool a_followersOnly);
-		static void               RequestFullRefresh();
+		// a_analysisSettingsChanged: settings that feed the hair analysis changed, so cached analyses made with the old
+		// values are dropped (each value is cached separately, so they would otherwise pile up).
+		static void               RequestFullRefresh(bool a_analysisSettingsChanged = false);
 		static void               WakePlayerPhysics();
 		static void               WakeAndResetPlayerPhysics();
 		static void               OnInteropPoseUpdated(RE::FormID a_actorID);

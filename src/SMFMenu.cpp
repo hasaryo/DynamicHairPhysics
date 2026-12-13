@@ -95,9 +95,13 @@ namespace DynamicHairPhysics::SMFMenu
 			}
 			HelpText("Applies gentle shape-preserving physics to short/medium hair above Min Hang Length.");
 
+			// These sliders change how hair is analysed. Each new value means a full re-analysis (tens of ms on dense
+			// hair), so the value follows the drag but the hair is re-analysed once, when the slider is released.
 			float minHang = Settings::GetMinHangLength();
 			if (ImGuiMCP::SliderFloat("Min Hang Length (Buzzcut Filter)", &minHang, 1.0f, 25.0f, "%.1f")) {
 				Settings::SetMinHangLength(minHang);
+			}
+			if (ImGuiMCP::IsItemDeactivatedAfterEdit()) {
 				analysisChanged = true;
 			}
 			HelpText("Styles shorter than this rough hang depth (units) stay static (default: 5.5).");
@@ -105,6 +109,8 @@ namespace DynamicHairPhysics::SMFMenu
 			float shortThresh = Settings::GetShortHairThreshold();
 			if (ImGuiMCP::SliderFloat("Short Hair Threshold", &shortThresh, 10.0f, 60.0f, "%.1f")) {
 				Settings::SetShortHairThreshold(shortThresh);
+			}
+			if (ImGuiMCP::IsItemDeactivatedAfterEdit()) {
 				analysisChanged = true;
 			}
 			HelpText("Hang length below which hair uses Short Hair Stiffness (default: 30.0).");
@@ -117,7 +123,7 @@ namespace DynamicHairPhysics::SMFMenu
 			}
 
 			if (analysisChanged) {
-				SimulationManager::RequestFullRefresh();
+				SimulationManager::RequestFullRefresh(true);
 			}
 
 			ImGuiMCP::Spacing();
@@ -434,7 +440,7 @@ namespace DynamicHairPhysics::SMFMenu
 				SimulationManager::SetModEnabled(Settings::IsEnabled());
 				SimulationManager::SetEnableNPCs(Settings::IsEnableNPCs());
 				SimulationManager::SetFollowersOnly(Settings::IsFollowersOnly());
-				SimulationManager::RequestFullRefresh();
+				SimulationManager::RequestFullRefresh(true);
 				g_saveFeedbackOk = Settings::Save();
 				g_saveFeedbackTime = std::chrono::steady_clock::now();
 				g_showSaveFeedback = true;

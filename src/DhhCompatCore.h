@@ -8,6 +8,8 @@
 //
 // Everything here is ported from Dynamic Helmet Hair 1.3.4 (src/Settings.cpp, src/HairSolver.cpp,
 // Copyright (C) 2026 hasaryo, GPL-3.0-or-later) and must stay in step with it.
+// Compared with 1.3.8: nothing mirrored here has changed. Its experimental iCircletMode (off by default), which fits
+// hair to circlets, is not mirrored yet.
 
 #include "MathTypes.h"
 

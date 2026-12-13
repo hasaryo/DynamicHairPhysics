@@ -9,3 +9,7 @@ build/
 final/
 *.7z
 *.zip
+
+# AI assistant instructions
+CLAUDE.md
+GEMINI.md

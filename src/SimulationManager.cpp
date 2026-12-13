@@ -50,16 +50,21 @@ namespace DynamicHairPhysics
 		constexpr double kPerfWindowSeconds = 10.0;
 		constexpr double kPerfLogMinMs = 1.0;
 		constexpr double kPerfLogIntervalSeconds = 60.0;
+		// Inspection reason for a settings-menu refresh. Without debug logging it writes only the summary and
+		// analysis lines, not the full geometry dump.
+		constexpr const char* kMenuRefreshReason = "SMF:Refresh";
 
 		struct CompanionEntry
 		{
-			RE::NiPointer<RE::BSDynamicTriShape>               shape;
+			RE::NiPointer<RE::BSTriShape>                      shape;
 			std::shared_ptr<const Analysis::AnalyzedHairAsset> asset;
+			const RE::BSTriShape*                              copyOf{ nullptr };  // the mesh it repeats vertex for vertex
 		};
 
+		// The meshes of one hair. They share the guides, so one solver moves them all.
 		struct SimulatedHairGroup
 		{
-			RE::NiPointer<RE::BSDynamicTriShape>               primaryShape;
+			RE::NiPointer<RE::BSTriShape>                      primaryShape;
 			std::shared_ptr<const Analysis::AnalyzedHairAsset> primaryAsset;
 			std::vector<CompanionEntry>                        companions;
 			Physics::HairPhysicsInstance                       solver;
@@ -81,11 +86,17 @@ namespace DynamicHairPhysics
 			HairDiscovery::HeadEllipsoid       headEllipsoid;
 			HairDiscovery::BodySurfaceProfile  bodySurface;
 			std::size_t                        candidateShapeCount{ 0 };
-			std::unordered_map<const RE::BSDynamicTriShape*, std::shared_ptr<const Analysis::AnalyzedHairAsset>> analyzedShapes;
+			std::unordered_map<const RE::BSTriShape*, std::shared_ptr<const Analysis::AnalyzedHairAsset>> analyzedShapes;
 			std::vector<SimulatedHairGroup>    simGroups;
 			bool                               canManageHair{ false };
 			float                              npcPendingDt{ 0.0f };  // NPCs: game time since the solver last ran
 		};
+
+		// A hairline or a copy: it takes the motion of the strands and does not shape the guides.
+		bool FollowsOtherMesh(const Analysis::AnalyzedHairAsset& a_asset)
+		{
+			return a_asset.regime == Analysis::HairRegime::kCompanionInherited;
+		}
 
 		// How far (units) the hair could have moved since the group's last upload: guide segments (rotation
 		// taken at the farthest guide node) and the torso frame the collisions and Spine2 skinning follow.
@@ -127,6 +138,25 @@ namespace DynamicHairPhysics
 										  (a_colliders.torsoFwd - a_grp.uploadedTorsoFwd).Length()));
 			}
 			return change;
+		}
+
+		// Writes every mesh of the hair through a_write(shape, asset, mirrorFrom). A copy takes the motion just
+		// written to the mesh it repeats instead of being skinned again. Returns whether the primary was written.
+		template <typename Write>
+		bool WriteHairGroup(const SimulatedHairGroup& a_grp, Write&& a_write)
+		{
+			const bool                         primaryWrote = a_write(a_grp.primaryShape.get(), *a_grp.primaryAsset, nullptr);
+			std::vector<const RE::BSTriShape*> written;
+			if (primaryWrote) {
+				written.push_back(a_grp.primaryShape.get());
+			}
+			for (const auto& comp : a_grp.companions) {
+				const bool sourceWritten = std::ranges::find(written, comp.copyOf) != written.end();
+				if (a_write(comp.shape.get(), *comp.asset, sourceWritten ? comp.copyOf : nullptr)) {
+					written.push_back(comp.shape.get());
+				}
+			}
+			return primaryWrote;
 		}
 
 		void RememberUpload(
@@ -306,10 +336,14 @@ namespace DynamicHairPhysics
 				a_res.headgearStatus.activeHeadgearName.empty() ? "<none>" : a_res.headgearStatus.activeHeadgearName,
 				a_res.headgearStatus.activeHeadgearFormID,
 				HeadgearInterop::DhhStatusToString(HeadgearInterop::GetDhhStatus()),
-				a_res.candidateDynamicShapes.size(),
+				a_res.candidateShapes.size(),
 				a_res.allShapeReports.size(),
 				a_res.skippedStaticCount,
 				a_res.skippedProxyCount);
+
+			if (!Settings::IsDebugLogging() && a_reason && std::string_view(a_reason) == kMenuRefreshReason) {
+				return;
+			}
 
 			if (a_res.headEllipsoid.valid) {
 				logs::info(
@@ -434,9 +468,11 @@ namespace DynamicHairPhysics
 					nonHeadStr += s.nonHeadBoneNames[i];
 				}
 				logs::info(
-					"  [Shape] '{}' status={} | verts={} tris={} rawIdx={} triList={} | bones={} ({}{}) | weights={} | headAABB=({:.1f},{:.1f},{:.1f})..({:.1f},{:.1f},{:.1f}) | roughHang={:.1f} | hairline={}",
+					"  [Shape] '{}' status={}{} | {} verts={} tris={} rawIdx={} triList={} | bones={} ({}{}) | weights={} | headAABB=({:.1f},{:.1f},{:.1f})..({:.1f},{:.1f},{:.1f}) | roughHang={:.1f} | hairline={}",
 					s.shapeName,
 					HairDiscovery::SkipReasonToString(s.skipReason),
+					s.skipDetail ? std::format(" ({})", s.skipDetail) : std::string{},
+					s.isStatic ? "static" : "dynamic",
 					s.vertexCount,
 					s.triangleCount,
 					s.hasRawIndexData,
@@ -739,18 +775,20 @@ namespace DynamicHairPhysics
 			const bool                     pinAll = a_escalation >= kMaxPinEscalation;
 			const auto                     shell = MakeHelmetShell(a_fit, a_restColliders.head);
 			const std::vector<Math::Vec3>  noRest;
+			float                          rimMinZ = -100.0f;  // of the helmet, the same for every mesh
 
-			auto fitShape = [&](RE::BSDynamicTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset, Physics::HairPhysicsInstance* a_solver) {
+			// a_strands: collects what shapes the guides; null for a mesh that only follows others.
+			auto fitShape = [&](RE::BSTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset, std::vector<Physics::FittedMesh>* a_strands) {
 				MeshUpdater::CompanionShapeData sd;
 				if (!a_shape ||
 				    !MeshUpdater::GetCompanionShapeData(a_actorID, a_shape, a_preferStoredFit, sd) ||
 				    sd.vertexCount != a_asset.bindings.size()) {
-					return false;
+					return;
 				}
 				if (a_preferStoredFit && !sd.fromStoredFit && sd.everWritten) {
 					// No stored fit and the buffer holds DHP's own frames: DHH's fit has to be re-read.
 					stats.needYield = true;
-					return false;
+					return;
 				}
 				const auto rawFittedSkin = sd.fittedSkin;
 				const auto rawFittedHead = sd.fittedHead;
@@ -799,40 +837,31 @@ namespace DynamicHairPhysics
 					pins.fullyPinnedVerts = sd.vertexCount;
 				}
 				if (!MeshUpdater::SetInteropOverride(a_actorID, a_shape, sd.fittedHead, sd.fittedSkin, pins.pins, a_fit.hoodMode, &rawFittedSkin)) {
-					return false;
-				}
-				if (a_solver) {
-					const auto hg = Physics::BuildHeadgearOverrideFromPose(
-						a_asset,
-						sd.pristineHead,
-						sd.fittedHead,
-						pins.pins,
-						a_fit.hoodMode,
-						shell.valid,
-						shell,
-						pins.rimMinZ);
-					a_solver->SetHeadgearOverride(hg, a_restColliders);
+					return;
 				}
 				++stats.shapes;
 				stats.verts += sd.vertexCount;
 				stats.pinned += pins.fullyPinnedVerts;
 				stats.dhhPlaced += pins.dhhPlacedVerts;
 				stats.allTrusted = stats.allTrusted && sd.pristineTrusted;
-				return true;
+				rimMinZ = pins.rimMinZ;
+				if (a_strands) {
+					a_strands->push_back({ &a_asset, std::move(sd.pristineHead), std::move(sd.fittedHead), std::move(pins.pins) });
+				}
 			};
 
 			for (auto& grp : a_groups) {
-				if (!grp.primaryShape || !grp.primaryAsset) {
-					continue;
-				}
-				if (!fitShape(grp.primaryShape.get(), *grp.primaryAsset, &grp.solver)) {
-					grp.solver.ClearHeadgearOverride(a_restColliders);
-					continue;
-				}
+				std::vector<Physics::FittedMesh> strands;
+				fitShape(grp.primaryShape.get(), *grp.primaryAsset, &strands);
 				for (const auto& comp : grp.companions) {
-					if (comp.shape && comp.asset) {
-						(void)fitShape(comp.shape.get(), *comp.asset, nullptr);
-					}
+					fitShape(comp.shape.get(), *comp.asset, FollowsOtherMesh(*comp.asset) ? nullptr : &strands);
+				}
+				if (strands.empty()) {
+					grp.solver.ClearHeadgearOverride(a_restColliders);
+				} else {
+					grp.solver.SetHeadgearOverride(
+						Physics::BuildHeadgearOverrideFromPose(strands, a_fit.hoodMode, shell.valid, shell, rimMinZ),
+						a_restColliders);
 				}
 			}
 			return stats;
@@ -1215,8 +1244,8 @@ namespace DynamicHairPhysics
 					   res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kDhhFitted)
 					: (res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kNormal);
 
-			std::vector<RE::BSDynamicTriShape*> liveShapes;
-			std::unordered_map<const RE::BSDynamicTriShape*, std::shared_ptr<const Analysis::AnalyzedHairAsset>> analyzedMap;
+			std::vector<RE::BSTriShape*> liveShapes;
+			std::unordered_map<const RE::BSTriShape*, std::shared_ptr<const Analysis::AnalyzedHairAsset>> analyzedMap;
 			std::vector<SimulatedHairGroup> newSimGroups;
 			struct ShapeAnalysisLog
 			{
@@ -1228,8 +1257,8 @@ namespace DynamicHairPhysics
 			std::vector<ShapeAnalysisLog> analysisLogs;
 
 			if (canManageHair) {
-				liveShapes.reserve(res.candidateDynamicShapes.size());
-				for (const auto& s : res.candidateDynamicShapes) {
+				liveShapes.reserve(res.candidateShapes.size());
+				for (const auto& s : res.candidateShapes) {
 					if (s.shape) {
 						liveShapes.push_back(s.shape);
 						bool created = false;
@@ -1245,83 +1274,48 @@ namespace DynamicHairPhysics
 				cfg.minHangLength = Settings::GetMinHangLength();
 				cfg.enableShortHair = Settings::IsEnableShortHair();
 				cfg.shortHairThreshold = Settings::GetShortHairThreshold();
+				cfg.hasSmpStrands = std::ranges::any_of(res.allShapeReports, [](const HairDiscovery::HairShapeReport& a_rep) {
+					return a_rep.skipReason == HairDiscovery::SkipReason::kAlreadySmpBones ||
+					       a_rep.skipReason == HairDiscovery::SkipReason::kAlreadySmpExtraData;
+				});
 
-				auto makeInput = [&](const HairDiscovery::HairShapeReport& a_s) {
-					Analysis::HairMeshInput in;
-					in.shapeName = a_s.shapeName;
-					in.headVerts = a_s.headVerts;
-					in.triIndices = a_s.triIndices;
+				const auto&                          shapes = res.candidateShapes;
+				std::vector<Analysis::HairMeshInput> meshes;
+				meshes.reserve(shapes.size());
+				for (const auto& s : shapes) {
+					auto& in = meshes.emplace_back();
+					in.shapeName = s.shapeName;
+					in.headVerts = s.headVerts;
+					in.triIndices = s.triIndices;
+					in.isHairline = s.isLikelyHairlineCompanion;
 					in.hasHeadEllipsoid = res.headEllipsoid.valid;
 					in.headCenter = res.headEllipsoid.center;
 					in.headRadii = res.headEllipsoid.radii;
-					return in;
-				};
-
-				bool actorHasNativeSmp = false;
-				for (const auto& rep : res.allShapeReports) {
-					if (rep.skipReason == HairDiscovery::SkipReason::kAlreadySmpBones ||
-					    rep.skipReason == HairDiscovery::SkipReason::kAlreadySmpExtraData) {
-						actorHasNativeSmp = true;
-						break;
-					}
 				}
 
-				std::vector<const RE::BSDynamicTriShape*> skippedShapes;
+				// The meshes of a hair are analyzed together and move with one solver, so they stay together.
+				bool       cacheHit = false;
+				const auto parts = g_analysisCache.GetOrAnalyze(meshes, cfg, &cacheHit);
 
-				// Pass 1: Non-hairline shapes
-				for (const auto& s : res.candidateDynamicShapes) {
-					if (!s.shape || s.isLikelyHairlineCompanion) {
-						continue;
-					}
-					bool cacheHit = false;
-					auto asset = g_analysisCache.GetOrAnalyze(makeInput(s), cfg, &cacheHit);
-					analyzedMap.emplace(s.shape, asset);
-					if (asset && asset->regime != Analysis::HairRegime::kRigidSkip && !asset->chains.empty()) {
-						SimulatedHairGroup grp;
-						grp.primaryShape.reset(s.shape);
-						grp.primaryAsset = asset;
-						newSimGroups.push_back(std::move(grp));
+				SimulatedHairGroup                 group;
+				std::vector<const RE::BSTriShape*> skippedShapes;
+				for (std::size_t k = 0; k < shapes.size(); ++k) {
+					const auto& part = parts[k];
+					if (part.asset->regime == Analysis::HairRegime::kRigidSkip || part.asset->chains.empty()) {
+						skippedShapes.push_back(shapes[k].shape);
+					} else if (!group.primaryShape && !FollowsOtherMesh(*part.asset)) {
+						group.primaryShape.reset(shapes[k].shape);
+						group.primaryAsset = part.asset;
 					} else {
-						skippedShapes.push_back(s.shape);
+						group.companions.push_back({ RE::NiPointer(shapes[k].shape), part.asset, part.copyOf >= 0 ? shapes[part.copyOf].shape : nullptr });
 					}
-					analysisLogs.push_back({ s.shapeName, s.nonHeadWeightedVerts, cacheHit, asset });
+					analyzedMap.emplace(shapes[k].shape, part.asset);
+					analysisLogs.push_back({ shapes[k].shapeName, shapes[k].nonHeadWeightedVerts, cacheHit, part.asset });
 				}
-
-				// Pass 2: Hairline companions MUST inherit from a matched active primary shape (never standalone on SMP hairlines)
-				for (const auto& s : res.candidateDynamicShapes) {
-					if (!s.shape || !s.isLikelyHairlineCompanion) {
-						continue;
-					}
-					const auto input = makeInput(s);
-					bool       cacheHit = false;
-					std::shared_ptr<const Analysis::AnalyzedHairAsset> asset;
-					std::size_t                                        matchedGroupIdx = static_cast<std::size_t>(-1);
-					for (std::size_t gi = 0; gi < newSimGroups.size(); ++gi) {
-						asset = g_analysisCache.GetOrBindCompanion(input, *newSimGroups[gi].primaryAsset, cfg, &cacheHit);
-						if (asset) {
-							matchedGroupIdx = gi;
-							break;
-						}
-					}
-					if (asset && matchedGroupIdx < newSimGroups.size()) {
-						CompanionEntry ce;
-						ce.shape.reset(s.shape);
-						ce.asset = asset;
-						newSimGroups[matchedGroupIdx].companions.push_back(std::move(ce));
-					} else {
-						auto skipAsset = std::make_shared<Analysis::AnalyzedHairAsset>();
-						skipAsset->regime = Analysis::HairRegime::kRigidSkip;
-						skipAsset->summaryReason = actorHasNativeSmp
-						                               ? "companion hairline skipped (primary hair uses native SMP)"
-						                               : (!newSimGroups.empty()
-						                                      ? "scalp/non-matching hairline (kept rigid on head)"
-						                                      : "orphan companion hairline (no active primary hair)");
-						skipAsset->bindings.resize(s.vertexCount);
-						asset = skipAsset;
-						skippedShapes.push_back(s.shape);
-					}
-					analyzedMap.emplace(s.shape, asset);
-					analysisLogs.push_back({ s.shapeName, s.nonHeadWeightedVerts, cacheHit, asset });
+				if (group.primaryShape) {
+					// A copy mirrors the mesh it repeats, which has to be written before it.
+					std::ranges::stable_partition(group.companions, [](const CompanionEntry& a_c) { return !a_c.copyOf; });
+					newSimGroups.push_back(std::move(group));
 				}
 
 				const bool isInteropFitted = (res.headgearStatus.policy == HeadgearInterop::HeadgearPolicy::kInteropFitted);
@@ -1378,71 +1372,47 @@ namespace DynamicHairPhysics
 
 					if (isInteropFitted) {
 						for (auto& grp : newSimGroups) {
-							HeadgearInterop::CachedInteropPose primaryPose;
-							const bool hasPrimaryPose =
-								HeadgearInterop::TryGetInteropPose(actorID, grp.primaryShape.get(), primaryPose) &&
-								primaryPose.vertexCount == grp.primaryAsset->bindings.size();
-
-							if (hasPrimaryPose) {
+							std::vector<Physics::FittedMesh>   strands;
+							HeadgearInterop::CachedInteropPose pose;
+							const auto fitShape = [&](RE::BSTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset, const RE::BSTriShape* a_copyOf) {
+								const auto verts = static_cast<std::uint32_t>(a_asset.bindings.size());
+								const auto hasPose = [&](const RE::BSTriShape* a_of) {
+									return a_of && HeadgearInterop::TryGetInteropPose(actorID, a_of, pose) && pose.vertexCount == verts;
+								};
+								if (!hasPose(a_shape) && !hasPose(a_copyOf)) {
+									HeadgearInterop::SendInteropRelease(actorID, a_shape);
+									return;
+								}
 								MeshUpdater::SetInteropOverride(
 									actorID,
-									grp.primaryShape.get(),
-									primaryPose.fittedHeadPositions,
-									primaryPose.fittedSkinPositions,
-									primaryPose.interiorPinWeights,
-									primaryPose.isHoodMode);
-
-								std::vector<Math::Vec3> origHeadVerts;
-								(void)MeshUpdater::TryGetRestHeadPositions(actorID, grp.primaryShape.get(), origHeadVerts);
-								const auto hgOverride = Physics::BuildHeadgearOverrideFromPose(
-									*grp.primaryAsset,
-									origHeadVerts,
-									primaryPose.fittedHeadPositions,
-									primaryPose.interiorPinWeights,
-									primaryPose.isHoodMode,
-									primaryPose.hasHelmetShell,
-									primaryPose.helmetShell,
-									primaryPose.helmetRimMinZ);
-								grp.solver.SetHeadgearOverride(hgOverride, restColliders);
-								HeadgearInterop::SendInteropClaim(actorID, grp.primaryShape.get(), primaryPose.vertexCount);
-
-								for (const auto& comp : grp.companions) {
-									if (!comp.shape || !comp.asset) {
-										continue;
-									}
-									HeadgearInterop::CachedInteropPose compPose;
-									const std::uint32_t                compVerts = static_cast<std::uint32_t>(comp.asset->bindings.size());
-									if (HeadgearInterop::TryGetInteropPose(actorID, comp.shape.get(), compPose) &&
-									    compPose.vertexCount == compVerts) {
-										MeshUpdater::SetInteropOverride(
-											actorID,
-											comp.shape.get(),
-											compPose.fittedHeadPositions,
-											compPose.fittedSkinPositions,
-											compPose.interiorPinWeights,
-											compPose.isHoodMode);
-										HeadgearInterop::SendInteropClaim(actorID, comp.shape.get(), compVerts);
-									} else if (compVerts == primaryPose.vertexCount) {
-										MeshUpdater::SetInteropOverride(
-											actorID,
-											comp.shape.get(),
-											primaryPose.fittedHeadPositions,
-											primaryPose.fittedSkinPositions,
-											primaryPose.interiorPinWeights,
-											primaryPose.isHoodMode);
-										HeadgearInterop::SendInteropClaim(actorID, comp.shape.get(), compVerts);
-									} else {
-										HeadgearInterop::SendInteropRelease(actorID, comp.shape.get());
-									}
+									a_shape,
+									pose.fittedHeadPositions,
+									pose.fittedSkinPositions,
+									pose.interiorPinWeights,
+									pose.isHoodMode);
+								HeadgearInterop::SendInteropClaim(actorID, a_shape, verts);
+								if (!FollowsOtherMesh(a_asset)) {
+									auto& strand = strands.emplace_back(&a_asset);
+									(void)MeshUpdater::TryGetRestHeadPositions(actorID, a_shape, strand.origHeadVerts);
+									strand.fittedHeadVerts = pose.fittedHeadPositions;
+									strand.headgearPins = pose.interiorPinWeights;
 								}
-							} else {
+							};
+							fitShape(grp.primaryShape.get(), *grp.primaryAsset, nullptr);
+							for (const auto& comp : grp.companions) {
+								fitShape(comp.shape.get(), *comp.asset, comp.copyOf);
+							}
+							if (strands.empty()) {
 								grp.solver.ClearHeadgearOverride(restColliders);
-								HeadgearInterop::SendInteropRelease(actorID, grp.primaryShape.get());
-								for (const auto& comp : grp.companions) {
-									if (comp.shape) {
-										HeadgearInterop::SendInteropRelease(actorID, comp.shape.get());
-									}
-								}
+							} else {
+								grp.solver.SetHeadgearOverride(
+									Physics::BuildHeadgearOverrideFromPose(
+										strands,
+										pose.isHoodMode,
+										pose.hasHelmetShell,
+										pose.helmetShell,
+										pose.helmetRimMinZ),
+									restColliders);
 							}
 						}
 						for (const auto* sk : skippedShapes) {
@@ -1507,7 +1477,7 @@ namespace DynamicHairPhysics
 				}
 			}
 
-			if (!isPlayer && res.candidateDynamicShapes.empty()) {
+			if (!isPlayer && res.candidateShapes.empty()) {
 				CleanupActorState(actorID, "InspectActorNow:NoCandidates");
 			} else {
 				std::scoped_lock lock(g_trackerMutex);
@@ -1516,7 +1486,7 @@ namespace DynamicHairPhysics
 				rec.bones = res.bones;
 				rec.headEllipsoid = res.headEllipsoid;
 				rec.bodySurface = res.bodySurface;
-				rec.candidateShapeCount = res.candidateDynamicShapes.size();
+				rec.candidateShapeCount = res.candidateShapes.size();
 				rec.analyzedShapes = std::move(analyzedMap);
 				rec.simGroups = std::move(newSimGroups);
 				rec.canManageHair = canManageHair;
@@ -1888,13 +1858,13 @@ namespace DynamicHairPhysics
 							continue;
 						}
 
-						const auto applyOne = [&](RE::BSDynamicTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset, const RE::BSDynamicTriShape* a_mirrorFrom) -> bool {
+						const auto applyOne = [&](RE::BSTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset, const RE::BSTriShape* a_mirrorFrom) -> bool {
 							if (!a_shape) {
 								return false;
 							}
 							MeshUpdater::ApplyResult ar;
 							ar.mirrorUnsupported = true;
-							if (a_mirrorFrom && a_asset.indexDuplicate) {
+							if (a_mirrorFrom) {
 								ar = MeshUpdater::MirrorSimulatedPose(npcID, a_mirrorFrom, a_shape, a_asset);
 							}
 							if (ar.mirrorUnsupported) {
@@ -1915,13 +1885,7 @@ namespace DynamicHairPhysics
 							}
 							return ar.wrote;
 						};
-						const bool primaryWrote = applyOne(grp.primaryShape.get(), *grp.primaryAsset, nullptr);
-						for (const auto& comp : grp.companions) {
-							if (comp.shape && comp.asset) {
-								applyOne(comp.shape.get(), *comp.asset, primaryWrote ? grp.primaryShape.get() : nullptr);
-							}
-						}
-						if (primaryWrote) {
+						if (WriteHairGroup(grp, applyOne)) {
 							RememberUpload(grp, segTransforms, colliders);
 						}
 					}
@@ -2046,15 +2010,13 @@ namespace DynamicHairPhysics
 						if (uploadThisFrame) {
 							const auto tSkin0 = std::chrono::steady_clock::now();
 
-							// a_mirrorFrom: the primary just written; a 1:1 hairline copy takes its motion instead of
-							// skinning every vertex again.
-							const auto applyOne = [&](RE::BSDynamicTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset, const RE::BSDynamicTriShape* a_mirrorFrom) -> bool {
+							const auto applyOne = [&](RE::BSTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset, const RE::BSTriShape* a_mirrorFrom) -> bool {
 								if (!a_shape) {
 									return false;
 								}
 								MeshUpdater::ApplyResult ar;
 								ar.mirrorUnsupported = true;
-								if (a_mirrorFrom && a_asset.indexDuplicate) {
+								if (a_mirrorFrom) {
 									ar = MeshUpdater::MirrorSimulatedPose(playerID, a_mirrorFrom, a_shape, a_asset);
 								}
 								if (ar.mirrorUnsupported) {
@@ -2105,13 +2067,7 @@ namespace DynamicHairPhysics
 								return ar.wrote;
 							};
 
-							const bool primaryWrote = applyOne(grp.primaryShape.get(), *grp.primaryAsset, nullptr);
-							for (const auto& comp : grp.companions) {
-								if (comp.shape && comp.asset) {
-									applyOne(comp.shape.get(), *comp.asset, primaryWrote ? grp.primaryShape.get() : nullptr);
-								}
-							}
-							if (primaryWrote) {
+							if (WriteHairGroup(grp, applyOne)) {
 								RememberUpload(grp, segTransforms, colliders);
 								++g_perf.uploads;
 							}
@@ -2177,6 +2133,7 @@ namespace DynamicHairPhysics
 
 		void Hook_PlayerUpdate(RE::PlayerCharacter* a_this, float a_delta)
 		{
+			MeshUpdater::OnMainThreadFrame();
 			if (a_this && Settings::IsEnabled()) {
 				CompanionPreUpdate(a_this);
 			}
@@ -2467,16 +2424,20 @@ namespace DynamicHairPhysics
 		}
 	}
 
-	void SimulationManager::RequestFullRefresh()
+	void SimulationManager::RequestFullRefresh(bool a_analysisSettingsChanged)
 	{
 		if (auto* taskInterface = SKSE::GetTaskInterface()) {
-			taskInterface->AddTask([]() {
+			taskInterface->AddTask([a_analysisSettingsChanged]() {
+				if (a_analysisSettingsChanged) {
+					// Hair in use keeps its analysis (shared ownership); the refresh below re-analyses it.
+					g_analysisCache.Clear();
+				}
 				if (!Settings::IsEnabled()) {
 					return;
 				}
 				auto* player = RE::PlayerCharacter::GetSingleton();
 				if (player) {
-					InspectActorNow(player, "SMF:Refresh");
+					InspectActorNow(player, kMenuRefreshReason);
 				}
 				if (Settings::IsEnableNPCs() && player) {
 					std::vector<RE::FormID> npcIDs;

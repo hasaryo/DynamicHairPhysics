@@ -3,9 +3,11 @@
 #include "HairAnalyzer.h"
 #include "MathTypes.h"
 #include "PhysicsSolver.h"
+#include "StaticHairMesh.h"
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -22,7 +24,8 @@ namespace DynamicHairPhysics::MeshUpdater
 	struct DynamicHairBackup
 	{
 		std::string                          shapeName;
-		RE::NiPointer<RE::BSDynamicTriShape> shapeRef;
+		RE::NiPointer<RE::BSTriShape>        shapeRef;
+		std::unique_ptr<StaticHair::Mesh>    staticMesh;  // static hair only: its vertices are in GPU buffers
 		const void*                          dynamicDataPtr{ nullptr };
 		std::uint32_t                        vertexCount{ 0 };
 		std::vector<Math::Vec3>              originalPositions;
@@ -93,6 +96,7 @@ namespace DynamicHairPhysics::MeshUpdater
 		// what DHH fitted.
 		std::vector<std::array<float, 4>> renderedVec4;
 		bool                              renderedValid{ false };
+		std::uint32_t                     adoptedSwaps{ 0 };  // static hair: staticMesh's SwapCount as DHP last took it over
 	};
 
 	struct CompanionShapeData
@@ -152,25 +156,25 @@ namespace DynamicHairPhysics::MeshUpdater
 	bool CaptureBackup(
 		RE::FormID             a_actorID,
 		RE::BSFaceGenNiNode*   a_faceNode,
-		RE::BSDynamicTriShape* a_shape,
+		RE::BSTriShape*        a_shape,
 		const RE::NiTransform& a_skinToHeadBone,
 		bool                   a_trustAsPristine = true,
 		bool*                  a_outCreated = nullptr);
 
 	[[nodiscard]] bool TryGetOriginalPositions(
 		RE::FormID                   a_actorID,
-		const RE::BSDynamicTriShape* a_shape,
+		const RE::BSTriShape*        a_shape,
 		const void*                  a_expectedDynamicDataPtr,
 		std::vector<Math::Vec3>&     a_outPositions);
 
 	[[nodiscard]] bool TryGetRestHeadPositions(
 		RE::FormID                   a_actorID,
-		const RE::BSDynamicTriShape* a_shape,
+		const RE::BSTriShape*        a_shape,
 		std::vector<Math::Vec3>&     a_outHeadPositions);
 
 	bool SetInteropOverride(
 		RE::FormID                     a_actorID,
-		const RE::BSDynamicTriShape*   a_shape,
+		const RE::BSTriShape*          a_shape,
 		const std::vector<Math::Vec3>& a_fittedHeadPositions,
 		const std::vector<Math::Vec3>& a_fittedSkinPositions,
 		const std::vector<float>&      a_headgearPinWeights,
@@ -186,7 +190,7 @@ namespace DynamicHairPhysics::MeshUpdater
 
 	ApplyResult ApplySimulatedPose(
 		RE::FormID                                    a_actorID,
-		RE::BSDynamicTriShape*                        a_shape,
+		RE::BSTriShape*                               a_shape,
 		const Analysis::AnalyzedHairAsset&            a_asset,
 		const std::vector<Physics::SegmentTransform>& a_segTransforms,
 		const std::vector<std::uint32_t>&             a_chainSegOffsets,
@@ -196,19 +200,23 @@ namespace DynamicHairPhysics::MeshUpdater
 		bool                                          a_enableMultiBoneComp,
 		float                                         a_collisionMargin = 0.40f);
 
-	// A 1:1 duplicate hairline (AnalyzedHairAsset::indexDuplicate) takes the motion just written to its primary
-	// (a_source) instead of skinning and colliding every vertex again: each vertex moves by its primary vertex's
+	// A mesh that repeats a_source vertex for vertex (AnalyzedHairAsset::indexDuplicate) takes the motion just
+	// written to it instead of skinning and colliding every vertex again: each vertex moves by its source vertex's
 	// offset. Sets mirrorUnsupported when the shapes do not line up (or a DHH fit is held): call
 	// ApplySimulatedPose then.
 	ApplyResult MirrorSimulatedPose(
 		RE::FormID                         a_actorID,
-		const RE::BSDynamicTriShape*       a_source,
-		RE::BSDynamicTriShape*             a_shape,
+		const RE::BSTriShape*              a_source,
+		RE::BSTriShape*                    a_shape,
 		const Analysis::AnalyzedHairAsset& a_asset);
+
+	// Main thread, every frame before anything else here, also while DHP is disabled: puts static hair back that was
+	// released on another thread.
+	void OnMainThreadFrame();
 
 	void PruneActorShapes(
 		RE::FormID                                 a_actorID,
-		const std::vector<RE::BSDynamicTriShape*>& a_liveShapes);
+		const std::vector<RE::BSTriShape*>&        a_liveShapes);
 
 	void RestoreActorHair(RE::FormID a_actorID);
 
@@ -251,7 +259,7 @@ namespace DynamicHairPhysics::MeshUpdater
 	void SetForeignWritesTolerated(RE::FormID a_actorID, bool a_tolerated);
 	[[nodiscard]] std::uint32_t ConsumeDhhReapplies(RE::FormID a_actorID);
 
-	// Combined content hash of every tracked hair shape of the actor.
+	// Combined hash of what every tracked hair shape of the actor holds. Main thread.
 	[[nodiscard]] std::uint64_t HashActorShapes(RE::FormID a_actorID);
 
 	// After a hand-off: decides, per shape, whether the captured rest pose can be trusted. With DHH fitting,
@@ -265,7 +273,7 @@ namespace DynamicHairPhysics::MeshUpdater
 	// a_preferStoredFit: use the fitted pose stored by SetInteropOverride when present, else the current data.
 	[[nodiscard]] bool GetCompanionShapeData(
 		RE::FormID                   a_actorID,
-		const RE::BSDynamicTriShape* a_shape,
+		const RE::BSTriShape*        a_shape,
 		bool                         a_preferStoredFit,
 		CompanionShapeData&          a_out);
 }

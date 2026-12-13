@@ -25,7 +25,7 @@ namespace DynamicHairPhysics::MeshUpdater
 			RE::BSFaceGenNiNode*                                                faceNode{ nullptr };
 			std::uint64_t                                                       lastVisibleFrame{ 0 };
 			std::uint64_t                                                       lastRenderedFrame{ ~0ULL };
-			std::unordered_map<const RE::BSDynamicTriShape*, DynamicHairBackup> backups;
+			std::unordered_map<const RE::BSTriShape*, DynamicHairBackup>        backups;
 		};
 
 		// Companion-mode flags, kept apart from ActorMeshState so ClearAllBackups / CleanupActor do not reset them.
@@ -39,7 +39,8 @@ namespace DynamicHairPhysics::MeshUpdater
 		};
 
 		std::shared_mutex                                          g_meshMutex;
-		std::unordered_map<RE::FormID, ActorMeshState>             g_actorStates;
+		// Never destroyed: static hair must not reach for the GPU when the process ends.
+		auto&                                                      g_actorStates = *new std::unordered_map<RE::FormID, ActorMeshState>();
 		std::unordered_map<const RE::BSFaceGenNiNode*, RE::FormID> g_faceNodeToActor;
 		std::unordered_map<RE::FormID, std::shared_ptr<ActorSignals>> g_actorSignals;  // guarded by g_meshMutex
 		std::atomic<std::uint64_t>                                 g_totalVisibleCallbacks{ 0 };
@@ -65,12 +66,20 @@ namespace DynamicHairPhysics::MeshUpdater
 			return *ptr;
 		}
 
-		bool HasLiveData(RE::BSDynamicTriShape* a_shape, const DynamicHairBackup& a_backup)
+		// The positions the hair is drawn with: the shape's own block, or what static hair has in its GPU buffers.
+		StaticHair::Mesh::Data& PositionDataOf(RE::BSTriShape* a_shape, const DynamicHairBackup& a_backup)
 		{
-			if (!a_shape || a_shape->GetTrishapeRuntimeData().vertexCount != a_backup.vertexCount) {
+			return a_backup.staticMesh ? a_backup.staticMesh->Live() :
+			                             static_cast<RE::BSDynamicTriShape*>(a_shape)->GetDynamicTrishapeRuntimeData();
+		}
+
+		bool HasLiveData(RE::BSTriShape* a_shape, const DynamicHairBackup& a_backup)
+		{
+			// A static shape's own vertex count is 0; its skin partition's was checked when its mesh was opened.
+			if (!a_shape || (!a_backup.staticMesh && a_shape->GetTrishapeRuntimeData().vertexCount != a_backup.vertexCount)) {
 				return false;
 			}
-			const auto& dynData = a_shape->GetDynamicTrishapeRuntimeData();
+			const auto& dynData = PositionDataOf(a_shape, a_backup);
 			return dynData.dynamicData &&
 			       dynData.dynamicData == a_backup.dynamicDataPtr &&
 			       dynData.dataSize >= static_cast<std::uint32_t>(a_backup.vertexCount) * 16u;
@@ -142,6 +151,52 @@ namespace DynamicHairPhysics::MeshUpdater
 				}
 			}
 			return true;
+		}
+
+		// Companion mode, static hair: true when DHH put a fit on, changed it or took it off since DHP last took the
+		// hair over, and DHP has to hand over. The game itself never writes to a static mesh.
+		[[nodiscard]] bool DhhChangedStaticHairLocked(RE::BSTriShape* a_shape, DynamicHairBackup& a_backup, ActorSignals& a_signals)
+		{
+			const std::uint32_t swaps = a_backup.staticMesh->SwapCount();
+			if (swaps == a_backup.adoptedSwaps) {
+				return false;
+			}
+			const auto* floats = static_cast<const float*>(PositionDataOf(a_shape, a_backup).dynamicData);
+			const bool  asAdopted = a_backup.interopActive ? DataMatchesFittedLocked(floats, a_backup) : DataMatchesPristineLocked(floats, a_backup);
+			if (!asAdopted && !a_signals.foreignTolerated.load(std::memory_order_acquire)) {
+				a_signals.foreignPending.store(true, std::memory_order_release);
+				return true;
+			}
+			a_backup.adoptedSwaps = swaps;
+			return false;
+		}
+
+		// What the hair holds now is what DHP takes over: the next foreign write is measured against it.
+		void AdoptCurrentDataLocked(RE::BSTriShape* a_shape, DynamicHairBackup& a_backup)
+		{
+			if (a_backup.staticMesh) {
+				a_backup.staticMesh->Sync(true);
+				a_backup.adoptedSwaps = a_backup.staticMesh->SwapCount();
+				return;
+			}
+			auto&               dynData = PositionDataOf(a_shape, a_backup);
+			RE::BSSpinLockGuard locker(dynData.lock);
+			if (HasLiveData(a_shape, a_backup)) {
+				CopyDataToBaselineLocked(dynData.dynamicData, a_backup);
+			}
+		}
+
+		// The next upload starts from the rest pose: the simulation only rewrites the vertices it moves.
+		void ResetLatestToOriginalLocked(DynamicHairBackup& a_backup)
+		{
+			if (a_backup.latestVec4.size() != a_backup.vertexCount || a_backup.originalPositions.size() != a_backup.vertexCount ||
+			    a_backup.originalW.size() != a_backup.vertexCount) {
+				return;
+			}
+			for (std::uint32_t i = 0; i < a_backup.vertexCount; ++i) {
+				const auto& o = a_backup.originalPositions[i];
+				a_backup.latestVec4[i] = { o.x, o.y, o.z, a_backup.originalW[i] };
+			}
 		}
 
 		void RefreshFaceNodeIndexLocked()
@@ -308,7 +363,7 @@ namespace DynamicHairPhysics::MeshUpdater
 			}
 		}
 
-		void RestoreBoundsLocked(RE::BSDynamicTriShape* a_shape, DynamicHairBackup& a_backup)
+		void RestoreBoundsLocked(RE::BSTriShape* a_shape, DynamicHairBackup& a_backup)
 		{
 			if (!a_shape || !a_backup.boundPadded) {
 				return;
@@ -323,7 +378,7 @@ namespace DynamicHairPhysics::MeshUpdater
 		}
 
 		void PadBoundsIfNeededLocked(
-			RE::BSDynamicTriShape* a_shape,
+			RE::BSTriShape*        a_shape,
 			DynamicHairBackup&     a_backup,
 			Analysis::HairRegime   a_regime)
 		{
@@ -351,8 +406,17 @@ namespace DynamicHairPhysics::MeshUpdater
 				if (!backup.shapeRef || backup.shapeRef.get() != shapePtr) {
 					continue;
 				}
-				auto* shape = const_cast<RE::BSDynamicTriShape*>(shapePtr);
+				auto* shape = const_cast<RE::BSTriShape*>(shapePtr);
 				RestoreBoundsLocked(shape, backup);
+
+				if (backup.staticMesh) {
+					// Back to what is under DHP's pose: the authored mesh, or DHH's fit while that is on.
+					backup.staticMesh->Restore();
+					ResetLatestToOriginalLocked(backup);
+					backup.isModified = false;
+					backup.hasActiveSimulation = false;
+					continue;
+				}
 
 				if (!backup.isModified) {
 					backup.hasActiveSimulation = false;
@@ -360,7 +424,7 @@ namespace DynamicHairPhysics::MeshUpdater
 				}
 
 				const auto vertCount = shape->GetTrishapeRuntimeData().vertexCount;
-				auto&      dynData = shape->GetDynamicTrishapeRuntimeData();
+				auto&      dynData = PositionDataOf(shape, backup);
 				if (vertCount != backup.vertexCount) {
 					continue;
 				}
@@ -406,7 +470,7 @@ namespace DynamicHairPhysics::MeshUpdater
 			}
 		}
 
-		void ExtractSkinWeights(RE::BSDynamicTriShape* a_shape, DynamicHairBackup& a_backup)
+		void ExtractSkinWeights(RE::BSTriShape* a_shape, DynamicHairBackup& a_backup)
 		{
 			a_backup.skinWeights.clear();
 			a_backup.boneSkinToBone.clear();
@@ -500,8 +564,22 @@ namespace DynamicHairPhysics::MeshUpdater
 								const std::uint16_t b = part.bones[off];
 								if (w > 1e-4f && b < boneCount) {
 									addWeight(vIdx, b, w);
+									anyExtracted = true;
 								}
 							}
+						}
+					}
+				}
+			}
+
+			if (StaticHair::Source source; !anyExtracted && a_backup.staticMesh && !StaticHair::ReadSource(*a_shape, source)) {
+				// Some static meshes carry their weights in the vertices only.
+				std::vector<StaticHair::VertexWeights> weights;
+				if (source.layout.vertexCount == n &&
+				    StaticHair::ReadVertexWeights(source.layout, source.vertices, source.skinOffset, boneCount, weights)) {
+					for (std::uint32_t v = 0; v < n; ++v) {
+						for (std::size_t k = 0; k < 4; ++k) {
+							addWeight(v, weights[v].bone[k], weights[v].weight[k]);
 						}
 					}
 				}
@@ -630,7 +708,7 @@ namespace DynamicHairPhysics::MeshUpdater
 	bool CaptureBackup(
 		RE::FormID             a_actorID,
 		RE::BSFaceGenNiNode*   a_faceNode,
-		RE::BSDynamicTriShape* a_shape,
+		RE::BSTriShape*        a_shape,
 		const RE::NiTransform& a_skinToHeadBone,
 		bool                   a_trustAsPristine,
 		bool*                  a_outCreated)
@@ -642,23 +720,16 @@ namespace DynamicHairPhysics::MeshUpdater
 			return false;
 		}
 
-		const auto        vertCount = a_shape->GetTrishapeRuntimeData().vertexCount;
-		auto&             dynData = a_shape->GetDynamicTrishapeRuntimeData();
+		const bool        isStatic = !a_shape->AsDynamicTriShape();
 		const std::string name = SafeStr(a_shape->name.c_str());
-
-		if (vertCount == 0) {
-			return false;
-		}
 
 		std::unique_lock lock(g_meshMutex);
 		auto&            state = g_actorStates[a_actorID];
 		state.faceNode = a_faceNode;
 
 		if (auto it = state.backups.find(a_shape); it != state.backups.end()) {
-			RE::BSSpinLockGuard locker(dynData.lock);
-			if (it->second.vertexCount == vertCount &&
-			    it->second.dynamicDataPtr == dynData.dynamicData &&
-			    it->second.shapeName == name) {
+			RE::BSSpinLockGuard locker(PositionDataOf(a_shape, it->second).lock);
+			if (HasLiveData(a_shape, it->second) && it->second.shapeName == name) {
 				it->second.shapeRef.reset(a_shape);
 				it->second.skinToHeadBone = a_skinToHeadBone;
 				it->second.skinToHead = Math::FromNi(a_skinToHeadBone);
@@ -669,6 +740,17 @@ namespace DynamicHairPhysics::MeshUpdater
 		}
 
 		DynamicHairBackup backup;
+		if (isStatic) {
+			backup.staticMesh = StaticHair::Mesh::Open(*a_shape);
+			if (!backup.staticMesh) {
+				return false;
+			}
+		}
+		auto&      dynData = PositionDataOf(a_shape, backup);
+		const auto vertCount = isStatic ? dynData.dataSize / 16u : static_cast<std::uint32_t>(a_shape->GetTrishapeRuntimeData().vertexCount);
+		if (vertCount == 0) {
+			return false;
+		}
 		backup.shapeName = name;
 		backup.shapeRef.reset(a_shape);
 		backup.vertexCount = vertCount;
@@ -685,7 +767,7 @@ namespace DynamicHairPhysics::MeshUpdater
 		{
 			RE::BSSpinLockGuard locker(dynData.lock);
 			if (dynData.dynamicData &&
-			    dynData.dataSize >= static_cast<std::uint32_t>(vertCount) * 16u &&
+			    dynData.dataSize >= vertCount * 16u &&
 			    (dynData.dataSize / vertCount) == 16u) {
 				backup.dynamicDataPtr = dynData.dynamicData;
 				backup.originalPositions.resize(vertCount);
@@ -712,9 +794,10 @@ namespace DynamicHairPhysics::MeshUpdater
 			return false;
 		}
 
-		backup.pristineTrusted = a_trustAsPristine;
+		// A static mesh is read as the game loaded it from its file, which DHH never changes.
+		backup.pristineTrusted = a_trustAsPristine || isStatic;
 		backup.everWritten = false;
-		if (!a_trustAsPristine) {
+		if (!backup.pristineTrusted) {
 			logs::info(
 				"[MeshUpdater] Actor 0x{:08X} '{}': captured while Dynamic Helmet Hair fits it; rest pose marked unconfirmed",
 				a_actorID,
@@ -732,7 +815,7 @@ namespace DynamicHairPhysics::MeshUpdater
 
 	bool TryGetOriginalPositions(
 		RE::FormID                   a_actorID,
-		const RE::BSDynamicTriShape* a_shape,
+		const RE::BSTriShape*        a_shape,
 		const void*                  a_expectedDynamicDataPtr,
 		std::vector<Math::Vec3>&     a_outPositions)
 	{
@@ -757,7 +840,7 @@ namespace DynamicHairPhysics::MeshUpdater
 
 	bool TryGetRestHeadPositions(
 		RE::FormID                   a_actorID,
-		const RE::BSDynamicTriShape* a_shape,
+		const RE::BSTriShape*        a_shape,
 		std::vector<Math::Vec3>&     a_outHeadPositions)
 	{
 		if (a_actorID == 0 || !a_shape) {
@@ -778,7 +861,7 @@ namespace DynamicHairPhysics::MeshUpdater
 
 	bool SetInteropOverride(
 		RE::FormID                     a_actorID,
-		const RE::BSDynamicTriShape*   a_shape,
+		const RE::BSTriShape*          a_shape,
 		const std::vector<Math::Vec3>& a_fittedHeadPositions,
 		const std::vector<Math::Vec3>& a_fittedSkinPositions,
 		const std::vector<float>&      a_headgearPinWeights,
@@ -835,13 +918,8 @@ namespace DynamicHairPhysics::MeshUpdater
 			return;
 		}
 		for (auto& [_, backup] : aIt->second.backups) {
-			if (backup.interopActive && backup.latestVec4.size() == backup.vertexCount &&
-			    backup.originalPositions.size() == backup.vertexCount && backup.originalW.size() == backup.vertexCount) {
-				// The normal path only rewrites active vertices: drop the fitted pose from the rest.
-				for (std::uint32_t i = 0; i < backup.vertexCount; ++i) {
-					const auto& o = backup.originalPositions[i];
-					backup.latestVec4[i] = { o.x, o.y, o.z, backup.originalW[i] };
-				}
+			if (backup.interopActive) {
+				ResetLatestToOriginalLocked(backup);  // drops the fitted pose
 			}
 			backup.interopActive = false;
 			backup.interopIsHoodMode = false;
@@ -877,7 +955,7 @@ namespace DynamicHairPhysics::MeshUpdater
 
 	ApplyResult ApplySimulatedPose(
 		RE::FormID                                    a_actorID,
-		RE::BSDynamicTriShape*                        a_shape,
+		RE::BSTriShape*                               a_shape,
 		const Analysis::AnalyzedHairAsset&            a_asset,
 		const std::vector<Physics::SegmentTransform>& a_segTransforms,
 		const std::vector<std::uint32_t>&             a_chainSegOffsets,
@@ -914,7 +992,7 @@ namespace DynamicHairPhysics::MeshUpdater
 			return res;
 		}
 
-		auto& dynData = a_shape->GetDynamicTrishapeRuntimeData();
+		auto& dynData = PositionDataOf(a_shape, backup);
 		if (!dynData.dynamicData || dynData.dynamicData != backup.dynamicDataPtr) {
 			res.pointerMismatch = true;
 			return res;
@@ -926,9 +1004,19 @@ namespace DynamicHairPhysics::MeshUpdater
 			return res;
 		}
 		const bool companionMode = signals && signals->companionMode.load(std::memory_order_acquire);
+		if (backup.staticMesh) {
+			if (!backup.staticMesh->Sync(false)) {
+				res.suspended = true;
+				return res;
+			}
+			if (companionMode && DhhChangedStaticHairLocked(a_shape, backup, *signals)) {
+				res.foreignWrite = true;
+				return res;
+			}
+		}
 		// Stock DHH only writes hair it holds a fit on (fit, re-apply); its restores come with a head-slot change,
 		// which hands over on its own. Without an adopted fit a rewrite is not DHH's, so it is overwritten.
-		if (companionMode && backup.interopActive && backup.baselineVec4.size() == backup.vertexCount) {
+		if (companionMode && !backup.staticMesh && backup.interopActive && backup.baselineVec4.size() == backup.vertexCount) {
 			RE::BSSpinLockGuard locker(dynData.lock);
 			const auto*         floats = static_cast<const float*>(dynData.dynamicData);
 			if (HasLiveData(a_shape, backup) && !DataMatchesBaselineXyzLocked(floats, backup)) {
@@ -1634,7 +1722,11 @@ namespace DynamicHairPhysics::MeshUpdater
 		const auto tUpload0 = PhaseClock::now();
 		PadBoundsIfNeededLocked(a_shape, backup, a_asset.regime);
 
-		{
+		if (backup.staticMesh) {
+			if (!backup.staticMesh->Write(backup.latestVec4.data(), backup.interopActive)) {
+				return res;
+			}
+		} else {
 			RE::BSSpinLockGuard locker(dynData.lock);
 			if (!dynData.dynamicData ||
 			    dynData.dynamicData != backup.dynamicDataPtr ||
@@ -1665,8 +1757,8 @@ namespace DynamicHairPhysics::MeshUpdater
 
 	ApplyResult MirrorSimulatedPose(
 		RE::FormID                         a_actorID,
-		const RE::BSDynamicTriShape*       a_source,
-		RE::BSDynamicTriShape*             a_shape,
+		const RE::BSTriShape*              a_source,
+		RE::BSTriShape*                    a_shape,
 		const Analysis::AnalyzedHairAsset& a_asset)
 	{
 		ApplyResult res;
@@ -1715,7 +1807,7 @@ namespace DynamicHairPhysics::MeshUpdater
 		}
 		res.mirrorUnsupported = false;
 
-		auto& dynData = a_shape->GetDynamicTrishapeRuntimeData();
+		auto& dynData = PositionDataOf(a_shape, dst);
 		if (!dynData.dynamicData || dynData.dynamicData != dst.dynamicDataPtr) {
 			res.pointerMismatch = true;
 			return res;
@@ -1726,6 +1818,16 @@ namespace DynamicHairPhysics::MeshUpdater
 			return res;
 		}
 		const bool companionMode = signals && signals->companionMode.load(std::memory_order_acquire);
+		if (dst.staticMesh) {
+			if (!dst.staticMesh->Sync(false)) {
+				res.suspended = true;
+				return res;
+			}
+			if (companionMode && DhhChangedStaticHairLocked(a_shape, dst, *signals)) {
+				res.foreignWrite = true;
+				return res;
+			}
+		}
 
 		const VertexLoopResult part = ParallelVertexLoop(n, [&](std::size_t a_i, VertexLoopResult& a_r) {
 			const auto& s = src.latestVec4[a_i];
@@ -1743,7 +1845,11 @@ namespace DynamicHairPhysics::MeshUpdater
 
 		PadBoundsIfNeededLocked(a_shape, dst, a_asset.regime);
 
-		{
+		if (dst.staticMesh) {
+			if (!dst.staticMesh->Write(dst.latestVec4.data(), dst.interopActive)) {
+				return res;
+			}
+		} else {
 			RE::BSSpinLockGuard locker(dynData.lock);
 			if (!dynData.dynamicData ||
 			    dynData.dynamicData != dst.dynamicDataPtr ||
@@ -1770,11 +1876,17 @@ namespace DynamicHairPhysics::MeshUpdater
 		return res;
 	}
 
+	void OnMainThreadFrame()
+	{
+		std::unique_lock lock(g_meshMutex);
+		StaticHair::RunPendingRestores();
+	}
+
 	void PruneActorShapes(
 		RE::FormID                                 a_actorID,
-		const std::vector<RE::BSDynamicTriShape*>& a_liveShapes)
+		const std::vector<RE::BSTriShape*>&        a_liveShapes)
 	{
-		std::unordered_set<const RE::BSDynamicTriShape*> liveSet(a_liveShapes.begin(), a_liveShapes.end());
+		std::unordered_set<const RE::BSTriShape*> liveSet(a_liveShapes.begin(), a_liveShapes.end());
 		std::unique_lock                                 lock(g_meshMutex);
 		auto                                             it = g_actorStates.find(a_actorID);
 		if (it == g_actorStates.end()) {
@@ -1928,7 +2040,8 @@ namespace DynamicHairPhysics::MeshUpdater
 		const bool companionMode = signals && signals->companionMode.load(std::memory_order_acquire);
 
 		for (const auto& [shapePtr, backup] : actorIt->second.backups) {
-			if (!backup.hasActiveSimulation ||
+			if (backup.staticMesh ||  // the game never rewrites a static mesh
+			    !backup.hasActiveSimulation ||
 			    !backup.isModified ||
 			    !backup.shapeRef ||
 			    backup.shapeRef.get() != shapePtr ||
@@ -1937,12 +2050,12 @@ namespace DynamicHairPhysics::MeshUpdater
 				continue;
 			}
 
-			auto* shape = const_cast<RE::BSDynamicTriShape*>(shapePtr);
+			auto* shape = const_cast<RE::BSTriShape*>(shapePtr);
 			if (shape->GetTrishapeRuntimeData().vertexCount != backup.vertexCount) {
 				continue;
 			}
 
-			auto&               dynData = shape->GetDynamicTrishapeRuntimeData();
+			auto&               dynData = PositionDataOf(shape, backup);
 			RE::BSSpinLockGuard locker(dynData.lock);
 			if (dynData.dynamicData &&
 			    dynData.dynamicData == backup.dynamicDataPtr &&
@@ -2008,11 +2121,11 @@ namespace DynamicHairPhysics::MeshUpdater
 		}
 		actorIt->second.lastRenderedFrame = a_frame;
 		for (auto& [shapePtr, backup] : actorIt->second.backups) {
-			if (!backup.shapeRef || backup.shapeRef.get() != shapePtr) {
+			if (backup.staticMesh || !backup.shapeRef || backup.shapeRef.get() != shapePtr) {
 				continue;
 			}
-			auto*               shape = const_cast<RE::BSDynamicTriShape*>(shapePtr);
-			auto&               dynData = shape->GetDynamicTrishapeRuntimeData();
+			auto*               shape = const_cast<RE::BSTriShape*>(shapePtr);
+			auto&               dynData = PositionDataOf(shape, backup);
 			RE::BSSpinLockGuard locker(dynData.lock);
 			if (!HasLiveData(shape, backup)) {
 				continue;
@@ -2056,15 +2169,11 @@ namespace DynamicHairPhysics::MeshUpdater
 			// Start from what the hair holds now so the first comparison is meaningful.
 			if (auto it = g_actorStates.find(a_actorID); it != g_actorStates.end()) {
 				for (auto& [shapePtr, backup] : it->second.backups) {
-					auto* shape = const_cast<RE::BSDynamicTriShape*>(shapePtr);
+					auto* shape = const_cast<RE::BSTriShape*>(shapePtr);
 					if (!backup.shapeRef || backup.shapeRef.get() != shapePtr) {
 						continue;
 					}
-					auto&               dynData = shape->GetDynamicTrishapeRuntimeData();
-					RE::BSSpinLockGuard locker(dynData.lock);
-					if (HasLiveData(shape, backup)) {
-						CopyDataToBaselineLocked(dynData.dynamicData, backup);
-					}
+					AdoptCurrentDataLocked(shape, backup);
 				}
 			}
 		}
@@ -2083,6 +2192,9 @@ namespace DynamicHairPhysics::MeshUpdater
 				it->second.lastRenderedFrame = ~0ULL;
 				for (auto& [_, backup] : it->second.backups) {
 					backup.renderedValid = false;
+					if (a_suspended && backup.staticMesh) {
+						backup.staticMesh->Restore();  // so that what is read while waiting is DHH's, not DHP's last frame
+					}
 				}
 			}
 		}
@@ -2114,7 +2226,7 @@ namespace DynamicHairPhysics::MeshUpdater
 	std::uint64_t HashActorShapes(RE::FormID a_actorID)
 	{
 		std::uint64_t    hash = 0xcbf29ce484222325ULL;
-		std::shared_lock lock(g_meshMutex);
+		std::unique_lock lock(g_meshMutex);
 		const auto       it = g_actorStates.find(a_actorID);
 		if (it == g_actorStates.end()) {
 			return hash;
@@ -2123,10 +2235,15 @@ namespace DynamicHairPhysics::MeshUpdater
 			if (!backup.shapeRef || backup.shapeRef.get() != shapePtr) {
 				continue;
 			}
-			auto*               shape = const_cast<RE::BSDynamicTriShape*>(shapePtr);
-			auto&               dynData = shape->GetDynamicTrishapeRuntimeData();
+			auto*               shape = const_cast<RE::BSTriShape*>(shapePtr);
+			auto&               dynData = PositionDataOf(shape, backup);
 			std::uint64_t       shapeHash = 0;
 			bool                live = false;
+			if (backup.staticMesh) {
+				// A swap shows at once, the swapped-in positions a few frames later.
+				(void)backup.staticMesh->Sync(false);
+				hash = (hash ^ backup.staticMesh->SwapCount()) * 0x100000001b3ULL;
+			}
 			if (backup.renderedValid && backup.renderedVec4.size() == backup.vertexCount) {
 				shapeHash = DhhCompat::Core::HashPositions(backup.renderedVec4.front().data(), backup.vertexCount);
 				live = true;
@@ -2156,8 +2273,11 @@ namespace DynamicHairPhysics::MeshUpdater
 				continue;
 			}
 			++stats.shapes;
-			auto* shape = const_cast<RE::BSDynamicTriShape*>(shapePtr);
-			auto& dynData = shape->GetDynamicTrishapeRuntimeData();
+			if (backup.staticMesh) {
+				continue;  // its rest pose is the authored mesh, never in doubt
+			}
+			auto* shape = const_cast<RE::BSTriShape*>(shapePtr);
+			auto& dynData = PositionDataOf(shape, backup);
 
 			RE::BSSpinLockGuard locker(dynData.lock);
 			if (!HasLiveData(shape, backup)) {
@@ -2269,11 +2389,11 @@ namespace DynamicHairPhysics::MeshUpdater
 			if (!backup.shapeRef || backup.shapeRef.get() != shapePtr) {
 				continue;
 			}
-			auto*               shape = const_cast<RE::BSDynamicTriShape*>(shapePtr);
-			auto&               dynData = shape->GetDynamicTrishapeRuntimeData();
+			auto* shape = const_cast<RE::BSTriShape*>(shapePtr);
+			AdoptCurrentDataLocked(shape, backup);
+			auto&               dynData = PositionDataOf(shape, backup);
 			RE::BSSpinLockGuard locker(dynData.lock);
 			if (HasLiveData(shape, backup)) {
-				CopyDataToBaselineLocked(dynData.dynamicData, backup);
 				// What is on the hair now is the starting point of the next upload.
 				const auto* floats = static_cast<const float*>(dynData.dynamicData);
 				for (std::uint32_t i = 0; i < backup.vertexCount && i < backup.latestVec4.size(); ++i) {
@@ -2285,7 +2405,7 @@ namespace DynamicHairPhysics::MeshUpdater
 
 	bool GetCompanionShapeData(
 		RE::FormID                   a_actorID,
-		const RE::BSDynamicTriShape* a_shape,
+		const RE::BSTriShape*        a_shape,
 		bool                         a_preferStoredFit,
 		CompanionShapeData&          a_out)
 	{
@@ -2293,7 +2413,7 @@ namespace DynamicHairPhysics::MeshUpdater
 		if (a_actorID == 0 || !a_shape) {
 			return false;
 		}
-		std::shared_lock lock(g_meshMutex);
+		std::unique_lock lock(g_meshMutex);
 		const auto       aIt = g_actorStates.find(a_actorID);
 		if (aIt == g_actorStates.end()) {
 			return false;
@@ -2326,8 +2446,11 @@ namespace DynamicHairPhysics::MeshUpdater
 				a_out.fittedSkin[i] = { r[0], r[1], r[2] };
 			}
 		} else {
-			auto*               shape = const_cast<RE::BSDynamicTriShape*>(a_shape);
-			auto&               dynData = shape->GetDynamicTrishapeRuntimeData();
+			if (backup.staticMesh && !backup.staticMesh->Sync(true)) {
+				return false;
+			}
+			auto*               shape = const_cast<RE::BSTriShape*>(a_shape);
+			auto&               dynData = PositionDataOf(shape, backup);
 			RE::BSSpinLockGuard locker(dynData.lock);
 			if (!HasLiveData(shape, backup)) {
 				return false;

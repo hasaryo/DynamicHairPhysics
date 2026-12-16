@@ -23,7 +23,7 @@ third-party credits.
 
 # Dynamic Hair Physics
 
-*** v0.2 - EXPERIMENTAL, EXPECT BUGS ***
+*** v0.3 - EXPERIMENTAL, EXPECT BUGS ***
 Version 0.2 is an experimental early build. Tested with vanilla
 hairstyles, KS Hairdo's and some HG Hairdos styles (most of the
 others should work fine too). Expect some bugs and

@@ -1,4 +1,5 @@
 #include "DhhCompat.h"
+#include "LiveNodeSet.h"
 #include "StaticHairBuffers.h"
 
 #include "REX/W32/D3D11.h"
@@ -300,7 +301,7 @@ namespace DynamicHairPhysics::DhhCompat
 		// -----------------------------------------------------------------------------------------
 		using StaticHair::HalfToFloat;
 
-		bool FindHeadBoneSkinToBone(RE::BSGeometry* a_geom, RE::NiTransform& a_outSkinToBone)
+		bool FindHeadBoneSkinToBone(RE::BSGeometry* a_geom, const LiveNodeSet& a_liveNodes, RE::NiTransform& a_outSkinToBone)
 		{
 			if (!a_geom) {
 				return false;
@@ -316,7 +317,7 @@ namespace DynamicHairPhysics::DhhCompat
 			}
 			for (std::uint32_t i = 0; i < boneCount; ++i) {
 				const auto* bone = skinInst->bones[i];
-				if (bone && bone->name == "NPC Head [Head]") {
+				if (a_liveNodes.Contains(bone) && bone->name == "NPC Head [Head]") {
 					a_outSkinToBone = skinData->GetBoneDataSkinToBone(i);
 					return true;
 				}
@@ -525,6 +526,7 @@ namespace DynamicHairPhysics::DhhCompat
 			RE::Actor*               a_actor,
 			const RE::TESObjectARMO* a_headgear,
 			bool                     a_filterBodySlotTriangles,
+			const LiveNodeSet&       a_liveNodes,
 			Core::Aabb&              a_outAabb)
 		{
 			std::vector<Core::Triangle> tris;
@@ -552,7 +554,7 @@ namespace DynamicHairPhysics::DhhCompat
 						return RE::BSVisit::BSVisitControl::kContinue;
 					}
 					RE::NiTransform skinToHeadBone;
-					if (!FindHeadBoneSkinToBone(a_geom, skinToHeadBone)) {
+					if (!FindHeadBoneSkinToBone(a_geom, a_liveNodes, skinToHeadBone)) {
 						return RE::BSVisit::BSVisitControl::kContinue;
 					}
 					ExtractShapeTriangles(a_geom, skinToHeadBone, a_filterBodySlotTriangles, seenTriShapes, tris, a_outAabb);
@@ -563,7 +565,11 @@ namespace DynamicHairPhysics::DhhCompat
 		}
 
 		// DHH BuildHeadContextInHeadSpace (origin part): skull origin from the face mesh bounds.
-		bool ComputeSkullOrigin(RE::Actor* a_actor, RE::BSFaceGenNiNode* a_faceNode, Math::Vec3& a_outOrigin)
+		bool ComputeSkullOrigin(
+			RE::Actor*           a_actor,
+			RE::BSFaceGenNiNode* a_faceNode,
+			const LiveNodeSet&   a_liveNodes,
+			Math::Vec3&          a_outOrigin)
 		{
 			if (!a_actor || !a_faceNode) {
 				return false;
@@ -598,7 +604,7 @@ namespace DynamicHairPhysics::DhhCompat
 			}
 
 			RE::NiTransform skinToHeadBone;
-			if (!FindHeadBoneSkinToBone(headShape, skinToHeadBone)) {
+			if (!FindHeadBoneSkinToBone(headShape, a_liveNodes, skinToHeadBone)) {
 				return false;
 			}
 			const auto vertCount = headShape->GetTrishapeRuntimeData().vertexCount;
@@ -874,8 +880,9 @@ namespace DynamicHairPhysics::DhhCompat
 		}
 		const auto s = GetSettings();
 
-		Core::Aabb helmetAabb;
-		auto       tris = ExtractHelmetTriangles(a_actor, a_view.activeHeadgear, a_view.hasBodySlot, helmetAabb);
+		const LiveNodeSet liveNodes(a_actor);
+		Core::Aabb        helmetAabb;
+		auto              tris = ExtractHelmetTriangles(a_actor, a_view.activeHeadgear, a_view.hasBodySlot, liveNodes, helmetAabb);
 		if (tris.empty()) {
 			return ctx;  // DHH: kNoHelmetGeometry -> retries, then restores the hair
 		}
@@ -894,7 +901,7 @@ namespace DynamicHairPhysics::DhhCompat
 		ctx.helmet.Build(std::move(tris));
 
 		Math::Vec3 origin{};
-		if (ComputeSkullOrigin(a_actor, a_faceNode, origin)) {
+		if (ComputeSkullOrigin(a_actor, a_faceNode, liveNodes, origin)) {
 			ctx.origin = origin;
 			ctx.originFromHead = true;
 		} else {

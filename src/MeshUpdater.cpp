@@ -470,6 +470,8 @@ namespace DynamicHairPhysics::MeshUpdater
 			}
 		}
 
+		// Reads bone names: only for a shape that discovery just accepted in this call, so every bone is a live node
+		// of the actor (see LiveNodeSet.h).
 		void ExtractSkinWeights(RE::BSTriShape* a_shape, DynamicHairBackup& a_backup)
 		{
 			a_backup.skinWeights.clear();

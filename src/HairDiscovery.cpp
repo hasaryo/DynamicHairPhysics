@@ -1,4 +1,5 @@
 #include "HairDiscovery.h"
+#include "LiveNodeSet.h"
 #include "MeshUpdater.h"
 #include "REMathBridge.h"
 #include "RestFrame.h"
@@ -217,7 +218,7 @@ namespace DynamicHairPhysics::HairDiscovery
 			return ContainsCaseInsensitive(a_name, "hairline") || EndsWithCaseInsensitive(a_name, "hl");
 		}
 
-		HeadEllipsoid BuildHeadEllipsoid(RE::Actor* a_actor, RE::BSFaceGenNiNode* a_faceNode)
+		HeadEllipsoid BuildHeadEllipsoid(RE::Actor* a_actor, RE::BSFaceGenNiNode* a_faceNode, const LiveNodeSet& a_liveNodes)
 		{
 			HeadEllipsoid          result;
 			RE::BSDynamicTriShape* headShape = nullptr;
@@ -264,7 +265,7 @@ namespace DynamicHairPhysics::HairDiscovery
 			const std::uint32_t boneCount = (std::min)(skinData->GetBoneCount(), 1024u);
 			for (std::uint32_t i = 0; i < boneCount; ++i) {
 				const auto* bone = skinInst->bones[i];
-				if (bone && bone->name == "NPC Head [Head]") {
+				if (a_liveNodes.Contains(bone) && bone->name == "NPC Head [Head]") {
 					skinToHead = skinData->GetBoneDataSkinToBone(i);
 					foundHead = true;
 					break;
@@ -530,7 +531,8 @@ namespace DynamicHairPhysics::HairDiscovery
 			RE::Actor*                                  a_actor,
 			const SkeletonBoneCache&                    a_bones,
 			const HeadgearInterop::ActorHeadgearStatus& a_headgearStatus,
-			RE::NiAVObject*                             a_faceNode)
+			RE::NiAVObject*                             a_faceNode,
+			const LiveNodeSet&                          a_liveNodes)
 		{
 			BodySurfaceProfile profile;
 			if (!a_actor) {
@@ -632,7 +634,7 @@ namespace DynamicHairPhysics::HairDiscovery
 
 				for (std::uint32_t b = 0; b < boneCount; ++b) {
 					const auto* bone = skinInst->bones[b];
-					if (!bone || bone->name.empty()) {
+					if (!a_liveNodes.Contains(bone) || bone->name.empty()) {
 						continue;
 					}
 					const std::string_view bName = bone->name.c_str();
@@ -889,7 +891,7 @@ namespace DynamicHairPhysics::HairDiscovery
 						const std::uint32_t              boneCount = (std::min)(skinData->GetBoneCount(), 1024u);
 						for (std::uint32_t b = 0; b < boneCount; ++b) {
 							const auto* bone = skinInst->bones[b];
-							if (!bone || bone->name.empty()) {
+							if (!a_liveNodes.Contains(bone) || bone->name.empty()) {
 								continue;
 							}
 							const std::int32_t cid = MatchCollisionBoneId(bone->name.c_str());
@@ -2050,8 +2052,9 @@ namespace DynamicHairPhysics::HairDiscovery
 
 		auto* actorRoot = a_actor->Get3D(false);
 		res.bones.Refresh(actorRoot);
-		res.headEllipsoid = BuildHeadEllipsoid(a_actor, res.faceNode);
-		res.bodySurface = BuildBodySurfaceProfile(a_actor, res.bones, res.headgearStatus, res.faceNode);
+		const LiveNodeSet liveNodes(a_actor);
+		res.headEllipsoid = BuildHeadEllipsoid(a_actor, res.faceNode, liveNodes);
+		res.bodySurface = BuildBodySurfaceProfile(a_actor, res.bones, res.headgearStatus, res.faceNode, liveNodes);
 
 		std::vector<RE::BSGeometry*>              discoveredGeoms;
 		std::unordered_set<const RE::BSGeometry*> seenGeoms;
@@ -2238,7 +2241,9 @@ namespace DynamicHairPhysics::HairDiscovery
 					if (!bone) {
 						continue;
 					}
-					const std::string bName = SafeStr(bone->name.c_str());
+					// A bone outside the skeleton is not a standard one, and its name cannot be read.
+					const bool        isLive = liveNodes.Contains(bone);
+					const std::string bName = isLive ? SafeStr(bone->name.c_str()) : std::string{ "<not in skeleton>" };
 					if (report.boneNames.size() < 8) {
 						report.boneNames.push_back(bName);
 					}
@@ -2251,7 +2256,7 @@ namespace DynamicHairPhysics::HairDiscovery
 							report.nonHeadBoneNames.push_back(bName);
 						}
 					}
-					if (!IsStandardSkeletonBone(bName)) {
+					if (!isLive || !IsStandardSkeletonBone(bName)) {
 						hasPhysicsBone = true;
 					}
 				}
@@ -2308,7 +2313,7 @@ namespace DynamicHairPhysics::HairDiscovery
 					}
 					hasSkinDataVerts = true;
 					const auto* bone = skinInst->bones[b];
-					const bool  isHead = bone && (bone->name == "NPC Head [Head]");
+					const bool  isHead = liveNodes.Contains(bone) && (bone->name == "NPC Head [Head]");
 					for (std::uint16_t k = 0; k < bVerts; ++k) {
 						const std::uint16_t vIdx = vertData[k].vert;
 						if (vIdx < report.vertexCount && vertData[k].weight > 1e-4f) {

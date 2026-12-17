@@ -14,13 +14,49 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <mutex>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace DynamicHairPhysics::HairDiscovery
 {
 	namespace
 	{
+		// The Neck in Spine2 space, kept from the first reading per skeleton. Neck is a rigid child of Spine2, so
+		// this offset is the same in every pose, except that animations may key bone translations (many scene
+		// packs do). Read again on each inspection mid-animation, it tilted the whole bind torso frame, and with
+		// it the rest pose, by a few degrees every time. A reading is kept only if it gave a plausible bind Neck.
+		struct NeckLock
+		{
+			const RE::NiAVObject* spine2{ nullptr };
+			const RE::NiAVObject* neck{ nullptr };
+			Math::Vec3            neckInSpine2{};
+		};
+		std::mutex                               g_neckLockMutex;
+		std::unordered_map<RE::FormID, NeckLock> g_neckLocks;
+
+		bool TryGetNeckLock(RE::FormID a_actorID, const RE::NiAVObject* a_spine2, const RE::NiAVObject* a_neck, Math::Vec3& a_out)
+		{
+			std::scoped_lock lock(g_neckLockMutex);
+			const auto       it = g_neckLocks.find(a_actorID);
+			if (it == g_neckLocks.end() || it->second.spine2 != a_spine2 || it->second.neck != a_neck) {
+				return false;
+			}
+			a_out = it->second.neckInSpine2;
+			return true;
+		}
+
+		void StoreNeckLock(RE::FormID a_actorID, const RE::NiAVObject* a_spine2, const RE::NiAVObject* a_neck, const Math::Vec3& a_neckInSpine2)
+		{
+			constexpr std::size_t kMaxNeckLocks = 512;
+			std::scoped_lock      lock(g_neckLockMutex);
+			if (g_neckLocks.size() >= kMaxNeckLocks && !g_neckLocks.contains(a_actorID)) {
+				g_neckLocks.clear();
+			}
+			g_neckLocks[a_actorID] = { a_spine2, a_neck, a_neckInSpine2 };
+		}
+
 		const char* SafeStr(const char* a_str)
 		{
 			return (a_str && a_str[0] != '\0') ? a_str : "<unnamed>";
@@ -694,15 +730,26 @@ namespace DynamicHairPhysics::HairDiscovery
 				const auto* liveNk = a_bones.bones[kNeck].get();
 				if (liveSp2 && liveNk) {
 					const Math::Vec3 liveNeckInSp2 = Math::FromNi(liveSp2->world.Invert() * liveNk->world.translate);
-					Math::Vec3       predNeck{};
-					if (RestFrame::ReconstructBindNeckFromSpine2(
-							refSM.skinToBone[kSpine2],
-							liveNeckInSp2,
-							bindSkinPos[kSpine1],
-							bindValid[kSpine1],
-							predNeck)) {
+					const auto       reconstruct = [&](const Math::Vec3& a_neckInSp2) {
+						Math::Vec3 predNeck{};
+						if (!RestFrame::ReconstructBindNeckFromSpine2(
+								refSM.skinToBone[kSpine2],
+								a_neckInSp2,
+								bindSkinPos[kSpine1],
+								bindValid[kSpine1],
+								predNeck)) {
+							return false;
+						}
 						bindSkinPos[kNeck] = predNeck;
 						bindValid[kNeck] = true;
+						return true;
+					};
+					const RE::FormID actorID = a_actor->GetFormID();
+					Math::Vec3       lockedNeckInSp2{};
+					if (TryGetNeckLock(actorID, liveSp2, liveNk, lockedNeckInSp2) && reconstruct(lockedNeckInSp2)) {
+						profile.neckLockDrift = (liveNeckInSp2 - lockedNeckInSp2).Length();
+					} else if (reconstruct(liveNeckInSp2)) {
+						StoreNeckLock(actorID, liveSp2, liveNk, liveNeckInSp2);
 					}
 				}
 				if (!bindValid[kNeck]) {
@@ -2035,6 +2082,12 @@ namespace DynamicHairPhysics::HairDiscovery
 		default:
 			return "Unknown";
 		}
+	}
+
+	void ClearRestFrameLocks()
+	{
+		std::scoped_lock lock(g_neckLockMutex);
+		g_neckLocks.clear();
 	}
 
 	ActorInspectionResult InspectActor(RE::Actor* a_actor)

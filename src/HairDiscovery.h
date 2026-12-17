@@ -131,6 +131,9 @@ namespace DynamicHairPhysics::HairDiscovery
 		Math::Transform bindHeadToTorso{};
 		Math::Vec3      bindNeckInTorso{};
 		std::string     bindHeadSource;
+		// How far (units) the live Neck sat from the Neck position locked at the first reading (0 if not locked):
+		// animation moving the Neck, which the rest frame no longer follows.
+		float           neckLockDrift{ 0.0f };
 
 		Physics::TorsoSurfaceGrid torsoGrid{};
 
@@ -170,4 +173,6 @@ namespace DynamicHairPhysics::HairDiscovery
 
 	[[nodiscard]] std::uint64_t         ComputeBodyArmorFingerprint(RE::Actor* a_actor);
 	[[nodiscard]] ActorInspectionResult InspectActor(RE::Actor* a_actor);
+	// Forgets the per-skeleton Neck readings the rest frame is locked to (on load / new game).
+	void                                ClearRestFrameLocks();
 }

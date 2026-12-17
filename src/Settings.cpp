@@ -17,8 +17,11 @@ namespace DynamicHairPhysics::Settings
 	{
 		// [General]
 		constexpr bool         kDefaultEnabled = true;
+		constexpr bool         kDefaultEnablePlayer = true;
 		constexpr bool         kDefaultEnableNPCs = true;
 		constexpr bool         kDefaultFollowersOnly = false;
+		constexpr bool         kDefaultEnableFemaleNPCs = true;
+		constexpr bool         kDefaultEnableMaleNPCs = true;
 		constexpr float        kDefaultMaxNPCDistance = 2048.0f;
 		constexpr float        kMinMaxNPCDistance = 256.0f;
 		constexpr float        kMaxMaxNPCDistance = 16384.0f;
@@ -84,8 +87,11 @@ namespace DynamicHairPhysics::Settings
 		constexpr const char* kIniPath = "Data/SKSE/Plugins/DynamicHairPhysics.ini";
 
 		std::atomic<bool>         g_enabled{ kDefaultEnabled };
+		std::atomic<bool>         g_enablePlayer{ kDefaultEnablePlayer };
 		std::atomic<bool>         g_enableNPCs{ kDefaultEnableNPCs };
 		std::atomic<bool>         g_followersOnly{ kDefaultFollowersOnly };
+		std::atomic<bool>         g_enableFemaleNPCs{ kDefaultEnableFemaleNPCs };
+		std::atomic<bool>         g_enableMaleNPCs{ kDefaultEnableMaleNPCs };
 		std::atomic<float>        g_maxNPCDistance{ kDefaultMaxNPCDistance };
 		std::atomic<std::int32_t> g_maxSimulatedActors{ kDefaultMaxSimulatedActors };
 		std::atomic<bool>         g_enableSMFMenu{ kDefaultEnableSMFMenu };
@@ -278,8 +284,11 @@ namespace DynamicHairPhysics::Settings
 	void Load()
 	{
 		bool         enabled = kDefaultEnabled;
+		bool         enablePlayer = kDefaultEnablePlayer;
 		bool         enableNPCs = kDefaultEnableNPCs;
 		bool         followersOnly = kDefaultFollowersOnly;
+		bool         enableFemaleNPCs = kDefaultEnableFemaleNPCs;
+		bool         enableMaleNPCs = kDefaultEnableMaleNPCs;
 		float        maxNPCDistance = kDefaultMaxNPCDistance;
 		std::int32_t maxSimulatedActors = kDefaultMaxSimulatedActors;
 		bool         enableSMFMenu = kDefaultEnableSMFMenu;
@@ -311,8 +320,11 @@ namespace DynamicHairPhysics::Settings
 		std::ifstream file(kIniPath);
 		if (!file.is_open()) {
 			g_enabled.store(enabled, std::memory_order_release);
+			g_enablePlayer.store(enablePlayer, std::memory_order_release);
 			g_enableNPCs.store(enableNPCs, std::memory_order_release);
 			g_followersOnly.store(followersOnly, std::memory_order_release);
+			g_enableFemaleNPCs.store(enableFemaleNPCs, std::memory_order_release);
+			g_enableMaleNPCs.store(enableMaleNPCs, std::memory_order_release);
 			g_maxNPCDistance.store(maxNPCDistance, std::memory_order_release);
 			g_maxSimulatedActors.store(maxSimulatedActors, std::memory_order_release);
 			g_enableSMFMenu.store(enableSMFMenu, std::memory_order_release);
@@ -389,10 +401,16 @@ namespace DynamicHairPhysics::Settings
 			if (currentSection == "general") {
 				if (key == "benabled") {
 					parseBool(enabled, "bEnabled");
+				} else if (key == "benableplayer") {
+					parseBool(enablePlayer, "bEnablePlayer");
 				} else if (key == "benablenpcs") {
 					parseBool(enableNPCs, "bEnableNPCs");
 				} else if (key == "bfollowersonly") {
 					parseBool(followersOnly, "bFollowersOnly");
+				} else if (key == "benablefemalenpcs") {
+					parseBool(enableFemaleNPCs, "bEnableFemaleNPCs");
+				} else if (key == "benablemalenpcs") {
+					parseBool(enableMaleNPCs, "bEnableMaleNPCs");
 				} else if (key == "fmaxnpcdistance") {
 					ParseClampedFloatSetting(val, "fMaxNPCDistance", lineNum, kMinMaxNPCDistance, kMaxMaxNPCDistance, maxNPCDistance);
 				} else if (key == "imaxsimulatedactors") {
@@ -452,8 +470,11 @@ namespace DynamicHairPhysics::Settings
 		}
 
 		g_enabled.store(enabled, std::memory_order_release);
+		g_enablePlayer.store(enablePlayer, std::memory_order_release);
 		g_enableNPCs.store(enableNPCs, std::memory_order_release);
 		g_followersOnly.store(followersOnly, std::memory_order_release);
+		g_enableFemaleNPCs.store(enableFemaleNPCs, std::memory_order_release);
+		g_enableMaleNPCs.store(enableMaleNPCs, std::memory_order_release);
 		g_maxNPCDistance.store(maxNPCDistance, std::memory_order_release);
 		g_maxSimulatedActors.store(maxSimulatedActors, std::memory_order_release);
 		g_enableSMFMenu.store(enableSMFMenu, std::memory_order_release);
@@ -489,11 +510,14 @@ namespace DynamicHairPhysics::Settings
 		}
 
 		logs::info(
-			"Loaded settings from '{}' (bEnabled={}, bEnableNPCs={}, bFollowersOnly={}, fMaxNPCDistance={:.0f}, iMaxSimulatedActors={}, fMinHangLength={:.1f}, bEnableShortHair={}, fShortHairThreshold={:.1f}, fShortHairMotion={:.2f}, fIdleMotion={:.2f}, excludeTokens={}, bRespectDHH={}, bDebugLogging={})",
+			"Loaded settings from '{}' (bEnabled={}, bEnablePlayer={}, bEnableNPCs={}, bFollowersOnly={}, bEnableFemaleNPCs={}, bEnableMaleNPCs={}, fMaxNPCDistance={:.0f}, iMaxSimulatedActors={}, fMinHangLength={:.1f}, bEnableShortHair={}, fShortHairThreshold={:.1f}, fShortHairMotion={:.2f}, fIdleMotion={:.2f}, excludeTokens={}, bRespectDHH={}, bDebugLogging={})",
 			kIniPath,
 			enabled,
+			enablePlayer,
 			enableNPCs,
 			followersOnly,
+			enableFemaleNPCs,
+			enableMaleNPCs,
 			maxNPCDistance,
 			maxSimulatedActors,
 			minHangLength,
@@ -525,8 +549,11 @@ namespace DynamicHairPhysics::Settings
 		out << "[General]\n";
 		out << "; Master enable switch for Dynamic Hair Physics\n";
 		out << "bEnabled = " << bStr(IsEnabled()) << "\n";
+		out << "bEnablePlayer = " << bStr(IsEnablePlayer()) << "\n";
 		out << "bEnableNPCs = " << bStr(IsEnableNPCs()) << "\n";
 		out << "bFollowersOnly = " << bStr(IsFollowersOnly()) << "\n";
+		out << "bEnableFemaleNPCs = " << bStr(IsEnableFemaleNPCs()) << "\n";
+		out << "bEnableMaleNPCs = " << bStr(IsEnableMaleNPCs()) << "\n";
 		out << "fMaxNPCDistance = " << GetMaxNPCDistance() << "\n";
 		out << "iMaxSimulatedActors = " << GetMaxSimulatedActors() << "\n";
 		out << "bEnableSMFMenu = " << bStr(IsEnableSMFMenu()) << "\n";
@@ -566,8 +593,11 @@ namespace DynamicHairPhysics::Settings
 	void ResetToDefaults()
 	{
 		g_enabled.store(kDefaultEnabled, std::memory_order_release);
+		g_enablePlayer.store(kDefaultEnablePlayer, std::memory_order_release);
 		g_enableNPCs.store(kDefaultEnableNPCs, std::memory_order_release);
 		g_followersOnly.store(kDefaultFollowersOnly, std::memory_order_release);
+		g_enableFemaleNPCs.store(kDefaultEnableFemaleNPCs, std::memory_order_release);
+		g_enableMaleNPCs.store(kDefaultEnableMaleNPCs, std::memory_order_release);
 		g_maxNPCDistance.store(kDefaultMaxNPCDistance, std::memory_order_release);
 		g_maxSimulatedActors.store(kDefaultMaxSimulatedActors, std::memory_order_release);
 		g_enableSMFMenu.store(kDefaultEnableSMFMenu, std::memory_order_release);
@@ -603,11 +633,20 @@ namespace DynamicHairPhysics::Settings
 	bool IsEnabled() noexcept { return g_enabled.load(std::memory_order_acquire); }
 	void SetEnabled(bool a_enabled) noexcept { g_enabled.store(a_enabled, std::memory_order_release); }
 
+	bool IsEnablePlayer() noexcept { return g_enablePlayer.load(std::memory_order_acquire); }
+	void SetEnablePlayer(bool a_enabled) noexcept { g_enablePlayer.store(a_enabled, std::memory_order_release); }
+
 	bool IsEnableNPCs() noexcept { return g_enableNPCs.load(std::memory_order_acquire); }
 	void SetEnableNPCs(bool a_enabled) noexcept { g_enableNPCs.store(a_enabled, std::memory_order_release); }
 
 	bool IsFollowersOnly() noexcept { return g_followersOnly.load(std::memory_order_acquire); }
 	void SetFollowersOnly(bool a_followersOnly) noexcept { g_followersOnly.store(a_followersOnly, std::memory_order_release); }
+
+	bool IsEnableFemaleNPCs() noexcept { return g_enableFemaleNPCs.load(std::memory_order_acquire); }
+	void SetEnableFemaleNPCs(bool a_enabled) noexcept { g_enableFemaleNPCs.store(a_enabled, std::memory_order_release); }
+
+	bool IsEnableMaleNPCs() noexcept { return g_enableMaleNPCs.load(std::memory_order_acquire); }
+	void SetEnableMaleNPCs(bool a_enabled) noexcept { g_enableMaleNPCs.store(a_enabled, std::memory_order_release); }
 
 	float GetMaxNPCDistance() noexcept { return g_maxNPCDistance.load(std::memory_order_acquire); }
 	void  SetMaxNPCDistance(float a_value) noexcept { g_maxNPCDistance.store(std::clamp(a_value, kMinMaxNPCDistance, kMaxMaxNPCDistance), std::memory_order_release); }

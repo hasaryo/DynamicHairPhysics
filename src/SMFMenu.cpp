@@ -57,6 +57,12 @@ namespace DynamicHairPhysics::SMFMenu
 			}
 			HelpText("Writes detailed hair discovery and diagnostic traces to DynamicHairPhysics.log.");
 
+			bool enablePlayer = Settings::IsEnablePlayer();
+			if (ImGuiMCP::Checkbox("Enable for Player", &enablePlayer)) {
+				SimulationManager::SetEnablePlayer(enablePlayer);
+			}
+			HelpText("Hair physics on your own character. Off leaves the player's hair to the game (and to Dynamic Helmet Hair, if installed).");
+
 			bool enableNPCs = Settings::IsEnableNPCs();
 			if (ImGuiMCP::Checkbox("Enable for NPCs", &enableNPCs)) {
 				SimulationManager::SetEnableNPCs(enableNPCs);
@@ -68,6 +74,18 @@ namespace DynamicHairPhysics::SMFMenu
 				SimulationManager::SetFollowersOnly(followersOnly);
 			}
 			HelpText("Restricts NPC hair simulation to active followers/teammates.");
+
+			bool femaleNPCs = Settings::IsEnableFemaleNPCs();
+			if (ImGuiMCP::Checkbox("Female NPCs", &femaleNPCs)) {
+				SimulationManager::SetEnableFemaleNPCs(femaleNPCs);
+			}
+			HelpText("Simulates the hair of female NPCs (followers included).");
+
+			bool maleNPCs = Settings::IsEnableMaleNPCs();
+			if (ImGuiMCP::Checkbox("Male NPCs", &maleNPCs)) {
+				SimulationManager::SetEnableMaleNPCs(maleNPCs);
+			}
+			HelpText("Simulates the hair of male NPCs (followers included). Turn off to save frame time on male NPCs.");
 
 			float maxDist = Settings::GetMaxNPCDistance();
 			if (ImGuiMCP::SliderFloat("Max NPC Distance", &maxDist, 256.0f, 8192.0f, "%.0f")) {
@@ -438,8 +456,11 @@ namespace DynamicHairPhysics::SMFMenu
 				Settings::ResetToDefaults();
 				SyncBuffersFromSettings();
 				SimulationManager::SetModEnabled(Settings::IsEnabled());
+				SimulationManager::SetEnablePlayer(Settings::IsEnablePlayer());
 				SimulationManager::SetEnableNPCs(Settings::IsEnableNPCs());
 				SimulationManager::SetFollowersOnly(Settings::IsFollowersOnly());
+				SimulationManager::SetEnableFemaleNPCs(Settings::IsEnableFemaleNPCs());
+				SimulationManager::SetEnableMaleNPCs(Settings::IsEnableMaleNPCs());
 				SimulationManager::RequestFullRefresh(true);
 				g_saveFeedbackOk = Settings::Save();
 				g_saveFeedbackTime = std::chrono::steady_clock::now();

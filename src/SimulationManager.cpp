@@ -53,6 +53,14 @@ namespace DynamicHairPhysics
 		// Inspection reason for a settings-menu refresh. Without debug logging it writes only the summary and
 		// analysis lines, not the full geometry dump.
 		constexpr const char* kMenuRefreshReason = "SMF:Refresh";
+		// Frame driver fallback. Hair steps right after the game's player update, but a scene mod can stop that
+		// update for a whole scene while the actors keep animating and being drawn (OStim NG makes the player
+		// AI-driven and switches to its free camera). Once it has not run for this long, the face render hook
+		// queues the frame work as a main-thread task, one per frame, until the update comes back. A short stall
+		// (a menu closing between the update and the render) is ignored: the fallback steps only from the
+		// kFallbackEngageFrames-th task in a row that still finds the update missing.
+		constexpr double        kPlayerUpdateStallSeconds = 0.25;
+		constexpr std::uint32_t kFallbackEngageFrames = 3;
 
 		struct CompanionEntry
 		{
@@ -205,6 +213,15 @@ namespace DynamicHairPhysics
 		Analysis::HairAnalysisCache g_analysisCache;
 
 		std::atomic<std::uint64_t> g_frameCounter{ 0 };
+
+		// Frame driver fallback (see kPlayerUpdateStallSeconds).
+		std::atomic<std::int64_t>             g_lastPlayerUpdateTicks{ 0 };  // steady_clock ticks; 0 = never ran
+		std::atomic<bool>                     g_fallbackFramePending{ false };
+		std::uint32_t                         g_fallbackStallStreak = 0;  // main thread only
+		bool                                  g_fallbackDriving = false;  // main thread only
+		std::uint64_t                         g_fallbackFrames = 0;       // main thread only
+		std::chrono::steady_clock::time_point g_fallbackSince{};          // main thread only
+
 		std::atomic<bool>          g_playerRefreshPending{ false };
 		std::atomic<bool>          g_clearAllPending{ false };
 		std::atomic<bool>          g_raceSexMenuOpen{ false };
@@ -293,6 +310,21 @@ namespace DynamicHairPhysics
 			}
 		}
 
+		// bEnableFemaleNPCs / bEnableMaleNPCs, by the actor base's sex.
+		bool PassesNPCSexFilter(RE::Actor* a_actor)
+		{
+			const bool female = Settings::IsEnableFemaleNPCs();
+			const bool male = Settings::IsEnableMaleNPCs();
+			if (female && male) {
+				return true;
+			}
+			const auto* base = a_actor ? a_actor->GetActorBase() : nullptr;
+			if (!base) {
+				return false;
+			}
+			return base->GetSex() == RE::SEX::kFemale ? female : male;
+		}
+
 		bool IsEligibleNPC(RE::Actor* a_actor, RE::PlayerCharacter* a_player, bool a_checkDistance = true)
 		{
 			if (!Settings::IsEnabled() || !Settings::IsEnableNPCs() || !a_actor || a_actor->IsPlayerRef()) {
@@ -305,6 +337,9 @@ namespace DynamicHairPhysics
 				return false;
 			}
 			if (!a_actor->Get3D(false) || !a_actor->GetFaceNodeSkinned() || !a_actor->GetActorBase()) {
+				return false;
+			}
+			if (!PassesNPCSexFilter(a_actor)) {
 				return false;
 			}
 			auto* race = a_actor->GetRace();
@@ -450,13 +485,14 @@ namespace DynamicHairPhysics
 					liveLean = std::format("{:.1f}", std::atan2(up.y, up.z) * 57.29578f);
 				}
 				logs::info(
-					"  [RestFrame] source={} | restLean={:.1f}deg liveLean={}deg | restNeck=({:.1f},{:.1f},{:.1f})",
+					"  [RestFrame] source={} | restLean={:.1f}deg liveLean={}deg | restNeck=({:.1f},{:.1f},{:.1f}){}",
 					frame.fromSkin ? bs.bindHeadSource : std::string("canonical"),
 					RestFrame::TorsoLeanDeg(frame),
 					liveLean,
 					restNeck.x,
 					restNeck.y,
-					restNeck.z);
+					restNeck.z,
+					bs.neckLockDrift > 0.05f ? std::format(" | neck locked (animation moved it {:.2f})", bs.neckLockDrift) : std::string{});
 			}
 
 			for (const auto& s : a_res.allShapeReports) {
@@ -529,6 +565,28 @@ namespace DynamicHairPhysics
 				HeadgearInterop::CleanupActor(id);
 			}
 			MeshUpdater::CleanupAllNPCs(a_playerFormID);
+		}
+
+		// Player hair physics is off (bEnablePlayer): the hair goes back to what the game made and is no longer
+		// tracked. Companion mode with Dynamic Helmet Hair ends on the next frame (IsCompanionEnabled).
+		void ReleasePlayerHair(RE::FormID a_playerID, const char* a_reason)
+		{
+			bool tracked = false;
+			{
+				std::scoped_lock lock(g_trackerMutex);
+				tracked = g_trackedActors.contains(a_playerID);
+			}
+			if (!tracked) {
+				MeshUpdater::CleanupActor(a_playerID);
+				return;
+			}
+			CleanupActorState(a_playerID, a_reason);
+			{
+				std::scoped_lock lock(g_diagMutex);
+				g_playerDiagSnapshot.hasPlayerSnapshot = false;
+				g_playerDiagSnapshot.playerShapes.clear();
+			}
+			logs::info("[{}] Player hair physics is off (bEnablePlayer=false): player hair restored and released", a_reason);
 		}
 
 		void DisableAllOnMainThread()
@@ -620,9 +678,10 @@ namespace DynamicHairPhysics
 			return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 		}
 
+		// With player hair physics off DHP leaves the player's hair to the game and to DHH alone.
 		bool IsCompanionEnabled() noexcept
 		{
-			return Settings::IsEnabled() && HeadgearInterop::IsDhhCompanionMode();
+			return Settings::IsEnabled() && Settings::IsEnablePlayer() && HeadgearInterop::IsDhhCompanionMode();
 		}
 
 		// Cheap per-frame change detector for the head slots DHH watches (worn item, displayed addon, its 3D).
@@ -1178,6 +1237,11 @@ namespace DynamicHairPhysics
 			const RE::FormID actorID = a_actor->GetFormID();
 			const bool       isPlayer = a_actor->IsPlayerRef();
 
+			if (isPlayer && !Settings::IsEnablePlayer()) {
+				ReleasePlayerHair(actorID, a_reason);
+				return;
+			}
+
 			if (!a_actor->Get3D(false) || !a_actor->GetFaceNodeSkinned()) {
 				if (!isPlayer) {
 					CleanupActorState(actorID, "InspectActorNow:No3D");
@@ -1605,6 +1669,38 @@ namespace DynamicHairPhysics
 			}
 		}
 
+		// An NPC filter setting changed: release tracked NPCs that no longer pass it, look for ones that now do.
+		void ReapplyNPCFilter(const char* a_reason)
+		{
+			auto* taskInterface = SKSE::GetTaskInterface();
+			if (!taskInterface) {
+				return;
+			}
+			taskInterface->AddTask([a_reason]() {
+				auto* player = RE::PlayerCharacter::GetSingleton();
+				if (!player) {
+					return;
+				}
+				const RE::FormID        playerID = player->GetFormID();
+				std::vector<RE::FormID> toRemove;
+				{
+					std::scoped_lock lock(g_trackerMutex);
+					for (const auto& [id, _] : g_trackedActors) {
+						if (id != playerID && !IsEligibleNPC(RE::TESForm::LookupByID<RE::Actor>(id), player, false)) {
+							toRemove.push_back(id);
+						}
+					}
+				}
+				for (const auto id : toRemove) {
+					CleanupActorState(id, a_reason);
+				}
+				if (Settings::IsEnabled() && Settings::IsEnableNPCs()) {
+					g_lastNPCDiscoveryTime = {};
+					ScanNearbyNPCs(player);
+				}
+			});
+		}
+
 		void SchedulePlayerRefresh(const char* a_reason, bool a_clearAll)
 		{
 			if (a_clearAll) {
@@ -1949,7 +2045,7 @@ namespace DynamicHairPhysics
 				std::scoped_lock lock(g_trackerMutex);
 				const auto       it = g_trackedActors.find(playerID);
 				if (it == g_trackedActors.end() || !it->second.canManageHair || it->second.simGroups.empty()) {
-					metrics.status = "Inactive";
+					metrics.status = Settings::IsEnablePlayer() ? "Inactive" : "Off for the player";
 				} else {
 					auto&                  rec = it->second;
 					if (checkArmorFingerprint && liveArmorFP != 0u && liveArmorFP != rec.bodySurface.armorFingerprint) {
@@ -2118,30 +2214,17 @@ namespace DynamicHairPhysics
 			}
 		}
 
-		void Hook_FaceGenOnVisible(RE::BSFaceGenNiNode* a_this, RE::NiCullingProcess& a_process, std::int32_t a_alphaGroupIndex)
+		// The work DHP does once per game frame, after the player update: companion bookkeeping, player and NPC
+		// hair physics, the NPC queue and upkeep. Main thread only: from the player update hook, or from the
+		// fallback frame task while that update is stopped.
+		void RunHairFrame(RE::PlayerCharacter* a_this, float a_delta)
 		{
-			const bool enabled = a_this && Settings::IsEnabled();
-			if (enabled) {
-				MeshUpdater::OnFaceNodeVisible(a_this, g_frameCounter.load(std::memory_order_relaxed));
-			}
-			g_origFaceGenOnVisible(a_this, a_process, a_alphaGroupIndex);
-			if (enabled) {
-				// DHH's re-apply runs inside this chain: what the hair holds now is what DHH wants rendered.
-				MeshUpdater::OnFaceNodeRendered(a_this, g_frameCounter.load(std::memory_order_relaxed));
-			}
-		}
-
-		void Hook_PlayerUpdate(RE::PlayerCharacter* a_this, float a_delta)
-		{
-			MeshUpdater::OnMainThreadFrame();
-			if (a_this && Settings::IsEnabled()) {
-				CompanionPreUpdate(a_this);
-			}
-
-			g_origPlayerUpdate(a_this, a_delta);
-
 			if (!a_this || !Settings::IsEnabled()) {
 				return;
+			}
+			// No time passed in while the world runs: take the engine's frame time (0 while the world is paused).
+			if (a_delta <= 1e-6f) {
+				a_delta = RE::GetSecondsSinceLastFrame();
 			}
 
 			g_frameCounter.fetch_add(1, std::memory_order_relaxed);
@@ -2222,6 +2305,108 @@ namespace DynamicHairPhysics
 
 			// 4. NPC hair physics
 			StepNPCPhysics(a_this, a_delta);
+		}
+
+		std::int64_t SteadyTicksNow() noexcept
+		{
+			return std::chrono::steady_clock::now().time_since_epoch().count();
+		}
+
+		// The player update hook has not run for kPlayerUpdateStallSeconds (and has run at least once).
+		bool IsPlayerUpdateStalled() noexcept
+		{
+			const std::int64_t last = g_lastPlayerUpdateTicks.load(std::memory_order_acquire);
+			if (last == 0) {
+				return false;
+			}
+			const auto elapsed = std::chrono::steady_clock::duration(SteadyTicksNow() - last);
+			return std::chrono::duration<double>(elapsed).count() >= kPlayerUpdateStallSeconds;
+		}
+
+		// A world that is not advancing has nothing to stand in for: menus, frozen time, no frame time.
+		bool IsWorldStopped()
+		{
+			return IsSimulationPaused(RE::GetSecondsSinceLastFrame());
+		}
+
+		void RunFallbackFrame()
+		{
+			if (!Settings::IsEnabled() || !IsPlayerUpdateStalled() || IsWorldStopped()) {
+				g_fallbackStallStreak = 0;
+				return;
+			}
+			if (++g_fallbackStallStreak < kFallbackEngageFrames) {
+				return;
+			}
+			auto* player = RE::PlayerCharacter::GetSingleton();
+			if (!player) {
+				return;
+			}
+			if (!g_fallbackDriving) {
+				g_fallbackDriving = true;
+				g_fallbackFrames = 0;
+				g_fallbackSince = std::chrono::steady_clock::now();
+				logs::info(
+					"[Frame] The game's player update stopped while actors are still drawn (scene mods such as OStim do this for the length of a scene); hair physics runs from a frame task until it is back");
+			}
+			++g_fallbackFrames;
+			MeshUpdater::OnMainThreadFrame();
+			CompanionPreUpdate(player);
+			RunHairFrame(player, RE::GetSecondsSinceLastFrame());
+		}
+
+		// From the face render hook (any thread): while the player update is stalled, queue one fallback frame.
+		// At most one is queued, so it runs once per game frame.
+		void RequestFallbackFrame()
+		{
+			if (!IsPlayerUpdateStalled() || g_fallbackFramePending.exchange(true, std::memory_order_acq_rel)) {
+				return;
+			}
+			auto* taskInterface = SKSE::GetTaskInterface();
+			if (!taskInterface) {
+				g_fallbackFramePending.store(false, std::memory_order_release);
+				return;
+			}
+			taskInterface->AddTask([]() {
+				g_fallbackFramePending.store(false, std::memory_order_release);
+				RunFallbackFrame();
+			});
+		}
+
+		void Hook_FaceGenOnVisible(RE::BSFaceGenNiNode* a_this, RE::NiCullingProcess& a_process, std::int32_t a_alphaGroupIndex)
+		{
+			const bool enabled = a_this && Settings::IsEnabled();
+			if (enabled) {
+				RequestFallbackFrame();
+				MeshUpdater::OnFaceNodeVisible(a_this, g_frameCounter.load(std::memory_order_relaxed));
+			}
+			g_origFaceGenOnVisible(a_this, a_process, a_alphaGroupIndex);
+			if (enabled) {
+				// DHH's re-apply runs inside this chain: what the hair holds now is what DHH wants rendered.
+				MeshUpdater::OnFaceNodeRendered(a_this, g_frameCounter.load(std::memory_order_relaxed));
+			}
+		}
+
+		void Hook_PlayerUpdate(RE::PlayerCharacter* a_this, float a_delta)
+		{
+			MeshUpdater::OnMainThreadFrame();
+			if (a_this && Settings::IsEnabled()) {
+				CompanionPreUpdate(a_this);
+			}
+
+			g_origPlayerUpdate(a_this, a_delta);
+
+			g_lastPlayerUpdateTicks.store(SteadyTicksNow(), std::memory_order_release);
+			g_fallbackStallStreak = 0;
+			if (g_fallbackDriving) {
+				g_fallbackDriving = false;
+				logs::info(
+					"[Frame] The game's player update is back after {:.1f}s; {} frames of hair physics ran from the frame task meanwhile",
+					std::chrono::duration<double>(std::chrono::steady_clock::now() - g_fallbackSince).count(),
+					g_fallbackFrames);
+			}
+
+			RunHairFrame(a_this, a_delta);
 		}
 
 		void Hook_PlayerOnItemEquipped(RE::PlayerCharacter* a_this, bool a_playAnim)
@@ -2327,6 +2512,7 @@ namespace DynamicHairPhysics
 		g_lastNPCDiscoveryTime = {};
 		MeshUpdater::ClearAllBackups();
 		HeadgearInterop::ClearAll();
+		HairDiscovery::ClearRestFrameLocks();
 		CompanionReset(false);
 
 		if (Settings::IsEnabled()) {
@@ -2345,6 +2531,7 @@ namespace DynamicHairPhysics
 		g_lastNPCDiscoveryTime = {};
 		MeshUpdater::ClearAllBackups();
 		HeadgearInterop::ClearAll();
+		HairDiscovery::ClearRestFrameLocks();
 		CompanionReset(false);
 
 		if (Settings::IsEnabled()) {
@@ -2371,6 +2558,25 @@ namespace DynamicHairPhysics
 				}
 			});
 		}
+	}
+
+	void SimulationManager::SetEnablePlayer(bool a_enabled)
+	{
+		Settings::SetEnablePlayer(a_enabled);
+		// Off: the refresh restores and releases the player's hair (InspectActorNow). On: it is read again.
+		SchedulePlayerRefresh(a_enabled ? "SetEnablePlayer:true" : "SetEnablePlayer:false", false);
+	}
+
+	void SimulationManager::SetEnableFemaleNPCs(bool a_enabled)
+	{
+		Settings::SetEnableFemaleNPCs(a_enabled);
+		ReapplyNPCFilter(a_enabled ? "FemaleNPCs:true" : "FemaleNPCs:false");
+	}
+
+	void SimulationManager::SetEnableMaleNPCs(bool a_enabled)
+	{
+		Settings::SetEnableMaleNPCs(a_enabled);
+		ReapplyNPCFilter(a_enabled ? "MaleNPCs:true" : "MaleNPCs:false");
 	}
 
 	void SimulationManager::SetEnableNPCs(bool a_enabled)

@@ -13,10 +13,17 @@ namespace DynamicHairPhysics::Settings
 	// [General]
 	[[nodiscard]] bool         IsEnabled() noexcept;
 	void                       SetEnabled(bool a_enabled) noexcept;
+	[[nodiscard]] bool         IsEnablePlayer() noexcept;
+	void                       SetEnablePlayer(bool a_enabled) noexcept;
 	[[nodiscard]] bool         IsEnableNPCs() noexcept;
 	void                       SetEnableNPCs(bool a_enabled) noexcept;
 	[[nodiscard]] bool         IsFollowersOnly() noexcept;
 	void                       SetFollowersOnly(bool a_followersOnly) noexcept;
+	// NPC filter by the actor base's sex (the player is governed by IsEnablePlayer only).
+	[[nodiscard]] bool         IsEnableFemaleNPCs() noexcept;
+	void                       SetEnableFemaleNPCs(bool a_enabled) noexcept;
+	[[nodiscard]] bool         IsEnableMaleNPCs() noexcept;
+	void                       SetEnableMaleNPCs(bool a_enabled) noexcept;
 	[[nodiscard]] float        GetMaxNPCDistance() noexcept;
 	void                       SetMaxNPCDistance(float a_value) noexcept;
 	[[nodiscard]] std::int32_t GetMaxSimulatedActors() noexcept;

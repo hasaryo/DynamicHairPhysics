@@ -75,7 +75,9 @@ Most hairstyles in Skyrim are static. They sit on the head like a helmet and nev
 All settings are in [font=Courier New]Data\SKSE\Plugins\DynamicHairPhysics.ini[/font], and can be changed live in the SKSE Menu Framework UI:
 [list]
 [*][font=Courier New]bEnabled[/font]: Master on/off switch.[/*]
+[*][font=Courier New]bEnablePlayer[/font]: Hair physics on your own character (turn it off to leave the player's hair to the game).[/*]
 [*][font=Courier New]bEnableNPCs[/font] / [font=Courier New]bFollowersOnly[/font]: Simulate nearby NPCs, or only active followers.[/*]
+[*][font=Courier New]bEnableFemaleNPCs[/font] / [font=Courier New]bEnableMaleNPCs[/font]: Which NPCs get hair physics by sex, followers included (for example, female NPCs only to save frame time).[/*]
 [*][font=Courier New]fMaxNPCDistance[/font] / [font=Courier New]iMaxSimulatedActors[/font]: Distance cutoff (default [font=Courier New]2048.0[/font]) and how many actors can be simulated at once (default [font=Courier New]12[/font]).[/*]
 [*][font=Courier New]fMinHangLength[/font] / [font=Courier New]bEnableShortHair[/font] / [font=Courier New]fShortHairThreshold[/font]: Which hairs get physics, and when hair counts as short or medium.[/*]
 [*][font=Courier New]sExcludeHairTokens[/font]: Comma-separated name filters for hairs that should stay static.[/*]

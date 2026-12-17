@@ -112,8 +112,11 @@ namespace DynamicHairPhysics
 		static void               OnPostLoadGame();
 		static void               OnNewGame();
 		static void               SetModEnabled(bool a_enabled);
+		static void               SetEnablePlayer(bool a_enabled);
 		static void               SetEnableNPCs(bool a_enabled);
 		static void               SetFollowersOnly(bool a_followersOnly);
+		static void               SetEnableFemaleNPCs(bool a_enabled);
+		static void               SetEnableMaleNPCs(bool a_enabled);
 		// a_analysisSettingsChanged: settings that feed the hair analysis changed, so cached analyses made with the old
 		// values are dropped (each value is cached separately, so they would otherwise pile up).
 		static void               RequestFullRefresh(bool a_analysisSettingsChanged = false);

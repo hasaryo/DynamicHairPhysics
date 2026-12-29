@@ -38,6 +38,10 @@ namespace DynamicHairPhysics
 		// After an NPC head-slot equip change, DHH captures and fits the hair on a queued task: hand it the rest
 		// pose and wait before taking the hair back (or re-reading its rest pose once the helmet is off).
 		constexpr double kNPCHeadgearHoldSeconds = 0.75;
+		// An NPC is let go this far past the distance limit, so one standing at the edge does not switch on and off.
+		// With a very short limit the 15% alone would be less than a shift of weight.
+		constexpr float kNPCReleaseFactor = 1.15f;
+		constexpr float kNPCReleaseMinMargin = 32.0f;
 		// NPC idle sway: full strength up close, gone by kNPCIdleZeroDistance (game units from the player).
 		constexpr float kNPCIdleFullDistance = 400.0f;
 		constexpr float kNPCIdleZeroDistance = 900.0f;
@@ -1337,6 +1341,7 @@ namespace DynamicHairPhysics
 				Analysis::AnalyzerConfig cfg;
 				cfg.minHangLength = Settings::GetMinHangLength();
 				cfg.enableShortHair = Settings::IsEnableShortHair();
+				cfg.enableBangs = Settings::GetBangMotion() > 0.0f;
 				cfg.shortHairThreshold = Settings::GetShortHairThreshold();
 				cfg.hasSmpStrands = std::ranges::any_of(res.allShapeReports, [](const HairDiscovery::HairShapeReport& a_rep) {
 					return a_rep.skipReason == HairDiscovery::SkipReason::kAlreadySmpBones ||
@@ -1752,9 +1757,11 @@ namespace DynamicHairPhysics
 			solverCfg.stiffness = Settings::GetStiffness();
 			solverCfg.shortHairStiffness = Settings::GetShortHairStiffness();
 			solverCfg.shortHairMotion = Settings::GetShortHairMotion();
+			solverCfg.bangMotion = Settings::GetBangMotion();
 			solverCfg.idleMotion = Settings::GetIdleMotion();
 			solverCfg.bundleStiffness = Settings::GetBundleStiffness();
 			solverCfg.collisionMargin = Settings::GetCollisionMargin();
+			solverCfg.backHairDistance = Settings::GetBackHairDistance();
 			solverCfg.maxSubsteps = static_cast<std::uint32_t>((std::max)(1, Settings::GetSolverSubsteps()));
 			solverCfg.solverIterations = static_cast<std::uint32_t>((std::max)(1, Settings::GetSolverIterations()));
 			solverCfg.sleepThreshold = Settings::GetSleepThreshold();
@@ -2284,7 +2291,8 @@ namespace DynamicHairPhysics
 					}
 				}
 
-				const float hysteresisDist = Settings::GetMaxNPCDistance() * 1.15f;
+				const float maxDist = Settings::GetMaxNPCDistance();
+				const float hysteresisDist = (std::max)(maxDist * kNPCReleaseFactor, maxDist + kNPCReleaseMinMargin);
 				const float hysteresisDistSq = hysteresisDist * hysteresisDist;
 
 				for (const auto npcID : trackedNPCs) {

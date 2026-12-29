@@ -23,7 +23,7 @@ namespace DynamicHairPhysics::Settings
 		constexpr bool         kDefaultEnableFemaleNPCs = true;
 		constexpr bool         kDefaultEnableMaleNPCs = true;
 		constexpr float        kDefaultMaxNPCDistance = 2048.0f;
-		constexpr float        kMinMaxNPCDistance = 256.0f;
+		constexpr float        kMinMaxNPCDistance = 20.0f;
 		constexpr float        kMaxMaxNPCDistance = 16384.0f;
 		constexpr std::int32_t kDefaultMaxSimulatedActors = 12;
 		constexpr std::int32_t kMinMaxSimulatedActors = 1;
@@ -59,12 +59,18 @@ namespace DynamicHairPhysics::Settings
 		constexpr float        kDefaultShortHairMotion = 1.0f;
 		constexpr float        kMinShortHairMotion = 0.0f;
 		constexpr float        kMaxShortHairMotion = 2.0f;
+		constexpr float        kDefaultBangMotion = 1.0f;
+		constexpr float        kMinBangMotion = 0.0f;
+		constexpr float        kMaxBangMotion = 2.0f;
 		constexpr float        kDefaultIdleMotion = 1.0f;
 		constexpr float        kMinIdleMotion = 0.0f;
 		constexpr float        kMaxIdleMotion = 2.0f;
 		constexpr float        kDefaultBundleStiffness = 0.50f;
 		constexpr float        kMinBundleStiffness = 0.0f;
 		constexpr float        kMaxBundleStiffness = 1.0f;
+		constexpr float        kDefaultBackHairDistance = 1.0f;
+		constexpr float        kMinBackHairDistance = 0.0f;
+		constexpr float        kMaxBackHairDistance = 1.0f;
 		constexpr float        kDefaultCollisionMargin = 0.40f;
 		constexpr float        kMinCollisionMargin = 0.0f;
 		constexpr float        kMaxCollisionMargin = 2.0f;
@@ -107,8 +113,10 @@ namespace DynamicHairPhysics::Settings
 		std::atomic<float>        g_stiffness{ kDefaultStiffness };
 		std::atomic<float>        g_shortHairStiffness{ kDefaultShortHairStiffness };
 		std::atomic<float>        g_shortHairMotion{ kDefaultShortHairMotion };
+		std::atomic<float>        g_bangMotion{ kDefaultBangMotion };
 		std::atomic<float>        g_idleMotion{ kDefaultIdleMotion };
 		std::atomic<float>        g_bundleStiffness{ kDefaultBundleStiffness };
+		std::atomic<float>        g_backHairDistance{ kDefaultBackHairDistance };
 		std::atomic<float>        g_collisionMargin{ kDefaultCollisionMargin };
 		std::atomic<std::int32_t> g_solverSubsteps{ kDefaultSolverSubsteps };
 		std::atomic<std::int32_t> g_solverIterations{ kDefaultSolverIterations };
@@ -305,8 +313,10 @@ namespace DynamicHairPhysics::Settings
 		float        stiffness = kDefaultStiffness;
 		float        shortHairStiffness = kDefaultShortHairStiffness;
 		float        shortHairMotion = kDefaultShortHairMotion;
+		float        bangMotion = kDefaultBangMotion;
 		float        idleMotion = kDefaultIdleMotion;
 		float        bundleStiffness = kDefaultBundleStiffness;
+		float        backHairDistance = kDefaultBackHairDistance;
 		float        collisionMargin = kDefaultCollisionMargin;
 		std::int32_t solverSubsteps = kDefaultSolverSubsteps;
 		std::int32_t solverIterations = kDefaultSolverIterations;
@@ -338,8 +348,10 @@ namespace DynamicHairPhysics::Settings
 			g_stiffness.store(stiffness, std::memory_order_release);
 			g_shortHairStiffness.store(shortHairStiffness, std::memory_order_release);
 			g_shortHairMotion.store(shortHairMotion, std::memory_order_release);
+			g_bangMotion.store(bangMotion, std::memory_order_release);
 			g_idleMotion.store(idleMotion, std::memory_order_release);
 			g_bundleStiffness.store(bundleStiffness, std::memory_order_release);
+			g_backHairDistance.store(backHairDistance, std::memory_order_release);
 			g_collisionMargin.store(collisionMargin, std::memory_order_release);
 			g_solverSubsteps.store(solverSubsteps, std::memory_order_release);
 			g_solverIterations.store(solverIterations, std::memory_order_release);
@@ -443,10 +455,14 @@ namespace DynamicHairPhysics::Settings
 					ParseClampedFloatSetting(val, "fShortHairStiffness", lineNum, kMinShortHairStiffness, kMaxShortHairStiffness, shortHairStiffness);
 				} else if (key == "fshorthairmotion") {
 					ParseClampedFloatSetting(val, "fShortHairMotion", lineNum, kMinShortHairMotion, kMaxShortHairMotion, shortHairMotion);
+				} else if (key == "fbangmotion") {
+					ParseClampedFloatSetting(val, "fBangMotion", lineNum, kMinBangMotion, kMaxBangMotion, bangMotion);
 				} else if (key == "fidlemotion") {
 					ParseClampedFloatSetting(val, "fIdleMotion", lineNum, kMinIdleMotion, kMaxIdleMotion, idleMotion);
 				} else if (key == "fbundlestiffness") {
 					ParseClampedFloatSetting(val, "fBundleStiffness", lineNum, kMinBundleStiffness, kMaxBundleStiffness, bundleStiffness);
+				} else if (key == "fbackhairdistance") {
+					ParseClampedFloatSetting(val, "fBackHairDistance", lineNum, kMinBackHairDistance, kMaxBackHairDistance, backHairDistance);
 				} else if (key == "fcollisionmargin") {
 					ParseClampedFloatSetting(val, "fCollisionMargin", lineNum, kMinCollisionMargin, kMaxCollisionMargin, collisionMargin);
 				} else if (key == "isolversubsteps") {
@@ -490,8 +506,10 @@ namespace DynamicHairPhysics::Settings
 		g_stiffness.store(stiffness, std::memory_order_release);
 		g_shortHairStiffness.store(shortHairStiffness, std::memory_order_release);
 		g_shortHairMotion.store(shortHairMotion, std::memory_order_release);
+		g_bangMotion.store(bangMotion, std::memory_order_release);
 		g_idleMotion.store(idleMotion, std::memory_order_release);
 		g_bundleStiffness.store(bundleStiffness, std::memory_order_release);
+		g_backHairDistance.store(backHairDistance, std::memory_order_release);
 		g_collisionMargin.store(collisionMargin, std::memory_order_release);
 		g_solverSubsteps.store(solverSubsteps, std::memory_order_release);
 		g_solverIterations.store(solverIterations, std::memory_order_release);
@@ -510,7 +528,7 @@ namespace DynamicHairPhysics::Settings
 		}
 
 		logs::info(
-			"Loaded settings from '{}' (bEnabled={}, bEnablePlayer={}, bEnableNPCs={}, bFollowersOnly={}, bEnableFemaleNPCs={}, bEnableMaleNPCs={}, fMaxNPCDistance={:.0f}, iMaxSimulatedActors={}, fMinHangLength={:.1f}, bEnableShortHair={}, fShortHairThreshold={:.1f}, fShortHairMotion={:.2f}, fIdleMotion={:.2f}, excludeTokens={}, bRespectDHH={}, bDebugLogging={})",
+			"Loaded settings from '{}' (bEnabled={}, bEnablePlayer={}, bEnableNPCs={}, bFollowersOnly={}, bEnableFemaleNPCs={}, bEnableMaleNPCs={}, fMaxNPCDistance={:.0f}, iMaxSimulatedActors={}, fMinHangLength={:.1f}, bEnableShortHair={}, fShortHairThreshold={:.1f}, fShortHairMotion={:.2f}, fBangMotion={:.2f}, fIdleMotion={:.2f}, fBackHairDistance={:.2f}, fCollisionMargin={:.2f}, excludeTokens={}, bRespectDHH={}, bDebugLogging={})",
 			kIniPath,
 			enabled,
 			enablePlayer,
@@ -524,7 +542,10 @@ namespace DynamicHairPhysics::Settings
 			enableShortHair,
 			shortHairThreshold,
 			shortHairMotion,
+			bangMotion,
 			idleMotion,
+			backHairDistance,
+			collisionMargin,
 			excludeCount,
 			respectDHH,
 			debugLogging);
@@ -573,8 +594,10 @@ namespace DynamicHairPhysics::Settings
 		out << "fStiffness = " << GetStiffness() << "\n";
 		out << "fShortHairStiffness = " << GetShortHairStiffness() << "\n";
 		out << "fShortHairMotion = " << GetShortHairMotion() << "\n";
+		out << "fBangMotion = " << GetBangMotion() << "\n";
 		out << "fIdleMotion = " << GetIdleMotion() << "\n";
 		out << "fBundleStiffness = " << GetBundleStiffness() << "\n";
+		out << "fBackHairDistance = " << GetBackHairDistance() << "\n";
 		out << "fCollisionMargin = " << GetCollisionMargin() << "\n";
 		out << "iSolverSubsteps = " << GetSolverSubsteps() << "\n";
 		out << "iSolverIterations = " << GetSolverIterations() << "\n";
@@ -617,8 +640,10 @@ namespace DynamicHairPhysics::Settings
 		g_stiffness.store(kDefaultStiffness, std::memory_order_release);
 		g_shortHairStiffness.store(kDefaultShortHairStiffness, std::memory_order_release);
 		g_shortHairMotion.store(kDefaultShortHairMotion, std::memory_order_release);
+		g_bangMotion.store(kDefaultBangMotion, std::memory_order_release);
 		g_idleMotion.store(kDefaultIdleMotion, std::memory_order_release);
 		g_bundleStiffness.store(kDefaultBundleStiffness, std::memory_order_release);
+		g_backHairDistance.store(kDefaultBackHairDistance, std::memory_order_release);
 		g_collisionMargin.store(kDefaultCollisionMargin, std::memory_order_release);
 		g_solverSubsteps.store(kDefaultSolverSubsteps, std::memory_order_release);
 		g_solverIterations.store(kDefaultSolverIterations, std::memory_order_release);
@@ -720,11 +745,17 @@ namespace DynamicHairPhysics::Settings
 	float GetShortHairMotion() noexcept { return g_shortHairMotion.load(std::memory_order_acquire); }
 	void  SetShortHairMotion(float a_value) noexcept { g_shortHairMotion.store(std::clamp(a_value, kMinShortHairMotion, kMaxShortHairMotion), std::memory_order_release); }
 
+	float GetBangMotion() noexcept { return g_bangMotion.load(std::memory_order_acquire); }
+	void  SetBangMotion(float a_value) noexcept { g_bangMotion.store(std::clamp(a_value, kMinBangMotion, kMaxBangMotion), std::memory_order_release); }
+
 	float GetIdleMotion() noexcept { return g_idleMotion.load(std::memory_order_acquire); }
 	void  SetIdleMotion(float a_value) noexcept { g_idleMotion.store(std::clamp(a_value, kMinIdleMotion, kMaxIdleMotion), std::memory_order_release); }
 
 	float GetBundleStiffness() noexcept { return g_bundleStiffness.load(std::memory_order_acquire); }
 	void  SetBundleStiffness(float a_value) noexcept { g_bundleStiffness.store(std::clamp(a_value, kMinBundleStiffness, kMaxBundleStiffness), std::memory_order_release); }
+
+	float GetBackHairDistance() noexcept { return g_backHairDistance.load(std::memory_order_acquire); }
+	void  SetBackHairDistance(float a_value) noexcept { g_backHairDistance.store(std::clamp(a_value, kMinBackHairDistance, kMaxBackHairDistance), std::memory_order_release); }
 
 	float GetCollisionMargin() noexcept { return g_collisionMargin.load(std::memory_order_acquire); }
 	void  SetCollisionMargin(float a_value) noexcept { g_collisionMargin.store(std::clamp(a_value, kMinCollisionMargin, kMaxCollisionMargin), std::memory_order_release); }

@@ -40,6 +40,7 @@ namespace DynamicHairPhysics::Analysis
 		constexpr int   kWispVerts = 60;
 		constexpr float kWideCardWidth = 6.0f;
 		constexpr float kMinLineLength = 3.0f;
+		constexpr float kTipRelease = 0.7f;  // how far the ends of short layers leave the scalp hold
 		constexpr float kParentRadius = 3.0f;
 		constexpr float kWispRadius = 4.0f;
 
@@ -4108,6 +4109,7 @@ namespace DynamicHairPhysics::Analysis
 
 			a_out.bindings.resize(n);
 			std::vector<float> crownPinOf(n, 0.0f);
+			std::vector<float> tipReleaseOf(n, 0.0f);
 			for (std::size_t v = 0; v < n; ++v) {
 				if (a_graph.hasHeadDist) {
 					a_out.bindings[v].skullStandOff = a_graph.headDist[v];
@@ -4209,6 +4211,13 @@ namespace DynamicHairPhysics::Analysis
 					} else {
 						crownPin = zRamp;
 					}
+				}
+				// The ends of short layers stand off the head on top of the hair that covers the scalp, so they can
+				// move without baring it.
+				if (a_graph.hasHeadDist && crownPin > 0.0f && c.length > 1e-3f) {
+					const float along = (a_seg.s[v] - c.s0) / c.length;
+					tipReleaseOf[v] = SmoothStep(0.45f, 0.95f, along) * SmoothStep(1.0f, 2.5f, a_graph.headDist[v]) * SmoothStep(3.0f, 5.0f, c.length);
+					crownPin *= 1.0f - kTipRelease * tipReleaseOf[v];
 				}
 				crownPinOf[v] = crownPin;
 				const float finalPin = (std::max)(1.0f - mobility, crownPin);
@@ -4419,8 +4428,526 @@ namespace DynamicHairPhysics::Analysis
 				a_out.bindings.swap(blended);
 			}
 
+			// The guides let go where the hair they carry does.
+			{
+				std::vector<std::vector<std::pair<float, float>>> carried(a_out.chains.size());
+				for (std::size_t i = 0; i < a_out.chains.size(); ++i) {
+					carried[i].resize(a_out.chains[i].restNodes.size(), { 0.0f, 0.0f });
+				}
+				for (const std::uint32_t r : a_graph.uniqueReps) {
+					const auto& b = a_out.bindings[r];
+					for (std::uint8_t k = 0; k < b.influenceCount; ++k) {
+						auto& [sum, weight] = carried[b.chainIdx[k]][static_cast<std::size_t>(b.segIdx[k]) + 1];
+						sum += b.weight[k] * tipReleaseOf[r];
+						weight += b.weight[k];
+					}
+				}
+				for (std::size_t i = 0; i < a_out.chains.size(); ++i) {
+					auto& release = a_out.chains[i].nodeScalpRelease;
+					release.clear();
+					for (const auto& [sum, weight] : carried[i]) {
+						release.push_back(weight > 1e-4f ? SmoothStep(0.0f, 0.6f, sum / weight) : 0.0f);
+					}
+				}
+			}
+
 			a_out.regime = HairRegime::kShortStrand;
 			a_out.summaryReason = "short/medium strand rig";
+		}
+
+		// --- Bangs ---
+		// Hair that hangs from the front hairline over the face. The strand rigs measure hair by height and hold
+		// everything above the ears on the scalp, which is right for the back of the head (moving it would bare the
+		// scalp) but freezes bangs: there is no scalp below the front hairline, only the face. This stage gives them
+		// guides of their own, hung from the hairline.
+		//
+		// Guides stand in fixed directions around the face and vertices blend between neighbors, so the motion is a
+		// smooth function of position. Bangs come as sheets, layered strips and locks made of dozens of small knots,
+		// and none of those can come apart.
+		constexpr int   kBangGuides = 8;
+		constexpr float kBangGuideStep = 18.75f;  // degrees between guides; none in the middle, where curtain bangs part
+		constexpr float kBangFirstGuide = -0.5f * kBangGuideStep * static_cast<float>(kBangGuides - 1);
+		constexpr float kBangMinLength = 1.5f;
+		constexpr float kBangNodeSpacing = 2.6f;
+		constexpr float kBangStripWidth = 5.0f;
+		constexpr float kBangMinSlope = 0.35f;
+
+		// Where the front hairline runs on this head.
+		class FrontHairline
+		{
+		public:
+			explicit FrontHairline(const HairMeshInput& a_input) noexcept
+			{
+				if (a_input.hasHeadEllipsoid) {
+					_center = a_input.headCenter;
+					_radii = a_input.headRadii;
+				}
+				_axisY = _center.y - 0.27f * _radii.y;
+			}
+
+			// Direction around the head in degrees: 0 = front, +90 = left ear.
+			[[nodiscard]] float Azimuth(const Math::Vec3& a_p) const noexcept
+			{
+				return std::atan2(a_p.x - _center.x, a_p.y - _axisY) * (180.0f / kPi);
+			}
+
+			// Height of the hairline: the top of the forehead in front, the temples at the sides.
+			[[nodiscard]] float Height(float a_azimuth) const noexcept
+			{
+				const float front = _center.z + 0.53f * _radii.z;
+				const float side = _center.z + 0.10f * _radii.z;
+				return front + (side - front) * SmoothStep(35.0f, 75.0f, std::abs(a_azimuth));
+			}
+
+			// 1 in front of the face, 0 from the ears on.
+			[[nodiscard]] static float Frontness(float a_azimuth) noexcept
+			{
+				return 1.0f - SmoothStep(60.0f, 82.0f, std::abs(a_azimuth));
+			}
+
+			// Off the skin of the forehead, which the ellipsoid follows (below the brow the face stands out of it).
+			[[nodiscard]] float OffForehead(const Math::Vec3& a_p) const noexcept
+			{
+				return EllipsoidSignedDist(a_p, _center, _radii);
+			}
+
+			[[nodiscard]] float BrowZ() const noexcept { return _center.z - 0.35f * _radii.z; }
+
+		private:
+			Math::Vec3 _center{ 0.0f, 2.47f, 5.18f };
+			Math::Vec3 _radii{ 6.31f, 7.51f, 6.17f };
+			float      _axisY{ 0.44f };
+		};
+
+		// How much a strand ending at a_tip counts as bangs: it ends in front of the ears (not tied back) and no
+		// lower than the neck (longer front locks swing with the strands of the long hair).
+		float BangShare(const Math::Vec3& a_tip) noexcept
+		{
+			return SmoothStep(1.0f, 3.5f, a_tip.y) * SmoothStep(-12.0f, -8.5f, a_tip.z);
+		}
+
+		// Per vertex, 0..1: how much it belongs to a strand of bangs. Empty when the hair has none.
+		std::vector<float> FindBangs(
+			const Segmentation&            a_seg,
+			const MeshGraph&               a_graph,
+			const std::vector<Math::Vec3>& a_verts,
+			const FrontHairline&           a_line)
+		{
+			std::vector<float>       share(a_verts.size(), 0.0f);
+			bool                     any = false;
+			std::vector<float>       offSkin;
+			std::vector<float>       widths;
+			std::map<int, Math::AABB> bands;
+			for (const auto& p : a_seg.pieces) {
+				Math::AABB    box;
+				std::uint32_t lowest = p.verts.front();
+				bool          overFace = false;
+				offSkin.clear();
+				bands.clear();
+				for (const std::uint32_t v : p.verts) {
+					const auto& pos = a_verts[v];
+					box.Expand(pos);
+					if (pos.z < a_verts[lowest].z) {
+						lowest = v;
+					}
+					const float azimuth = a_line.Azimuth(pos);
+					if (FrontHairline::Frontness(azimuth) > 0.0f && pos.z < a_line.Height(azimuth)) {
+						overFace = true;
+						if (pos.z > a_line.BrowZ()) {
+							offSkin.push_back(a_line.OffForehead(pos));
+						}
+					}
+					bands[static_cast<int>(std::floor(pos.z))].Expand(pos);
+				}
+				if (!overFace) {
+					continue;
+				}
+				// A painted hairline lies on the forehead itself.
+				if (!offSkin.empty()) {
+					const auto mid = offSkin.begin() + static_cast<std::ptrdiff_t>(offSkin.size() / 2);
+					std::nth_element(offSkin.begin(), mid, offSkin.end());
+					if (*mid < 0.1f) {
+						continue;
+					}
+				}
+				// Goggles, a headband, a circlet: across the face, not down it, and tied to nothing above the hairline.
+				const Math::Vec3 size = box.Size();
+				if (size.x > 7.0f && size.z < 0.6f * size.x && box.max.z < a_line.Height(0.0f) + 0.5f) {
+					continue;
+				}
+
+				widths.clear();
+				for (const auto& [_, band] : bands) {
+					const Math::Vec3 s = band.Size();
+					widths.push_back((std::max)(s.x, s.y));
+				}
+				const auto midWidth = widths.begin() + static_cast<std::ptrdiff_t>(widths.size() / 2);
+				std::nth_element(widths.begin(), midWidth, widths.end());
+				if (*midWidth <= kBangStripWidth) {
+					// One strip or lock: it ends where its lowest vertex is.
+					const float s = BangShare(a_verts[lowest]);
+					for (const std::uint32_t v : p.verts) {
+						share[v] = s;
+					}
+					any = any || s > 0.0f;
+					continue;
+				}
+				// A wide sheet is many strands: follow each vertex down to the hem below it. The hem itself runs
+				// sideways, so only steep steps count.
+				std::vector<std::uint32_t> reps;
+				for (const std::uint32_t v : p.verts) {
+					if (a_graph.rep[v] == v) {
+						reps.push_back(v);
+					}
+				}
+				std::ranges::sort(reps, {}, [&](std::uint32_t a_v) { return a_verts[a_v].z; });
+				for (const std::uint32_t r : reps) {
+					float        steepest = kBangMinSlope;
+					std::int64_t below = -1;
+					for (std::uint32_t k = a_graph.adjOffsets[r]; k < a_graph.adjOffsets[r + 1]; ++k) {
+						const std::uint32_t q = a_graph.adjNeighbors[k];
+						const float         slope = (a_verts[r].z - a_verts[q].z) / (std::max)(1e-4f, Distance(a_verts[r], a_verts[q]));
+						if (slope > steepest) {
+							steepest = slope;
+							below = q;
+						}
+					}
+					share[r] = below < 0 ? BangShare(a_verts[r]) : share[static_cast<std::size_t>(below)];
+					any = any || share[r] > 0.0f;
+				}
+				for (const std::uint32_t v : p.verts) {
+					share[v] = share[a_graph.rep[v]];
+				}
+			}
+			if (!any) {
+				share.clear();
+			}
+			return share;
+		}
+
+		constexpr float kHaircutHang = 1.0f;
+
+		// Whether a mesh too short for the strand rigs is a haircut at all, and not horns, a headband or a wreath:
+		// it hangs at least a little and covers half the top of the head, or it covers nearly all of it.
+		bool IsHaircut(const HairMeshInput& a_input, float a_maxHang) noexcept
+		{
+			if (!a_input.hasHeadEllipsoid) {
+				return false;
+			}
+			constexpr int                       kRings = 3;
+			constexpr int                       kSectors = 12;
+			std::array<bool, kRings * kSectors> covered{};
+			for (const auto& v : a_input.headVerts) {
+				const Math::Vec3 d = v - a_input.headCenter;
+				const Math::Vec3 dir = Math::Vec3{ d.x / a_input.headRadii.x, d.y / a_input.headRadii.y, d.z / a_input.headRadii.z }.Normalized();
+				if (dir.z > 0.4f) {
+					const int ring = std::clamp(static_cast<int>((dir.z - 0.4f) * 5.0f), 0, kRings - 1);
+					const int sector = std::clamp(static_cast<int>((std::atan2(dir.x, dir.y) + kPi) / (2.0f * kPi) * kSectors), 0, kSectors - 1);
+					covered[static_cast<std::size_t>(ring * kSectors + sector)] = true;
+				}
+			}
+			const auto share = static_cast<float>(std::ranges::count(covered, true)) / static_cast<float>(covered.size());
+			return share >= (a_maxHang >= kHaircutHang ? 0.45f : 0.80f);
+		}
+
+		struct BangGuide
+		{
+			std::int32_t  chain{ -1 };
+			float         strength{ 0.0f };  // fades out for hair that barely passes the hairline
+			float         ramp{ 1.0f };      // drop below the hairline over which hair comes loose
+			std::uint32_t tied{ 0 };
+		};
+
+		// Adds the bang guides and binds the bangs to them. False when the hair has none.
+		bool RigBangs(
+			Segmentation&        a_seg,
+			const MeshGraph&     a_graph,
+			const HairMeshInput& a_input,
+			AnalyzedHairAsset&   a_out)
+		{
+			const auto&              verts = a_input.headVerts;
+			const FrontHairline      line(a_input);
+			const std::vector<float> share = FindBangs(a_seg, a_graph, verts, line);
+			if (share.empty()) {
+				return false;
+			}
+
+			// The two guides around a direction and the weight of the second one.
+			const auto guidesAround = [](float a_azimuth) {
+				const float t = std::clamp((a_azimuth - kBangFirstGuide) / kBangGuideStep, 0.0f, static_cast<float>(kBangGuides - 1));
+				const int   first = (std::min)(static_cast<int>(t), kBangGuides - 2);
+				return std::pair{ first, t - static_cast<float>(first) };
+			};
+
+			struct Member
+			{
+				std::uint32_t v{ 0 };
+				float         weight{ 0.0f };
+			};
+			std::array<std::vector<Member>, kBangGuides> members;
+			for (const std::uint32_t r : a_graph.uniqueReps) {
+				const float azimuth = line.Azimuth(verts[r]);
+				const float s = share[r] * FrontHairline::Frontness(azimuth);
+				if (s < 0.05f || verts[r].z > line.Height(azimuth) + 1.5f) {
+					continue;
+				}
+				const auto [first, t] = guidesAround(azimuth);
+				if (t < 0.95f) {
+					members[static_cast<std::size_t>(first)].push_back({ r, s * (1.0f - t) });
+				}
+				if (t > 0.05f) {
+					members[static_cast<std::size_t>(first) + 1].push_back({ r, s * t });
+				}
+			}
+
+			std::array<BangGuide, kBangGuides> guides{};
+			std::vector<std::vector<float>>    nodeZ(kBangGuides);
+			for (int g = 0; g < kBangGuides; ++g) {
+				auto& own = members[static_cast<std::size_t>(g)];
+				if (own.size() < 4) {
+					continue;
+				}
+				// The guide ends with the longest strands around it, a few stray vertices aside.
+				std::ranges::sort(own, {}, [&](const Member& a_m) { return verts[a_m.v].z; });
+				float total = 0.0f;
+				for (const auto& m : own) {
+					total += m.weight;
+				}
+				float endZ = verts[own.front().v].z;
+				float seen = 0.0f;
+				for (const auto& m : own) {
+					endZ = verts[m.v].z;
+					seen += m.weight;
+					if (seen >= 0.02f * total) {
+						break;
+					}
+				}
+				const float topZ = line.Height(kBangFirstGuide + kBangGuideStep * static_cast<float>(g));
+				const float length = topZ - endZ;
+				if (length < kBangMinLength) {
+					continue;
+				}
+
+				const auto count = static_cast<std::size_t>(std::clamp(static_cast<int>(std::ceil(length / kBangNodeSpacing)) + 1, 3, 6));
+				std::vector<Math::Vec3> nodes(count);
+				std::vector<bool>       found(count, false);
+				const float             step = length / static_cast<float>(count - 1);
+				for (std::size_t j = 0; j < count; ++j) {
+					const float z = topZ - step * static_cast<float>(j);
+					Math::Vec3  sum{};
+					float       w = 0.0f;
+					for (const auto& m : own) {
+						if (std::abs(verts[m.v].z - z) <= (std::max)(0.6f, 0.5f * step)) {
+							sum += verts[m.v] * m.weight;
+							w += m.weight;
+						}
+					}
+					if (w > 1e-4f) {
+						nodes[j] = sum * (1.0f / w);
+						found[j] = true;
+					}
+					nodes[j].z = z;
+				}
+				// A gap (a lock that starts lower, a break between knots) takes the line of the nodes around it.
+				for (std::size_t j = 0; j < count; ++j) {
+					if (found[j]) {
+						continue;
+					}
+					std::size_t a = j;
+					std::size_t b = j;
+					while (a > 0 && !found[a]) {
+						--a;
+					}
+					while (b + 1 < count && !found[b]) {
+						++b;
+					}
+					const std::size_t from = found[a] ? a : b;
+					const std::size_t to = found[b] ? b : a;
+					const float       t = (from == to) ? 0.0f : static_cast<float>(j - from) / static_cast<float>(to - from);
+					nodes[j].x = nodes[from].x + (nodes[to].x - nodes[from].x) * t;
+					nodes[j].y = nodes[from].y + (nodes[to].y - nodes[from].y) * t;
+				}
+
+				GuideChain gc;
+				gc.id = static_cast<std::uint16_t>(a_out.chains.size());
+				gc.label = "Bangs_" + std::to_string(g);
+				gc.isShortShapeHold = true;
+				gc.isBangs = true;
+				gc.restNodes = std::move(nodes);
+				gc.nodeArc.push_back(0.0f);
+				for (std::size_t j = 0; j < count; ++j) {
+					nodeZ[static_cast<std::size_t>(g)].push_back(gc.restNodes[j].z);
+					gc.nodeStiffness.push_back(0.95f - 0.35f * static_cast<float>(j) / static_cast<float>(count - 1));
+					gc.nodeRadius.push_back(0.4f);
+					if (j > 0) {
+						gc.segmentLengths.push_back((std::max)(0.05f, Distance(gc.restNodes[j - 1], gc.restNodes[j])));
+						gc.nodeArc.push_back(gc.nodeArc.back() + gc.segmentLengths.back());
+					}
+				}
+				gc.length = gc.nodeArc.back();
+				auto& guide = guides[static_cast<std::size_t>(g)];
+				guide.chain = gc.id;
+				guide.strength = SmoothStep(kBangMinLength, 3.0f, length);
+				guide.ramp = std::clamp(0.6f * length, 1.8f, 4.5f);
+				a_out.chains.push_back(std::move(gc));
+			}
+
+			// Bind: a vertex leaves the guides it had as it passes the hairline and takes the bang guides beside it.
+			std::vector<std::uint8_t> pieceMoves(a_seg.pieces.size(), 0);
+			for (std::size_t v = 0; v < verts.size(); ++v) {
+				const float azimuth = line.Azimuth(verts[v]);
+				const float s = share[v] * FrontHairline::Frontness(azimuth);
+				const float drop = line.Height(azimuth) - verts[v].z;
+				if (s <= 1e-3f || drop <= 0.0f) {
+					continue;
+				}
+				const auto [first, t] = guidesAround(azimuth);
+				std::array<std::pair<const BangGuide*, float>, 2> beside{ {
+					{ &guides[static_cast<std::size_t>(first)], 1.0f - t },
+					{ &guides[static_cast<std::size_t>(first) + 1], t },
+				} };
+				float held = 0.0f;
+				for (auto& [guide, w] : beside) {
+					w = guide->chain >= 0 ? w : 0.0f;
+					held += w;
+				}
+				if (held <= 1e-3f) {
+					continue;
+				}
+				float strength = 0.0f;
+				float ramp = 0.0f;
+				for (auto& [guide, w] : beside) {
+					w /= held;
+					strength += w * guide->strength;
+					ramp += w * guide->ramp;
+				}
+
+				auto&       bind = a_out.bindings[v];
+				const float keep = (bind.influenceCount > 0 ? 1.0f - bind.pinWeight : 0.0f) * (1.0f - s * strength * SmoothStep(0.0f, 1.0f, drop));
+				const float loose = s * strength * SmoothStep(0.0f, ramp, drop);
+				const float mobility = keep + loose;
+				if (loose <= 1e-3f) {
+					continue;
+				}
+
+				std::array<std::pair<std::uint32_t, float>, 8> items{};
+				std::size_t                                    itemCount = 0;
+				const auto addItem = [&](std::uint32_t a_chain, std::uint32_t a_segment, float a_w) {
+					if (a_w > 1e-4f && itemCount < items.size()) {
+						items[itemCount++] = { (a_chain << 8) | a_segment, a_w };
+					}
+				};
+				for (std::uint8_t k = 0; k < bind.influenceCount; ++k) {
+					addItem(bind.chainIdx[k], bind.segIdx[k], keep * bind.weight[k]);
+				}
+				for (const auto& [guide, w] : beside) {
+					if (w <= 0.0f) {
+						continue;
+					}
+					const auto&       zs = nodeZ[static_cast<std::size_t>(guide - guides.data())];
+					const std::size_t segments = zs.size() - 1;
+					const float       u = std::clamp(
+                        (zs.front() - verts[v].z) / (std::max)(1e-3f, zs[0] - zs[1]) - 0.5f,
+                        0.0f,
+                        static_cast<float>(segments - 1));
+					const auto  seg0 = (std::min)(static_cast<std::uint32_t>(u), static_cast<std::uint32_t>(segments - 1));
+					const float f = u - static_cast<float>(seg0);
+					addItem(static_cast<std::uint32_t>(guide->chain), seg0, loose * w * (1.0f - f));
+					if (seg0 + 1 < segments) {
+						addItem(static_cast<std::uint32_t>(guide->chain), seg0 + 1, loose * w * f);
+					}
+				}
+				std::ranges::sort(items.begin(), items.begin() + static_cast<std::ptrdiff_t>(itemCount), std::greater{}, [](const auto& a_i) { return a_i.second; });
+				itemCount = (std::min)(itemCount, bind.weight.size());
+				float sum = 0.0f;
+				for (std::size_t k = 0; k < itemCount; ++k) {
+					sum += items[k].second;
+				}
+				const float standOff = bind.skullStandOff;
+				bind = {};
+				bind.skullStandOff = standOff;
+				bind.pinWeight = std::clamp(1.0f - mobility, 0.0f, 1.0f);
+				bind.influenceCount = static_cast<std::uint8_t>(itemCount);
+				for (std::size_t k = 0; k < itemCount; ++k) {
+					bind.chainIdx[k] = static_cast<std::uint16_t>(items[k].first >> 8);
+					bind.segIdx[k] = static_cast<std::uint8_t>(items[k].first & 0xFFu);
+					bind.weight[k] = items[k].second / sum;
+				}
+				pieceMoves[a_seg.pieceOf[v]] = 1;
+				for (auto& [guide, w] : beside) {
+					guides[static_cast<std::size_t>(guide - guides.data())].tied += (w * loose > 0.05f) ? 1 : 0;
+				}
+			}
+
+			// Strips that end above the ears count as scalp cover for the other rigs. The ones that move now have to
+			// be smoothed like any strand.
+			for (auto& p : a_seg.pieces) {
+				if (pieceMoves[p.id] && p.kind == PieceKind::kScalpCap) {
+					p.kind = PieceKind::kRooted;
+				}
+			}
+
+			// Neighbors on the same side of the face swing together; the two sides stay independent.
+			for (int g = 0; g + 1 < kBangGuides; ++g) {
+				const auto& a = guides[static_cast<std::size_t>(g)];
+				const auto& b = guides[static_cast<std::size_t>(g) + 1];
+				if (g == kBangGuides / 2 - 1 || a.chain < 0 || b.chain < 0) {
+					continue;
+				}
+				const auto&       na = a_out.chains[static_cast<std::size_t>(a.chain)].restNodes;
+				const auto&       nb = a_out.chains[static_cast<std::size_t>(b.chain)].restNodes;
+				const std::size_t shared = (std::min)(na.size(), nb.size());
+				for (std::size_t j = 1; j < shared; ++j) {
+					const float d = Distance(na[j], nb[j]);
+					if (d >= 0.25f && d <= 8.0f) {
+						a_out.bundleLinks.push_back({
+							static_cast<std::uint16_t>(a.chain),
+							static_cast<std::uint16_t>(j),
+							static_cast<std::uint16_t>(b.chain),
+							static_cast<std::uint16_t>(j),
+							d });
+					}
+				}
+			}
+			return std::ranges::any_of(guides, [](const BangGuide& a_g) { return a_g.tied >= 4; });
+		}
+
+		// Guides run through the middle of the hair they carry. Resting back hair on the body needs the distance from
+		// the guide to the layer closest to it. The nine tenths mark leaves out single stray strands.
+		void MeasureBodyReach(const std::vector<Math::Vec3>& a_verts, AnalyzedHairAsset& a_out)
+		{
+			std::vector<std::vector<std::vector<float>>> ahead(a_out.chains.size());
+			for (std::size_t c = 0; c < a_out.chains.size(); ++c) {
+				ahead[c].resize(a_out.chains[c].restNodes.size());
+			}
+			for (const std::uint32_t v : a_out.activeVertexIndices) {
+				const auto& b = a_out.bindings[v];
+				if (b.pinWeight > 0.5f) {
+					continue;
+				}
+				for (std::uint8_t k = 0; k < b.influenceCount; ++k) {
+					const auto& nodes = a_out.chains[b.chainIdx[k]].restNodes;
+					const std::size_t s = b.segIdx[k];
+					if (b.weight[k] < 0.25f || s + 1 >= nodes.size()) {
+						continue;
+					}
+					const Math::Vec3 seg = nodes[s + 1] - nodes[s];
+					const float      t = std::clamp((a_verts[v] - nodes[s]).Dot(seg) / (std::max)(seg.LengthSq(), 1e-6f), 0.0f, 1.0f);
+					ahead[b.chainIdx[k]][t < 0.5f ? s : s + 1].push_back(a_verts[v].y - (nodes[s].y + seg.y * t));
+				}
+			}
+			for (std::size_t c = 0; c < a_out.chains.size(); ++c) {
+				auto& reach = a_out.chains[c].nodeBodyReach;
+				reach.assign(ahead[c].size(), 0.0f);
+				for (std::size_t j = 0; j < ahead[c].size(); ++j) {
+					auto& d = ahead[c][j];
+					if (!d.empty()) {
+						const auto mark = d.begin() + static_cast<std::ptrdiff_t>((d.size() - 1) * 9 / 10);
+						std::nth_element(d.begin(), mark, d.end());
+						reach[j] = (std::max)(*mark, 0.0f);
+					}
+				}
+			}
 		}
 	}
 
@@ -4454,6 +4981,7 @@ namespace DynamicHairPhysics::Analysis
 		mix(a_input.triIndices.size());
 		mix(static_cast<std::uint64_t>(a_input.hasHeadEllipsoid));
 		mix(static_cast<std::uint64_t>(a_cfg.enableShortHair));
+		mix(static_cast<std::uint64_t>(a_cfg.enableBangs));
 		mix(static_cast<std::uint64_t>(std::llround(a_cfg.minHangLength * 100.0f)));
 		mix(static_cast<std::uint64_t>(std::llround(a_cfg.shortHairThreshold * 100.0f)));
 
@@ -4516,16 +5044,13 @@ namespace DynamicHairPhysics::Analysis
 		asset->wispCount = seg.wispCount;
 
 		const std::size_t minMovingVerts = (std::max<std::size_t>)(20, a_input.headVerts.size() / 100);
-		if (maxGeoHang < a_cfg.minHangLength || movingCount < minMovingVerts) {
+		const bool        tooShort = maxGeoHang < a_cfg.minHangLength || movingCount < minMovingVerts;
+		const bool        shortCut = tooShort && a_cfg.enableShortHair && a_cfg.enableBangs && IsHaircut(a_input, maxGeoHang);
+		if (tooShort && !(shortCut && maxGeoHang >= kHaircutHang)) {
 			asset->regime = HairRegime::kRigidSkip;
 			asset->summaryReason = "too short for physics (below minHangLength)";
 			asset->bindings.resize(a_input.headVerts.size());
-			asset->analysisTimeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-			return asset;
-		}
-
-		const bool usedLong = TryPlanLongRegionRegime(seg, graph, a_input.headVerts, a_cfg, *asset);
-		if (!usedLong) {
+		} else if (tooShort || !TryPlanLongRegionRegime(seg, graph, a_input.headVerts, a_cfg, *asset)) {
 			if (!a_cfg.enableShortHair) {
 				asset->regime = HairRegime::kRigidSkip;
 				asset->summaryReason = "short/medium hair disabled by settings";
@@ -4544,6 +5069,19 @@ namespace DynamicHairPhysics::Analysis
 			PlanShortStrandRegime(seg, graph, a_input.headVerts, a_input.partStarts, a_cfg, *asset);
 		}
 
+		// Hair with no strand long enough for a guide can still have bangs worth moving.
+		const bool still = asset->regime == HairRegime::kRigidSkip;
+		if (a_cfg.enableBangs && (!still || shortCut)) {
+			if (RigBangs(seg, graph, a_input, *asset)) {
+				asset->regime = still ? HairRegime::kShortStrand : asset->regime;
+				asset->summaryReason = still ? "only the bangs move" : (asset->summaryReason + " + bangs");
+			} else if (still) {
+				asset->chains.clear();
+				asset->bundleLinks.clear();
+				asset->bindings.assign(a_input.headVerts.size(), {});
+			}
+		}
+
 		if (asset->regime != HairRegime::kRigidSkip && !asset->chains.empty()) {
 			FinalizeSeamSmoothingAndCoherence(
 				seg,
@@ -4554,6 +5092,7 @@ namespace DynamicHairPhysics::Analysis
 				asset->activeVertexIndices,
 				asset->tornEdgeCount,
 				asset->maxEdgeWeightJump);
+			MeasureBodyReach(a_input.headVerts, *asset);
 			asset->referenceHeadVerts = a_input.headVerts;
 			asset->meshEdges = ExtractUniqueMeshEdges(a_input.headVerts, a_input.triIndices);
 		}

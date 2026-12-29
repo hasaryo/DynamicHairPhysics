@@ -86,6 +86,7 @@ namespace DynamicHairPhysics::ColliderRig
 				out.head.valid = true;
 				out.head.center = a_headEllipsoid.center;
 				out.head.radii = a_headEllipsoid.radii;
+				out.face = a_headEllipsoid.face;
 			}
 
 			constexpr auto kHead = Idx(HairDiscovery::CollisionBoneId::kHead);
@@ -395,6 +396,7 @@ namespace DynamicHairPhysics::ColliderRig
 				out.head.valid = true;
 				out.head.center = a_headEllipsoid.center;
 				out.head.radii = a_headEllipsoid.radii;
+				out.face = a_headEllipsoid.face;
 			}
 			return out;
 		}
@@ -421,6 +423,7 @@ namespace DynamicHairPhysics::ColliderRig
 				out.head.valid = true;
 				out.head.center = a_headEllipsoid.center;
 				out.head.radii = a_headEllipsoid.radii;
+				out.face = a_headEllipsoid.face;
 			}
 			return out;
 		}

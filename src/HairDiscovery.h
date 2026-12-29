@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -72,6 +73,7 @@ namespace DynamicHairPhysics::HairDiscovery
 		Math::AABB  headAABB{};
 		Math::Vec3  center{ 0.0f, 1.5f, 5.5f };
 		Math::Vec3  radii{ 8.5f, 10.5f, 10.5f };
+		std::shared_ptr<const Physics::FaceSurface> face;  // null when the head mesh shows no face
 	};
 
 	enum class CollisionBoneId : std::size_t

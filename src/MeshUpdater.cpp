@@ -210,9 +210,10 @@ namespace DynamicHairPhysics::MeshUpdater
 		}
 
 		void EnsureSkullDistancesLocked(
-			DynamicHairBackup&                a_backup,
-			const Physics::EllipsoidCollider& a_headCollider)
+			DynamicHairBackup&          a_backup,
+			const Physics::ColliderSet& a_colliders)
 		{
+			const auto& a_headCollider = a_colliders.head;
 			if (!a_headCollider.valid) {
 				return;
 			}
@@ -221,6 +222,7 @@ namespace DynamicHairPhysics::MeshUpdater
 				(a_backup.cachedHeadCenter - a_headCollider.center).LengthSq() < 1e-4f &&
 				(a_backup.cachedHeadRadii - a_headCollider.radii).LengthSq() < 1e-4f &&
 				a_backup.restSkullSignedDist.size() == a_backup.vertexCount;
+			const bool sameFace = sameHead && a_backup.cachedFace == a_colliders.face;
 
 			if (!sameHead) {
 				a_backup.cachedHeadCenter = a_headCollider.center;
@@ -231,6 +233,16 @@ namespace DynamicHairPhysics::MeshUpdater
 					Physics::EvalEllipsoidSignedDist(a_backup.restHeadPositions[v], a_headCollider, a_backup.restSkullSignedDist[v], dummyN);
 				}
 				a_backup.hasSkullCache = true;
+			}
+			if (!sameFace) {
+				a_backup.cachedFace = a_colliders.face;
+				a_backup.restFaceFloor.clear();
+				if (a_colliders.face) {
+					a_backup.restFaceFloor.reserve(a_backup.vertexCount);
+					for (const auto& p : a_backup.restHeadPositions) {
+						a_backup.restFaceFloor.push_back(Physics::FaceFloor(p, *a_colliders.face, 0.15f));
+					}
+				}
 			}
 
 			if (a_backup.interopActive &&
@@ -1059,7 +1071,7 @@ namespace DynamicHairPhysics::MeshUpdater
 			}
 		}
 
-		EnsureSkullDistancesLocked(backup, a_colliders.head);
+		EnsureSkullDistancesLocked(backup, a_colliders);
 		if (a_enableCollisions && (!backup.hasBodyCache || backup.restBodySDCenti.size() != backup.vertexCount)) {
 			CalibrateBodyDistancesLocked(backup, a_colliders);
 		}
@@ -1349,6 +1361,9 @@ namespace DynamicHairPhysics::MeshUpdater
 			const float safeFloor = (std::min)(0.20f, a_restSkullSD[a_v] - 0.02f);
 			if (sd < safeFloor) {
 				a_headTarget += nrm * (safeFloor - sd);
+			}
+			if (a_colliders.face && !backup.interopActive && a_v < backup.restFaceFloor.size()) {
+				Physics::KeepOutOfFace(a_headTarget, *a_colliders.face, backup.restFaceFloor[a_v]);
 			}
 			return hitBody;
 		};
@@ -2360,6 +2375,8 @@ namespace DynamicHairPhysics::MeshUpdater
 						}
 						backup.hasSkullCache = false;
 						backup.restSkullSignedDist.clear();
+						backup.restFaceFloor.clear();
+						backup.cachedFace = nullptr;
 						backup.hasBodyCache = false;
 						backup.sideSmoothAsset = nullptr;
 						backup.rigidZoneAsset = nullptr;

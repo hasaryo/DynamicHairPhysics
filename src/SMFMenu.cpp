@@ -88,10 +88,10 @@ namespace DynamicHairPhysics::SMFMenu
 			HelpText("Simulates the hair of male NPCs (followers included). Turn off to save frame time on male NPCs.");
 
 			float maxDist = Settings::GetMaxNPCDistance();
-			if (ImGuiMCP::SliderFloat("Max NPC Distance", &maxDist, 256.0f, 8192.0f, "%.0f")) {
+			if (ImGuiMCP::SliderFloat("Max NPC Distance", &maxDist, 20.0f, 8192.0f, "%.0f", ImGuiMCP::ImGuiSliderFlags_Logarithmic)) {
 				Settings::SetMaxNPCDistance(maxDist);
 			}
-			HelpText("Maximum distance from the player (in Skyrim units) for NPC simulation.");
+			HelpText("Maximum distance from the player (in Skyrim units, about 70 = 1 meter) for NPC simulation. Lower it to save frame time.");
 
 			int maxActors = Settings::GetMaxSimulatedActors();
 			if (ImGuiMCP::SliderInt("Max Simulated Actors", &maxActors, 1, 64)) {
@@ -187,6 +187,16 @@ namespace DynamicHairPhysics::SMFMenu
 				physicsChanged = true;
 			}
 
+			float bangMotion = Settings::GetBangMotion();
+			if (ImGuiMCP::SliderFloat("Bang Motion", &bangMotion, 0.0f, 2.0f, "%.2f")) {
+				const bool wasOn = Settings::GetBangMotion() > 0.0f;
+				Settings::SetBangMotion(bangMotion);
+				physicsChanged = true;
+				if (wasOn != (Settings::GetBangMotion() > 0.0f)) {
+					SimulationManager::RequestFullRefresh(true);  // the bangs gain or lose their own guides
+				}
+			}
+
 			float idleMotion = Settings::GetIdleMotion();
 			if (ImGuiMCP::SliderFloat("Idle Sway", &idleMotion, 0.0f, 2.0f, "%.2f")) {
 				Settings::SetIdleMotion(idleMotion);
@@ -198,6 +208,13 @@ namespace DynamicHairPhysics::SMFMenu
 				Settings::SetBundleStiffness(bundleStiff);
 				physicsChanged = true;
 			}
+
+			float backDistance = Settings::GetBackHairDistance();
+			if (ImGuiMCP::SliderFloat("Back Hair Distance", &backDistance, 0.0f, 1.0f, "%.2f")) {
+				Settings::SetBackHairDistance(backDistance);
+				physicsChanged = true;
+			}
+			HelpText("Lower it if long hair floats behind the back: 1 = as modeled, 0 = rests on the back.");
 
 			float colMargin = Settings::GetCollisionMargin();
 			if (ImGuiMCP::SliderFloat("Collision Margin", &colMargin, 0.0f, 2.0f, "%.2f")) {

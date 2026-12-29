@@ -34,6 +34,7 @@ namespace DynamicHairPhysics::Analysis
 		float         minHangLength{ 5.5f };
 		float         shortHairThreshold{ 30.0f };
 		bool          enableShortHair{ true };
+		bool          enableBangs{ true };
 		float         nodeSpacing{ 6.5f };
 		std::uint32_t minChainNodes{ 3 };
 		std::uint32_t maxChainNodes{ 8 };
@@ -60,6 +61,7 @@ namespace DynamicHairPhysics::Analysis
 		bool                    isRope{ false };
 		bool                    isShortShapeHold{ false };
 		bool                    isCurled{ false };
+		bool                    isBangs{ false };  // hangs from the front hairline over the face
 		std::int32_t            parentChain{ -1 };
 		std::uint16_t           parentNodeIndex{ 0 };
 		std::int32_t            bundleId{ -1 };
@@ -70,6 +72,10 @@ namespace DynamicHairPhysics::Analysis
 		std::vector<float>      segmentLengths;
 		std::vector<float>      nodeStiffness;
 		std::vector<float>      nodeRadius;
+		// How far each node of short hair may leave the scalp hold (0 = fully held); empty when no node may.
+		std::vector<float>      nodeScalpRelease;
+		// How much closer to the body than the guide the hair around each node reaches (back hair: toward +y).
+		std::vector<float>      nodeBodyReach;
 	};
 
 	struct BundleLink

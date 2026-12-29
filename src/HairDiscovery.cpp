@@ -315,12 +315,14 @@ namespace DynamicHairPhysics::HairDiscovery
 			auto&         dynData = headShape->GetDynamicTrishapeRuntimeData();
 			Math::AABB    craniumAABB;
 			std::uint32_t craniumVerts = 0;
+			std::vector<Math::Vec3> headVerts;
 
 			{
 				RE::BSSpinLockGuard locker(dynData.lock);
 				if (dynData.dynamicData && vertCount > 0 &&
 				    dynData.dataSize >= static_cast<std::uint32_t>(vertCount) * 16u) {
 					const auto* floats = static_cast<const float*>(dynData.dynamicData);
+					headVerts.reserve(vertCount);
 					for (std::uint16_t i = 0; i < vertCount; ++i) {
 						const float x = floats[i * 4 + 0];
 						const float y = floats[i * 4 + 1];
@@ -329,6 +331,7 @@ namespace DynamicHairPhysics::HairDiscovery
 							continue;
 						}
 						const Math::Vec3 pHead = Math::FromNi(skinToHead * RE::NiPoint3(x, y, z));
+						headVerts.push_back(pHead);
 						result.headAABB.Expand(pHead);
 						if (pHead.z > -1.0f) {
 							craniumAABB.Expand(pHead);
@@ -343,6 +346,7 @@ namespace DynamicHairPhysics::HairDiscovery
 				const Math::Vec3 r = craniumAABB.Size() * 0.5f;
 				result.center = { c.x, c.y - r.y * 0.08f, c.z };
 				result.radii = { r.x, r.y * 0.92f, r.z };
+				result.face = Physics::BuildFaceSurface(headVerts);
 			}
 			result.sourceName = SafeStr(headShape->name.c_str());
 			result.valid = result.headAABB.IsValid();

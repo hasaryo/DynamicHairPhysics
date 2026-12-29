@@ -38,8 +38,9 @@ NIF/XML files and no HDT-SMP dependency.
 ## Features
 - Runtime discovery of static hair on FaceGen heads, hair parts and wigs
   (hairs that already use HDT-SMP are skipped).
-- Automatic strand analysis: short styles stay static, short/medium hair gets
-  gentle shape-preserving motion, long hair and ponytails get full swing.
+- Automatic strand analysis: bangs swing in front of the face, short/medium hair
+  gets gentle shape-preserving motion, long hair and ponytails get full swing.
+  Buzzcuts stay static.
 - Built-in 120 Hz XPBD solver with gravity, inertia, damping and stiffness.
 - Head and body collisions (head, neck, spine, clavicles, arms).
 - Optional NPC & follower support with distance culling and an actor cap.

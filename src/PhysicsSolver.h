@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace DynamicHairPhysics::Physics
@@ -16,6 +17,51 @@ namespace DynamicHairPhysics::Physics
 		Math::Vec3 center{};
 		Math::Vec3 radii{ 6.5f, 7.5f, 6.2f };
 	};
+
+	// The front of the actor's own head mesh (head space): how far forward the skin reaches at each (x, z). The head
+	// ellipsoid fits the skull, but brows, nose, cheeks and mouth reach up to 3 units past it, where bangs hang.
+	struct FaceSurface
+	{
+		static constexpr std::size_t kCols = 41;  // x -8 .. 8
+		static constexpr std::size_t kRows = 51;  // z -8 .. 12
+		static constexpr float       kStep = 0.4f;
+		static constexpr float       kXMin = -8.0f;
+		static constexpr float       kZMin = -8.0f;
+		static constexpr float       kNoSkin = -1000.0f;
+
+		std::array<float, kCols * kRows>      skinY{};
+		std::array<Math::Vec3, kCols * kRows> normal{};
+		// 1 where the skin faces forward, fading to 0 where it turns to the side of the head: hair there hangs
+		// beside the face, not in front of it.
+		std::array<float, kCols * kRows>      facing{};
+	};
+
+	// Null when the vertices do not describe a face.
+	[[nodiscard]] std::shared_ptr<const FaceSurface> BuildFaceSurface(const std::vector<Math::Vec3>& a_headVerts);
+
+	struct FaceContact
+	{
+		float      ahead{ 0.0f };  // along y: how far in front of the skin, negative inside the face
+		float      gap{ 0.0f };    // the same as a distance to the skin
+		float      facing{ 0.0f };
+		Math::Vec3 normal{ 0.0f, 1.0f, 0.0f };
+	};
+
+	// False beside, above or below the face.
+	[[nodiscard]] bool EvalFace(const Math::Vec3& a_p, const FaceSurface& a_face, FaceContact& a_out) noexcept;
+
+	inline constexpr float kNoFaceFloor = -1000.0f;
+
+	// The gap a point that rests at a_rest has to keep: a_margin, or what it has at rest if that is less.
+	// kNoFaceFloor for hair that does not hang in front of the face.
+	[[nodiscard]] float FaceFloor(const Math::Vec3& a_rest, const FaceSurface& a_face, float a_margin) noexcept;
+
+	// Moves the point until it keeps the gap; true when it moved.
+	bool KeepOutOfFace(
+		Math::Vec3&        a_ioPoint,
+		const FaceSurface& a_face,
+		float              a_floor,
+		Math::Vec3*        a_outPushNormal = nullptr) noexcept;
 
 	struct CapsuleCollider
 	{
@@ -100,6 +146,7 @@ namespace DynamicHairPhysics::Physics
 		static constexpr std::size_t kTotalPrimitives = 1 + kMaxCapsules;
 
 		EllipsoidCollider                         head{};
+		std::shared_ptr<const FaceSurface>        face;  // null when the head mesh is unknown
 		std::array<CapsuleCollider, kMaxCapsules> capsules{};
 		TorsoSurfaceGrid                          torsoSurface{};
 
@@ -245,11 +292,16 @@ namespace DynamicHairPhysics::Physics
 		// How freely short/medium (shape-hold) hair moves: 0 = old shape-hold tuning (barely moves),
 		// 1 = three quarters of the way to long-hair motion (default), 2 = moves like long hair.
 		float         shortHairMotion{ 1.0f };
+		// The same scale for bangs, which hang from the front hairline over the face.
+		float         bangMotion{ 1.0f };
 		// Idle sway: a slow gusting breeze that keeps resting hair moving (0 = off and hair can sleep, 2 = strong).
 		// Off here so solver tests keep exact rest behaviour; the plugin passes fIdleMotion (default 1.0).
 		float         idleMotion{ 0.0f };
 		float         bundleStiffness{ 0.50f };
 		float         collisionMargin{ 0.40f };
+		// How far back hair hangs from the back: 1 = where it was modeled relative to the head, 0 = settled on the
+		// live back. Collision clearance applies on top either way.
+		float         backHairDistance{ 1.0f };
 		std::uint32_t maxSubsteps{ 4 };
 		std::uint32_t solverIterations{ 4 };
 		float         sleepThreshold{ 0.35f };
@@ -373,6 +425,7 @@ namespace DynamicHairPhysics::Physics
 			bool                    isCurled{ false };
 			bool                    isFrontChain{ false };
 			bool                    isBackChain{ false };
+			bool                    isBangs{ false };
 			std::int32_t            parentChain{ -1 };
 			std::uint16_t           parentNodeIndex{ 0 };
 			std::vector<Math::Vec3> origRestNodes;
@@ -388,7 +441,13 @@ namespace DynamicHairPhysics::Physics
 			std::vector<float>      arcFromRoot;
 			std::vector<float>      nodeStiffness;
 			std::vector<float>      nodeRadius;
+			std::vector<float>      nodeScalpRelease;
 			std::vector<float>      nodeScalpPin;
+			std::vector<float>      nodeBodyReach;
+			std::vector<Math::Vec3> backSettle;      // this frame's move of the rest shape toward the back; empty = none
+			std::vector<Math::Vec3> settledSegDirs;  // segment directions of the moved rest shape
+			std::vector<float>      settledSkip2;    // its distances between every other node
+			std::vector<float>      nodeFaceFloor;
 			std::vector<float>      nodeHeadgearPin;
 			std::vector<std::int8_t> nodeRestSide;
 			std::vector<float>      nodeRestTorsoFwd;
@@ -402,6 +461,14 @@ namespace DynamicHairPhysics::Physics
 		void RebuildChainRestGeometry(SimChain& a_sc);
 		void ApplyBodyRestDrape(const ColliderSet& a_restColliders, float a_collisionMargin);
 		void CalibrateRestDistances(const ColliderSet& a_restColliders);
+		// Moves the rest shape of back hair toward the live back by a_amount (0..1) of the room there is.
+		template <class PitchedRest, class NodePin>
+		void SettleBackHair(
+			const ColliderSet& a_colliders,
+			float              a_collisionMargin,
+			float              a_amount,
+			const PitchedRest& a_pitchedRest,
+			const NodePin&     a_nodePin);
 
 		bool                                                        _initialized{ false };
 		float                                                       _lastCollisionMargin{ 0.40f };

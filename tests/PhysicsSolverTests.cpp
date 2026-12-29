@@ -1,6 +1,7 @@
 #include "HairAnalyzer.h"
 #include "PhysicsSolver.h"
 #include "RestFrame.h"
+#include "ShortFringeHair.h"
 
 #include <algorithm>
 #include <chrono>
@@ -726,6 +727,142 @@ namespace
 		Require(!BuildHeadgearOverrideFromPose({}, false, true, shell, -13.0f).active, "Without a fitted mesh there is no fit");
 	}
 
+	// The front of a head with a nose, in front of the skull ellipsoid.
+	float FaceY(float a_x, float a_z) noexcept
+	{
+		const float nose = 1.6f * std::exp(-(a_x * a_x + (a_z - 1.0f) * (a_z - 1.0f)) / 1.2f);
+		return 9.4f - 0.10f * a_x * a_x - 0.03f * (a_z - 4.0f) * (a_z - 4.0f) + nose;
+	}
+
+	std::vector<Vec3> MakeHeadVerts()
+	{
+		std::vector<Vec3> verts;
+		for (float z = -5.0f; z <= 10.0f; z += 0.5f) {
+			for (float x = -6.0f; x <= 6.0f; x += 0.5f) {
+				verts.push_back({ x, FaceY(x, z), z });
+				verts.push_back({ x, -FaceY(x, z) + 5.0f, z });  // back of the head
+			}
+		}
+		return verts;
+	}
+
+	void Test_Physics_FaceKeepsHairInFrontOfTheSkin()
+	{
+		Require(BuildFaceSurface({}) == nullptr, "No vertices, no face");
+		const auto face = BuildFaceSurface(MakeHeadVerts());
+		Require(face != nullptr, "A head must give a face surface");
+
+		for (float z = -3.0f; z <= 8.0f; z += 0.7f) {
+			for (float x = -3.0f; x <= 3.0f; x += 0.7f) {
+				FaceContact contact;
+				Require(EvalFace({ x, FaceY(x, z), z }, *face, contact), "The face must be known everywhere in front");
+				Require(std::abs(contact.gap) < 0.35f, "The surface must follow the skin");
+
+				Vec3 p{ x, FaceY(x, z) - 1.0f, z };
+				Require(KeepOutOfFace(p, *face, 0.15f), "Hair inside the face must be pushed out");
+				Require(EvalFace(p, *face, contact) && contact.gap > (contact.facing > 0.99f ? 0.0f : -0.3f), "Pushed hair must end up in front of the skin");
+				Vec3 front{ x, FaceY(x, z) + 1.0f, z };
+				Require(!KeepOutOfFace(front, *face, 0.15f), "Hair in front of the skin must be left alone");
+			}
+		}
+
+		// Rest poses are never moved, wherever the hair lies.
+		for (float y = -9.0f; y <= 12.0f; y += 0.5f) {
+			for (float x = -7.0f; x <= 7.0f; x += 0.5f) {
+				for (float z = -7.0f; z <= 11.0f; z += 1.0f) {
+					const Vec3 rest{ x, y, z };
+					Vec3       p = rest;
+					KeepOutOfFace(p, *face, FaceFloor(rest, *face, 0.15f));
+					Require((p - rest).Length() < 1e-3f, "Hair at rest must stay where it was modeled");
+				}
+			}
+		}
+		Require(FaceFloor({ 3.0f, -8.0f, 4.0f }, *face, 0.15f) == kNoFaceFloor, "Hair behind the head has nothing to do with the face");
+	}
+
+	void Test_Physics_BangsSwingWithinTheirLimitAndStayOffTheFace()
+	{
+		const auto  asset = AnalyzeHair(ShortFringeHair::Build(nullptr, 1.0f));
+		ColliderSet col = MakeDefaultColliders();
+		col.face = BuildFaceSurface(MakeHeadVerts());
+
+		const auto swing = [&](float a_motion) {
+			HairPhysicsInstance sim;
+			Transform           headWorld{};
+			sim.Initialize(*asset, col, headWorld);
+			SolverConfig cfg;
+			cfg.bangMotion = a_motion;
+			float farthest = 0.0f;
+			float speed = 0.0f;
+			for (int f = 1; f <= 240; ++f) {
+				// Sprint, stop dead, look around.
+				speed += ((f < 60 ? 370.0f : 0.0f) - speed) * 0.15f;
+				headWorld.pos.y += speed / 60.0f;
+				headWorld.rot = RotZ(f > 120 ? 1.1f * std::sin(static_cast<float>(f - 120) * 0.12f) : 0.0f);
+				sim.Step(1.0f / 60.0f, headWorld, col, cfg);
+				for (std::size_t c = 0; c < asset->chains.size(); ++c) {
+					if (!asset->chains[c].isBangs) {
+						continue;
+					}
+					const auto& rest = asset->chains[c].restNodes;
+					const auto& nodes = sim.GetChainCurrentNodes(c);
+					Require((nodes[0] - rest[0]).Length() < 1e-3f, "Bangs must stay attached at the hairline");
+					for (std::size_t j = 1; j < nodes.size(); ++j) {
+						farthest = (std::max)(farthest, (nodes[j] - rest[j]).Length());
+						FaceContact contact;
+						Require(!EvalFace(nodes[j], *col.face, contact) || contact.facing < 0.9f || contact.gap > -0.05f, "Bangs must not swing into the face");
+					}
+				}
+			}
+			for (int f = 0; f < 240; ++f) {
+				sim.Step(1.0f / 60.0f, headWorld, col, cfg);
+			}
+			for (std::size_t c = 0; c < asset->chains.size(); ++c) {
+				if (asset->chains[c].isBangs) {
+					Require((sim.GetChainCurrentNodes(c).back() - asset->chains[c].restNodes.back()).Length() < 0.6f, "Bangs must come back to their style");
+				}
+			}
+			return farthest;
+		};
+		const float held = swing(0.3f);
+		const float natural = swing(1.0f);
+		const float loose = swing(2.0f);
+		Require(natural > 0.8f, "Bangs must visibly move");
+		Require(natural < 5.0f, "A sudden stop must not throw bangs straight out");
+		Require(held < 0.6f * natural && loose > 1.3f * natural, "fBangMotion must scale the swing");
+	}
+
+	void Test_Physics_BangsAreHeldUnderHeadgear()
+	{
+		const auto input = ShortFringeHair::Build();
+		const auto asset = AnalyzeHair(input);
+		const EllipsoidCollider  shell{ true, { 0.0f, 2.2f, 6.0f }, { 7.4f, 8.8f, 7.6f } };
+		const std::vector<float> noPins(input.headVerts.size(), 0.0f);
+		const auto               ov = BuildHeadgearOverrideFromPose({ { asset.get(), input.headVerts, input.headVerts, noPins } }, false, true, shell, -13.0f);
+
+		const ColliderSet   col = MakeDefaultColliders();
+		HairPhysicsInstance sim;
+		Transform           headWorld{};
+		sim.Initialize(*asset, col, headWorld);
+		sim.SetHeadgearOverride(ov, col);
+		for (int f = 1; f <= 90; ++f) {
+			headWorld.rot = RotZ(1.1f * std::sin(static_cast<float>(f) * 0.12f));
+			sim.Step(1.0f / 60.0f, headWorld, col, SolverConfig{});
+		}
+		std::size_t bangs = 0;
+		for (std::size_t c = 0; c < asset->chains.size(); ++c) {
+			if (!asset->chains[c].isBangs) {
+				continue;
+			}
+			++bangs;
+			const auto& nodes = sim.GetChainCurrentNodes(c);
+			for (std::size_t j = 0; j < nodes.size(); ++j) {
+				Require((nodes[j] - ov.chainFittedRestNodes[c][j]).Length() < 1e-3f, "Bangs must hold the fitted shape under headgear");
+			}
+		}
+		Require(bangs > 0, "The test hair must have bangs");
+	}
+
 	void Test_Physics_SteadyForwardRunningFrontAndBackHair()
 	{
 		AnalyzedHairAsset asset;
@@ -1277,6 +1414,92 @@ namespace
 		col.capsules[16] = { true, lArm - up * 0.8f, lArm + up * 0.8f, a_pauldronR, true };
 		col.capsules[17] = { true, rArm - up * 0.8f, rArm + up * 0.8f, a_pauldronR, true };
 		return col;
+	}
+
+	void Test_Physics_BackHairDistanceSettlesHairOnTheLiveBack()
+	{
+		AnalyzedHairAsset asset;
+		asset.cacheKey = 114;
+		asset.regime = HairRegime::kLongRegion;
+		const auto addChain = [&](const std::vector<Vec3>& a_nodes) {
+			GuideChain c;
+			c.id = static_cast<std::uint16_t>(asset.chains.size());
+			c.restNodes = a_nodes;
+			for (std::size_t i = 0; i + 1 < a_nodes.size(); ++i) {
+				c.segmentLengths.push_back((a_nodes[i + 1] - a_nodes[i]).Length());
+			}
+			c.nodeStiffness.assign(a_nodes.size(), 0.75f);
+			c.nodeRadius.assign(a_nodes.size(), 1.0f);
+			c.nodeBodyReach.assign(a_nodes.size(), 0.5f);
+			asset.chains.push_back(c);
+		};
+		addChain({ { 0.0f, -7.0f, 2.0f }, { 0.0f, -10.0f, -5.0f }, { 0.0f, -12.0f, -12.0f }, { 0.0f, -13.0f, -20.0f }, { 0.0f, -13.5f, -27.0f } });
+		addChain({ { -4.0f, 6.5f, 4.0f }, { -4.2f, 9.0f, -4.0f }, { -4.4f, 13.0f, -12.0f }, { -4.4f, 14.0f, -20.0f } });
+
+		// Modeled around an upright back; in the game the back sits further forward under the head.
+		const ColliderSet modeled = MakeBodySurfaceColliders(9.0f, 8.0f, 11.0f, 3.0f);
+		const ColliderSet live = MakeBodySurfaceColliders(9.0f, 8.0f, 11.0f, 3.0f, 6.0f);
+
+		struct Result
+		{
+			float             gap{ 0.0f };      // smallest distance of the lower back nodes to the body
+			float             farthest{ 0.0f }; // largest
+			std::vector<Vec3> back;
+			std::vector<Vec3> front;
+		};
+		const auto settle = [&](float a_distance, float a_margin = 0.40f, float a_pin = 0.0f) {
+			HairPhysicsInstance sim;
+			const Transform     headWorld{};
+			sim.Initialize(asset, modeled, headWorld, a_margin);
+			if (a_pin > 0.0f) {
+				HeadgearOverride ov;
+				ov.active = true;
+				for (const auto& c : asset.chains) {
+					ov.chainNodePins.emplace_back(c.restNodes.size(), a_pin);
+					ov.chainFittedRestNodes.push_back(c.restNodes);
+				}
+				sim.SetHeadgearOverride(ov, live);
+			}
+			SolverConfig cfg;
+			cfg.collisionMargin = a_margin;
+			cfg.backHairDistance = a_distance;
+			for (int f = 0; f < 360; ++f) {
+				sim.Step(1.0f / 60.0f, headWorld, live, cfg);
+			}
+			Result r{ 100.0f, 0.0f, sim.GetChainCurrentNodes(0), sim.GetChainCurrentNodes(1) };
+			for (std::size_t j = 2; j < r.back.size(); ++j) {
+				float dist = 0.0f;
+				Vec3  nrm{};
+				Require(EvalTorsoSurfaceSignedDist(r.back[j], live, dist, nrm), "Back nodes must be beside the torso");
+				r.gap = (std::min)(r.gap, dist);
+				r.farthest = (std::max)(r.farthest, dist);
+			}
+			return r;
+		};
+
+		const Result asModeled = settle(1.0f);
+		const Result half = settle(0.5f);
+		const Result resting = settle(0.0f);
+		for (std::size_t j = 0; j < asModeled.back.size(); ++j) {
+			Require((asModeled.back[j] - asset.chains[0].restNodes[j]).Length() < 0.3f, "At 1 back hair must keep the shape it was modeled with");
+		}
+		Require(asModeled.farthest > 5.0f, "The test needs a gap to close");
+		Require(half.farthest < asModeled.farthest - 1.0f && resting.farthest < half.farthest - 1.0f, "Lower values must bring back hair closer");
+		Require(resting.farthest < 3.0f, "At 0 back hair must rest on the back");
+		Require(resting.gap > 0.40f, "Resting hair must still clear the body");
+		Require((settle(1.0f, 0.0f).back.back() - asModeled.back.back()).Length() < 0.1f, "The gap must not come from the collision margin");
+
+		for (std::size_t j = 0; j < resting.front.size(); ++j) {
+			Require((resting.front[j] - asModeled.front[j]).Length() < 0.05f, "Hair in front must not change");
+		}
+		for (std::size_t s = 0; s + 1 < resting.back.size(); ++s) {
+			const float len = (resting.back[s + 1] - resting.back[s]).Length();
+			Require(std::abs(len - asset.chains[0].segmentLengths[s]) < 0.05f * len, "Settling must not stretch the hair");
+		}
+		const Result fitted = settle(0.0f, 0.40f, 1.0f);
+		for (std::size_t j = 0; j < fitted.back.size(); ++j) {
+			Require((fitted.back[j] - asset.chains[0].restNodes[j]).Length() < 1e-3f, "Hair held by headgear must not settle");
+		}
 	}
 
 	void Test_Physics_TorsoSurfaceGridAndArmorDrapeNoClipping()
@@ -2934,6 +3157,10 @@ int RunPhysicsSolverTests()
 		{ "Physics_JumpVerticalImpulseAndSkullClamp", Test_Physics_JumpVerticalImpulseAndSkullClamp },
 		{ "Physics_HeadgearInteropPinningAndClear", Test_Physics_HeadgearInteropPinningAndClear },
 		{ "Physics_HeadgearFitOfSeveralMeshesHoldsEveryGuide", Test_Physics_HeadgearFitOfSeveralMeshesHoldsEveryGuide },
+		{ "Physics_FaceKeepsHairInFrontOfTheSkin", Test_Physics_FaceKeepsHairInFrontOfTheSkin },
+		{ "Physics_BangsSwingWithinTheirLimitAndStayOffTheFace", Test_Physics_BangsSwingWithinTheirLimitAndStayOffTheFace },
+		{ "Physics_BangsAreHeldUnderHeadgear", Test_Physics_BangsAreHeldUnderHeadgear },
+		{ "Physics_BackHairDistanceSettlesHairOnTheLiveBack", Test_Physics_BackHairDistanceSettlesHairOnTheLiveBack },
 		{ "Physics_SteadyForwardRunningFrontAndBackHair", Test_Physics_SteadyForwardRunningFrontAndBackHair },
 		{ "Physics_FrontalChestDrapedRestAndChestCollision", Test_Physics_FrontalChestDrapedRestAndChestCollision },
 		{ "Physics_BackHairNeverCrossesToFrontUnderDecelAndTorsoTwist", Test_Physics_BackHairNeverCrossesToFrontUnderDecelAndTorsoTwist },

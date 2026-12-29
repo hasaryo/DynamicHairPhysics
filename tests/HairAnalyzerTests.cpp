@@ -1,4 +1,5 @@
 #include "HairAnalyzer.h"
+#include "ShortFringeHair.h"
 
 #include <algorithm>
 #include <cmath>
@@ -674,6 +675,100 @@ namespace
 			"Hanging hair below the crown (z <= -2) must remain free to simulate");
 	}
 
+	std::size_t BangGuideCount(const AnalyzedHairAsset& a_asset)
+	{
+		return static_cast<std::size_t>(std::ranges::count_if(a_asset.chains, [](const GuideChain& a_c) { return a_c.isBangs; }));
+	}
+
+	void Test_Bangs_ShortFringeSwingsFromTheHairline()
+	{
+		std::size_t fringe = 0;
+		const auto  input = ShortFringeHair::Build(&fringe);
+		const auto  asset = AnalyzeHair(input);
+		Require(asset->regime == HairRegime::kShortStrand, "A short haircut with a fringe must get physics");
+		Require(BangGuideCount(*asset) >= 2, "The fringe must get guides of its own");
+		Require(asset->tornEdgeCount == 0, "The fringe must not tear");
+		for (std::size_t v = 0; v < input.headVerts.size(); ++v) {
+			const float z = input.headVerts[v].z;
+			const float pin = asset->bindings[v].pinWeight;
+			if (v < fringe) {
+				Require(z < 3.0f || pin >= 0.9f, "Hair that covers the scalp must stay on it");
+			} else if (z >= 9.0f) {
+				Require(pin >= 0.95f, "A fringe must stay fixed above the hairline");
+			} else if (z <= 4.2f) {
+				Require(pin <= 0.35f, "The end of a fringe must be loose");
+			}
+		}
+	}
+
+	void Test_Bangs_TurnedOffKeepsShortHairStill()
+	{
+		AnalyzerConfig cfg;
+		cfg.enableBangs = false;
+		const auto input = ShortFringeHair::Build();
+		Require(AnalyzeHair(input, cfg)->regime == HairRegime::kRigidSkip, "Without bang physics a very short haircut stays still");
+		Require(ComputeMeshKey(input, cfg) != ComputeMeshKey(input, AnalyzerConfig{}), "Turning bangs on or off must rebuild the guides");
+	}
+
+	void Test_Bangs_SweptBackHairAndLongLocksKeepTheirStrands()
+	{
+		// Combed from the forehead over the ears to the nape.
+		auto input = ShortFringeHair::Empty("SweptBack");
+		ShortFringeHair::AddScalpCover(input, 2.0f);
+		for (const float side : { -1.0f, 1.0f }) {
+			for (const float top : { 0.0f, 1.0f, 2.0f }) {
+				ShortFringeHair::AddStrip(input,
+					{ { side * 2.0f, 9.2f, 9.0f + top }, { side * 6.0f, 6.0f, 6.0f + top }, { side * 7.6f, 0.0f, 2.0f + top }, { side * 5.0f, -6.0f, -3.0f + top }, { side * 3.0f, -8.0f, -9.0f + top } },
+					{ 0.0f, 0.0f, 1.0f },
+					1.1f);
+			}
+		}
+		Require(BangGuideCount(*AnalyzeHair(input)) == 0, "Hair combed back from the forehead is not bangs");
+
+		SyntheticHair locks;
+		locks.Ribbon(SyntheticHair::Line({ -4.0f, 8.5f, 8.0f }, { -5.0f, 8.0f, -30.0f }), 2.5f, { 1.0f, 0.0f, 0.0f }, 4, 0.5f);
+		locks.Ribbon(SyntheticHair::Line({ 4.0f, 8.5f, 8.0f }, { 5.0f, 8.0f, -30.0f }), 2.5f, { 1.0f, 0.0f, 0.0f }, 4, 0.5f);
+		Require(BangGuideCount(*AnalyzeHair(locks.Build("FrontLocks", true))) == 0, "Long front locks swing with the long hair");
+	}
+
+	void Test_Bangs_OrnamentsStayStill()
+	{
+		auto goggles = ShortFringeHair::Empty("Goggles");
+		for (const float z : { 6.0f, 7.0f, 8.0f }) {
+			ShortFringeHair::AddStrip(goggles, { { -6.0f, 6.5f, z }, { 0.0f, 10.5f, z }, { 6.0f, 6.5f, z } }, { 0.0f, 0.0f, 1.0f }, 1.2f);
+		}
+		Require(AnalyzeHair(goggles)->regime == HairRegime::kRigidSkip, "Goggles must stay still");
+
+		auto flower = ShortFringeHair::Empty("FlowerOnTheTemple");
+		ShortFringeHair::AddStrip(flower, { { 5.5f, 6.5f, 8.0f }, { 6.5f, 7.0f, 5.0f }, { 6.0f, 7.0f, 3.0f } }, { 0.0f, 1.0f, 0.0f }, 2.0f);
+		Require(AnalyzeHair(flower)->regime == HairRegime::kRigidSkip, "An ornament that covers no scalp must stay still");
+	}
+
+	void Test_ShortLayers_OnlyLooseEndsLeaveTheScalp()
+	{
+		// Layers over the back of an ear-length cut. They end above the ears, where everything used to be fixed.
+		auto input = ShortFringeHair::Empty("ShortLayers");
+		ShortFringeHair::AddScalpCover(input, -1.0f);
+		const std::size_t cover = input.headVerts.size();
+		for (const float x : { -4.0f, -2.0f, 0.0f, 2.0f, 4.0f }) {
+			ShortFringeHair::AddStrip(input, { { 0.6f * x, -3.0f, 11.0f }, { x, -7.0f, 8.5f }, { 1.2f * x, -11.0f, 3.0f } }, { 1.0f, 0.0f, 0.0f }, 1.1f);
+		}
+		const auto asset = AnalyzeHair(input);
+		Require(asset->regime == HairRegime::kShortStrand, "An ear-length cut must get the short hair rig");
+		float loosest = 1.0f;
+		for (std::size_t v = 0; v < input.headVerts.size(); ++v) {
+			const auto& p = input.headVerts[v];
+			const float pin = asset->bindings[v].pinWeight;
+			if (v >= cover) {
+				loosest = (std::min)(loosest, pin);
+				Require(p.z < 7.0f || pin >= 0.95f, "The root of a layer must stay on the scalp");
+			} else if (p.y < 0.0f && p.z >= 3.0f) {
+				Require(pin >= 0.95f, "Hair that covers the scalp must stay on it under loose layers");
+			}
+		}
+		Require(loosest < 0.93f, "The loose ends of short layers must be able to move");
+	}
+
 	void Test_LongRegion_RootNodeStaysOnBackRimAndJointCenteredBlend()
 	{
 		// Long back sheet curving over a full skull crown dome (z=+11.5, y=+1.0 at crown apex)
@@ -958,6 +1053,11 @@ int main()
 		{ "CompanionHairline_InheritsMainHairBindings", Test_CompanionHairline_InheritsMainHairBindings },
 		{ "Companion1To1ExactIndexMatchOnOverlappingCurls", Test_Analyzer_Companion1To1ExactIndexMatchOnOverlappingCurls },
 		{ "ShortStrandCrownCovering_StaysPinnedOnSkullWithNoBaldParting", Test_ShortStrandCrownCovering_StaysPinnedOnSkullWithNoBaldParting },
+		{ "Bangs_ShortFringeSwingsFromTheHairline", Test_Bangs_ShortFringeSwingsFromTheHairline },
+		{ "Bangs_TurnedOffKeepsShortHairStill", Test_Bangs_TurnedOffKeepsShortHairStill },
+		{ "Bangs_SweptBackHairAndLongLocksKeepTheirStrands", Test_Bangs_SweptBackHairAndLongLocksKeepTheirStrands },
+		{ "Bangs_OrnamentsStayStill", Test_Bangs_OrnamentsStayStill },
+		{ "ShortLayers_OnlyLooseEndsLeaveTheScalp", Test_ShortLayers_OnlyLooseEndsLeaveTheScalp },
 		{ "LongRegion_RootNodeStaysOnBackRimAndJointCenteredBlend", Test_LongRegion_RootNodeStaysOnBackRimAndJointCenteredBlend },
 		{ "ShortStrandLayeredCards_MergeIntoOuterCoverAndCoherentPins", Test_ShortStrandLayeredCards_MergeIntoOuterCoverAndCoherentPins },
 		{ "KyneWideLooseLongHair_SplitsIntoSeveralBundledChains", Test_KyneWideLooseLongHair_SplitsIntoSeveralBundledChains },

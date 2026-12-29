@@ -45,6 +45,8 @@ namespace DynamicHairPhysics::MeshUpdater
 		Math::Vec3         cachedHeadCenter{};
 		Math::Vec3         cachedHeadRadii{};
 		std::vector<float> restSkullSignedDist;
+		std::vector<float> restFaceFloor;  // how close to the face each vertex may come (Physics::FaceFloor)
+		std::shared_ptr<const Physics::FaceSurface> cachedFace;
 
 		// Per-vertex neutral-rest body capsule clearance + smooth torso side classification
 		bool                                                                      hasBodyCache{ false };

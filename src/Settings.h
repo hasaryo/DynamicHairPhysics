@@ -57,10 +57,14 @@ namespace DynamicHairPhysics::Settings
 	void                       SetShortHairStiffness(float a_value) noexcept;
 	[[nodiscard]] float        GetShortHairMotion() noexcept;
 	void                       SetShortHairMotion(float a_value) noexcept;
+	[[nodiscard]] float        GetBangMotion() noexcept;
+	void                       SetBangMotion(float a_value) noexcept;
 	[[nodiscard]] float        GetIdleMotion() noexcept;
 	void                       SetIdleMotion(float a_value) noexcept;
 	[[nodiscard]] float        GetBundleStiffness() noexcept;
 	void                       SetBundleStiffness(float a_value) noexcept;
+	[[nodiscard]] float        GetBackHairDistance() noexcept;
+	void                       SetBackHairDistance(float a_value) noexcept;
 	[[nodiscard]] float        GetCollisionMargin() noexcept;
 	void                       SetCollisionMargin(float a_value) noexcept;
 	[[nodiscard]] std::int32_t GetSolverSubsteps() noexcept;

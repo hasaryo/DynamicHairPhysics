@@ -16,15 +16,16 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see https://www.gnu.org/licenses/.
 
 Portions of this program are derived from SMP Hair Auto,
-Copyright (C) 2026 traugdor (GPL-3.0-or-later). See NOTICE.txt for
-third-party credits.
+Copyright (C) 2026 traugdor (GPL-3.0-or-later), and from AMD TressFX,
+Copyright (c) 2020 Advanced Micro Devices, Inc. (MIT). See NOTICE.txt
+for third-party credits.
 
 ================================================================================
 
 # Dynamic Hair Physics
 
-*** v0.3 - EXPERIMENTAL, EXPECT BUGS ***
-Version 0.2 is an experimental early build. Tested with vanilla
+*** v1.0.0 - EXPERIMENTAL, EXPECT BUGS ***
+Version 1.0.0 is an experimental early build. Tested with vanilla
 hairstyles, KS Hairdo's and some HG Hairdos styles (most of the
 others should work fine too). Expect some bugs and
 visual glitches, and settings may change between updates. It uses no ESP and writes nothing to your save, so it can be
@@ -37,14 +38,23 @@ NIF/XML files and no HDT-SMP dependency.
 
 ## Features
 - Runtime discovery of static hair on FaceGen heads, hair parts and wigs
-  (hairs that already use HDT-SMP are skipped).
+  (hairs that already use HDT-SMP, or that StrandHair draws as TressFX strands,
+  are skipped).
 - Automatic strand analysis: bangs swing in front of the face, short/medium hair
   gets gentle shape-preserving motion, long hair and ponytails get full swing.
   Buzzcuts stay static.
 - Built-in 120 Hz XPBD solver with gravity, inertia, damping and stiffness.
+- Physics mode (menu, or sPhysicsMode in the INI): "SMP like" (default) is this
+  mod's own solver. "AMD TressFX" finds strands along every lock of the same hair
+  and moves them with TressFX physics on the graphics card, for the player and the
+  8 nearest NPCs. The hair keeps its mesh and textures. This mode works only while
+  the mod StrandHair - TressFX Hair Engine is installed. TressFX Strands (menu, or
+  iTressFxStrands in the INI) sets how many strands a hair gets at most: more of
+  them split it into finer wisps.
 - Head and body collisions (head, neck, spine, clavicles, arms).
 - Optional NPC & follower support with distance culling and an actor cap.
-- Coordination with Dynamic Helmet Hair for physics under open helmets/hoods.
+- Coordination with Dynamic Helmet Hair (1.4.0 included) for physics under open
+  helmets/hoods.
 - Optional live settings and inspection menu via SKSE Menu Framework.
 
 ## Installation
@@ -58,12 +68,15 @@ Documents\My Games\Skyrim Special Edition\SKSE\DynamicHairPhysics.log.
 - SKSE64 / SKSEVR matching your game version
 - Address Library for SKSE Plugins (or VR Address Library)
 - Optional: SKSE Menu Framework, Dynamic Helmet Hair
+- For the "AMD TressFX" physics mode only: StrandHair - TressFX Hair Engine
+  (any version)
 
 ## Building from Source
 
 ### Requirements
 - XMake 3.0.0+ (https://xmake.io)
 - Visual Studio 2022 / 2026 C++23 toolchain
+- Windows SDK (its fxc.exe compiles the shaders)
 - CommonLibSSE-NG (lib/commonlibsse-ng, or ../../HairHelmetFix/lib/commonlibsse-ng)
 
 ### Build Universal NG DLL (SE 1.5.97 / AE 1.6.640 / AE 1.6.1170 / AE 1.7.104.0 / VR 1.4.15)

@@ -11,7 +11,7 @@ end
 
 -- set project constants
 set_project("DynamicHairPhysics")
-set_version("0.4.0")
+set_version("1.0.0")
 set_license("GPL-3.0")
 set_languages("c++23")
 set_warnings("allextra")
@@ -19,6 +19,49 @@ set_warnings("allextra")
 -- add common rules
 add_rules("mode.debug", "mode.release", "mode.releasedbg")
 add_rules("plugin.vsxmake.autoupdate")
+
+-- Compiles the compute shaders of the "AMD TressFX" physics mode into build/generated/StrandShaders.h. The order is Gpu::Shader's.
+rule("strand.shaders")
+    before_build(function(target)
+        import("core.project.depend")
+        import("async.runjobs")
+        local sim, sdf = "tressfx/TressFXSimulation.hlsl", "tressfx/TressFXSDFCollision.hlsl"
+        local shaders = {
+            { sim, "IntegrationAndGlobalShapeConstraints" }, { sim, "CalculateStrandLevelData" }, { sim, "LocalShapeConstraints" },
+            { sim, "RemoveKinks" }, { sim, "GatherNeighbours" }, { sim, "HoldTogether" }, { sim, "LengthConstriantsWindAndCollision" },
+            { sim, "SolveStrandLength" },
+            { sdf, "InitializeSignedDistanceField" }, { sdf, "ConstructSignedDistanceField" }, { sdf, "FinalizeSignedDistanceField" },
+            { sdf, "SpreadSignedDistanceField" }, { sdf, "DrapeSignedDistanceField" }, { sdf, "CollideStrandsWithSdf" }, { sdf, "MeasureRestMargins" },
+            { "SkinCollider.hlsl", "SkinCollider" }, { "InsideMarks.hlsl", "MarkInside" },
+            { "MeshSkin.hlsl", "MeasureMeshGaps" }, { "MeshSkin.hlsl", "SkinMesh" }, { "MeshSkin.hlsl", "KeepMeshTogether" }, { "MeshSkin.hlsl", "FinishMesh" },
+        }
+        local root = path.join(os.projectdir(), "shaders")
+        local out = path.join(os.projectdir(), "build", "generated")
+        local header = path.join(out, "StrandShaders.h")
+        depend.on_changed(function()
+            local found = os.files("C:/Program Files (x86)/Windows Kits/10/bin/10.*/x64/fxc.exe")
+            table.sort(found)
+            local fxc = assert(found[#found], "fxc.exe not found: install the Windows SDK")
+            os.mkdir(path.join(out, "strands"))
+            runjobs("strand shaders", function(index)
+                local file, entry = shaders[index][1], shaders[index][2]
+                os.vrunv(fxc, { "/nologo", "/T", "cs_5_0", "/E", entry, "/O3", "/Qstrip_debug", "/Vn", "k" .. entry, "/Fh", path.join(out, "strands", entry .. ".h"), file }, { curdir = root })
+            end, { total = #shaders, comax = 4 })
+            local lines = { "// Generated from shaders/ by xmake.lua.", "#pragma once", "#include <cstddef>", "using BYTE = unsigned char;" }
+            for _, s in ipairs(shaders) do
+                table.insert(lines, '#include "strands/' .. s[2] .. '.h"')
+            end
+            table.insert(lines, "namespace DynamicHairPhysics::Strands::Shaders {")
+            table.insert(lines, "struct Code { const char* name; const BYTE* data; std::size_t size; };")
+            table.insert(lines, "inline constexpr Code kAll[]{")
+            for _, s in ipairs(shaders) do
+                table.insert(lines, string.format('{ "%s", k%s, sizeof(k%s) },', s[2], s[2], s[2]))
+            end
+            table.insert(lines, "}; }")
+            io.writefile(header, table.concat(lines, "\n") .. "\n")
+        end, { files = table.join(os.files(path.join(root, "**.hlsl")), path.join(os.projectdir(), "xmake.lua")), dependfile = path.join(out, "StrandShaders.d"), changed = not os.isfile(header) })
+    end)
+rule_end()
 
 -- define targets
 target("DynamicHairPhysics")
@@ -33,6 +76,9 @@ target("DynamicHairPhysics")
     add_headerfiles("src/**.h")
     add_includedirs("src")
     set_pcxxheader("src/pch.h")
+    add_rules("strand.shaders")
+    add_includedirs("build")  -- generated/StrandShaders.h
+    add_defines("NOMINMAX")
 
     after_build(function(target)
         local dll = target:targetfile()
@@ -172,5 +218,8 @@ target("DynamicHairPhysicsTests")
     set_default(false)
     set_arch("x64")
     add_files("src/HairAnalyzer.cpp", "src/PhysicsSolver.cpp", "src/DhhCompatCore.cpp", "src/StaticHairBuffers.cpp", "tests/HairAnalyzerTests.cpp", "tests/PhysicsSolverTests.cpp", "tests/DhhCompatTests.cpp", "tests/StaticHairTests.cpp")
-    add_includedirs("src")
+    add_files("src/StrandTracer.cpp", "src/strands/*.cpp", "tests/StrandTests.cpp")
+    add_rules("strand.shaders")
+    add_includedirs("src", "build")
+    add_defines("NOMINMAX")
     add_syslinks("d3d11")

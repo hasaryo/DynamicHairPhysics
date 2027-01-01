@@ -1,10 +1,13 @@
 #include "SimulationManager.h"
+#include "CharacterMesh.h"
 #include "ColliderRig.h"
 #include "DhhCompat.h"
 #include "MeshUpdater.h"
 #include "PhysicsSolver.h"
 #include "REMathBridge.h"
 #include "Settings.h"
+#include "StrandHairCompat.h"
+#include "TressFxMode.h"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +18,7 @@
 #include <format>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -71,6 +75,7 @@ namespace DynamicHairPhysics
 			RE::NiPointer<RE::BSTriShape>                      shape;
 			std::shared_ptr<const Analysis::AnalyzedHairAsset> asset;
 			const RE::BSTriShape*                              copyOf{ nullptr };  // the mesh it repeats vertex for vertex
+			std::size_t                                        mesh{ 0 };          // which of the hair's meshes it is: TressFx::Look::meshes
 		};
 
 		// The meshes of one hair. They share the guides, so one solver moves them all.
@@ -78,8 +83,11 @@ namespace DynamicHairPhysics
 		{
 			RE::NiPointer<RE::BSTriShape>                      primaryShape;
 			std::shared_ptr<const Analysis::AnalyzedHairAsset> primaryAsset;
+			std::size_t                                        primaryMesh{ 0 };  // as CompanionEntry::mesh
 			std::vector<CompanionEntry>                        companions;
 			Physics::HairPhysicsInstance                       solver;
+			TressFx::Hair                                      tressFx;               // moves the hair in that physics mode, and
+			bool                                               solverRests{ false };  // the solver has nothing to do then
 			bool                                               wasSleeping{ false };
 			std::uint64_t                                      lastStepFrame{ 0 };  // NPCs: last frame the solver ran
 			// Pose of the last upload (guide segments, torso frame in head space), for the skip check.
@@ -108,6 +116,15 @@ namespace DynamicHairPhysics
 		bool FollowsOtherMesh(const Analysis::AnalyzedHairAsset& a_asset)
 		{
 			return a_asset.regime == Analysis::HairRegime::kCompanionInherited;
+		}
+
+		float TorsoChangeSinceUpload(const SimulatedHairGroup& a_grp, const Physics::ColliderSet& a_colliders)
+		{
+			constexpr float kTorsoLever = 20.0f;
+			return !a_colliders.torsoValid ? 0.0f :
+			                                 (a_colliders.torsoOrigin - a_grp.uploadedTorsoOrigin).Length() +
+			                                     kTorsoLever * ((a_colliders.torsoUp - a_grp.uploadedTorsoUp).Length() +
+			                                                       (a_colliders.torsoFwd - a_grp.uploadedTorsoFwd).Length());
 		}
 
 		// How far (units) the hair could have moved since the group's last upload: guide segments (rotation
@@ -142,29 +159,22 @@ namespace DynamicHairPhysics
 				}
 				change = (std::max)(change, (a.trans - b.trans).Length() + std::sqrt(rotSq) * a_grp.poseLever);
 			}
-			if (a_colliders.torsoValid) {
-				constexpr float kTorsoLever = 20.0f;
-				change = (std::max)(change,
-					(a_colliders.torsoOrigin - a_grp.uploadedTorsoOrigin).Length() +
-						kTorsoLever * ((a_colliders.torsoUp - a_grp.uploadedTorsoUp).Length() +
-										  (a_colliders.torsoFwd - a_grp.uploadedTorsoFwd).Length()));
-			}
-			return change;
+			return (std::max)(change, TorsoChangeSinceUpload(a_grp, a_colliders));
 		}
 
-		// Writes every mesh of the hair through a_write(shape, asset, mirrorFrom). A copy takes the motion just
+		// Writes every mesh of the hair through a_write(shape, asset, mirrorFrom, mesh). A copy takes the motion just
 		// written to the mesh it repeats instead of being skinned again. Returns whether the primary was written.
 		template <typename Write>
 		bool WriteHairGroup(const SimulatedHairGroup& a_grp, Write&& a_write)
 		{
-			const bool                         primaryWrote = a_write(a_grp.primaryShape.get(), *a_grp.primaryAsset, nullptr);
+			const bool                         primaryWrote = a_write(a_grp.primaryShape.get(), *a_grp.primaryAsset, nullptr, a_grp.primaryMesh);
 			std::vector<const RE::BSTriShape*> written;
 			if (primaryWrote) {
 				written.push_back(a_grp.primaryShape.get());
 			}
 			for (const auto& comp : a_grp.companions) {
 				const bool sourceWritten = std::ranges::find(written, comp.copyOf) != written.end();
-				if (a_write(comp.shape.get(), *comp.asset, sourceWritten ? comp.copyOf : nullptr)) {
+				if (a_write(comp.shape.get(), *comp.asset, sourceWritten ? comp.copyOf : nullptr, comp.mesh)) {
 					written.push_back(comp.shape.get());
 				}
 			}
@@ -181,6 +191,14 @@ namespace DynamicHairPhysics
 			a_grp.uploadedTorsoUp = a_colliders.torsoUp;
 			a_grp.uploadedTorsoFwd = a_colliders.torsoFwd;
 			a_grp.skippedUploads = 0;
+			a_grp.tressFx.Written();
+		}
+
+		// The next frame's hair is written whatever it looks like: what is on the mesh is not what was written last.
+		void ForgetUpload(SimulatedHairGroup& a_grp)
+		{
+			a_grp.uploadedSegs.clear();
+			a_grp.tressFx.Written(false);
 		}
 
 		// Player hair cost, accumulated per frame and written to the log when it is high (see kPerfLogMinMs).
@@ -227,6 +245,7 @@ namespace DynamicHairPhysics
 		std::chrono::steady_clock::time_point g_fallbackSince{};          // main thread only
 
 		std::atomic<bool>          g_playerRefreshPending{ false };
+		std::atomic<bool>          g_playerHasStrands{ false };  // StrandHair draws the player's hair: DHP leaves it alone
 		std::atomic<bool>          g_clearAllPending{ false };
 		std::atomic<bool>          g_raceSexMenuOpen{ false };
 
@@ -234,7 +253,8 @@ namespace DynamicHairPhysics
 		std::chrono::steady_clock::time_point g_lastUnconfirmedRebuild{};
 
 		std::mutex                                          g_trackerMutex;
-		std::unordered_map<RE::FormID, TrackedActorRecord>  g_trackedActors;
+		// Never destroyed: when the game ends, what the "AMD TressFX" mode has on the graphics card goes with it.
+		auto&                                               g_trackedActors = *new std::unordered_map<RE::FormID, TrackedActorRecord>;
 
 		std::mutex                     g_npcQueueMutex;
 		std::deque<RE::FormID>         g_npcPendingQueue;
@@ -344,6 +364,9 @@ namespace DynamicHairPhysics
 				return false;
 			}
 			if (!PassesNPCSexFilter(a_actor)) {
+				return false;
+			}
+			if (StrandHairCompat::DrawsHairOf(a_actor)) {
 				return false;
 			}
 			auto* race = a_actor->GetRace();
@@ -590,7 +613,7 @@ namespace DynamicHairPhysics
 				g_playerDiagSnapshot.hasPlayerSnapshot = false;
 				g_playerDiagSnapshot.playerShapes.clear();
 			}
-			logs::info("[{}] Player hair physics is off (bEnablePlayer=false): player hair restored and released", a_reason);
+			logs::info("[{}] Player hair physics is off ({}): player hair restored and released", a_reason, Settings::IsEnablePlayer() ? "StrandHair draws this hair" : "bEnablePlayer=false");
 		}
 
 		void DisableAllOnMainThread()
@@ -685,7 +708,7 @@ namespace DynamicHairPhysics
 		// With player hair physics off DHP leaves the player's hair to the game and to DHH alone.
 		bool IsCompanionEnabled() noexcept
 		{
-			return Settings::IsEnabled() && Settings::IsEnablePlayer() && HeadgearInterop::IsDhhCompanionMode();
+			return Settings::IsEnabled() && Settings::IsEnablePlayer() && !g_playerHasStrands.load(std::memory_order_acquire) && HeadgearInterop::IsDhhCompanionMode();
 		}
 
 		// Cheap per-frame change detector for the head slots DHH watches (worn item, displayed addon, its 3D).
@@ -837,6 +860,7 @@ namespace DynamicHairPhysics
 			params.surfaceSlack = kEscalationSlack[(std::min)(static_cast<std::size_t>(a_escalation), kEscalationSlack.size() - 1)];
 			const bool                     pinAll = a_escalation >= kMaxPinEscalation;
 			const auto                     shell = MakeHelmetShell(a_fit, a_restColliders.head);
+			const auto                     helmet = std::make_shared<const DhhCompat::Core::TriangleBVH>(a_fit.helmet);
 			const std::vector<Math::Vec3>  noRest;
 			float                          rimMinZ = -100.0f;  // of the helmet, the same for every mesh
 
@@ -899,7 +923,7 @@ namespace DynamicHairPhysics
 					std::fill(pins.pins.begin(), pins.pins.end(), 1.0f);
 					pins.fullyPinnedVerts = sd.vertexCount;
 				}
-				if (!MeshUpdater::SetInteropOverride(a_actorID, a_shape, sd.fittedHead, sd.fittedSkin, pins.pins, a_fit.hoodMode, &rawFittedSkin)) {
+				if (!MeshUpdater::SetInteropOverride(a_actorID, a_shape, sd.fittedHead, sd.fittedSkin, pins.pins, a_fit.hoodMode, &rawFittedSkin, { helmet, params.origin, params.activeMargin })) {
 					return;
 				}
 				++stats.shapes;
@@ -1227,6 +1251,46 @@ namespace DynamicHairPhysics
 			g_companionWritesBlocked.store(false, std::memory_order_release);
 		}
 
+		// Hands the hair to the strands of the "AMD TressFX" physics mode, as it is worn now: a_meshes in head-bone space, and where
+		// Dynamic Helmet Hair has put them. They go on as they are when nothing about it has changed.
+		void WearStrands(
+			RE::FormID                                a_actorID,
+			bool                                      a_isPlayer,
+			const HairDiscovery::ActorInspectionResult& a_found,
+			std::vector<Analysis::HairMeshInput>&     a_meshes,
+			const std::vector<Analysis::HairPart>&    a_parts,
+			std::vector<SimulatedHairGroup>&          a_groups)
+		{
+			if (a_groups.empty() || !TressFx::IsActive()) {
+				return;
+			}
+			using Bone = HairDiscovery::CollisionBoneId;
+			auto&                 group = a_groups.front();
+			TressFx::Hair::Wearer wearer;
+			TressFx::Look         look;
+			wearer.hair = group.primaryShape;
+			wearer.head = a_found.bones.bones[static_cast<std::size_t>(Bone::kHead)];
+			wearer.chest = a_found.bones.bones[static_cast<std::size_t>(Bone::kSpine2)];
+			wearer.player = a_isPlayer;
+			look.name = a_found.candidateShapes[group.primaryMesh].shapeName;
+			if (a_found.headEllipsoid.valid) {
+				// Not to the last digit: a face that is sculpted a little does not make another hairstyle of it.
+				const auto rounded = [](const Math::Vec3& a_at) { return Math::Vec3{ std::round(a_at.x * 4) / 4, std::round(a_at.y * 4) / 4, std::round(a_at.z * 4) / 4 }; };
+				look.head = { rounded(a_found.headEllipsoid.center), rounded(a_found.headEllipsoid.radii) };
+			}
+			for (std::size_t k = 0; k < a_meshes.size(); ++k) {
+				auto* shape = a_found.candidateShapes[k].shape;
+				auto& mesh = look.meshes.emplace_back();
+				mesh.rest = std::move(a_meshes[k].headVerts);
+				mesh.triangles = std::move(a_meshes[k].triIndices);
+				mesh.texture = TressFx::ReadTexture(*shape, mesh.rest.size());
+				mesh.asset = a_parts[k].asset;
+				(void)MeshUpdater::TryGetFit(a_actorID, shape, mesh.fitted, mesh.held);
+				wearer.meshes.emplace_back(shape);
+			}
+			group.tressFx.Wear(std::move(wearer), std::move(look));
+		}
+
 		void InspectActorNow(RE::Actor* a_actor, const char* a_reason)
 		{
 			if (!Settings::IsEnabled()) {
@@ -1241,7 +1305,7 @@ namespace DynamicHairPhysics
 			const RE::FormID actorID = a_actor->GetFormID();
 			const bool       isPlayer = a_actor->IsPlayerRef();
 
-			if (isPlayer && !Settings::IsEnablePlayer()) {
+			if (isPlayer && (!Settings::IsEnablePlayer() || StrandHairCompat::DrawsHairOf(a_actor))) {
 				ReleasePlayerHair(actorID, a_reason);
 				return;
 			}
@@ -1375,8 +1439,9 @@ namespace DynamicHairPhysics
 					} else if (!group.primaryShape && !FollowsOtherMesh(*part.asset)) {
 						group.primaryShape.reset(shapes[k].shape);
 						group.primaryAsset = part.asset;
+						group.primaryMesh = k;
 					} else {
-						group.companions.push_back({ RE::NiPointer(shapes[k].shape), part.asset, part.copyOf >= 0 ? shapes[part.copyOf].shape : nullptr });
+						group.companions.push_back({ RE::NiPointer(shapes[k].shape), part.asset, part.copyOf >= 0 ? shapes[part.copyOf].shape : nullptr, k });
 					}
 					analyzedMap.emplace(shapes[k].shape, part.asset);
 					analysisLogs.push_back({ shapes[k].shapeName, shapes[k].nonHeadWeightedVerts, cacheHit, part.asset });
@@ -1421,6 +1486,8 @@ namespace DynamicHairPhysics
 									    oldGrp.primaryAsset->cacheKey == grp.primaryAsset->cacheKey &&
 									    oldGrp.solver.IsInitialized()) {
 										grp.solver = std::move(oldGrp.solver);
+										grp.tressFx = std::move(oldGrp.tressFx);
+										grp.solverRests = oldGrp.solverRests;
 										grp.lastStepFrame = oldGrp.lastStepFrame;
 										if (bodySurfaceChanged) {
 											grp.solver.UpdateBodyColliders(restColliders, collisionMargin);
@@ -1535,6 +1602,7 @@ namespace DynamicHairPhysics
 						}
 					}
 				}
+				WearStrands(actorID, isPlayer, res, meshes, parts, newSimGroups);
 			} else {
 				MeshUpdater::ClearInteropOverride(actorID);
 				if (res.headgearStatus.policy != HeadgearInterop::HeadgearPolicy::kDeferredToLegacyDHH &&
@@ -1762,11 +1830,77 @@ namespace DynamicHairPhysics
 			solverCfg.bundleStiffness = Settings::GetBundleStiffness();
 			solverCfg.collisionMargin = Settings::GetCollisionMargin();
 			solverCfg.backHairDistance = Settings::GetBackHairDistance();
+			solverCfg.strands = static_cast<std::uint32_t>((std::max)(1, Settings::GetTressFxStrands()));
 			solverCfg.maxSubsteps = static_cast<std::uint32_t>((std::max)(1, Settings::GetSolverSubsteps()));
 			solverCfg.solverIterations = static_cast<std::uint32_t>((std::max)(1, Settings::GetSolverIterations()));
 			solverCfg.sleepThreshold = Settings::GetSleepThreshold();
 			solverCfg.enableCollisions = Settings::IsEnableCollisions();
 			return solverCfg;
+		}
+
+		struct GroupStep
+		{
+			Physics::StepTelemetry         telemetry;
+			std::optional<TressFx::Placed> placed;          // where strands have the hair
+			bool                           guides{ true };  // whether the guides have a say in it
+
+			[[nodiscard]] std::optional<MeshUpdater::PlacedVertices> Of(std::size_t a_mesh, const Analysis::AnalyzedHairAsset& a_asset) const
+			{
+				if (!placed || a_mesh >= placed->hair->moved.size()) {
+					return std::nullopt;
+				}
+				return MeshUpdater::PlacedVertices{ placed->hair->moved[a_mesh], placed->places, a_asset.bindings.size(), placed->share };
+			}
+		};
+
+		// a_seconds: of the game since this hair last moved, where a_dt stops at the longest step the solver takes.
+		GroupStep StepGroup(
+			SimulatedHairGroup&          a_grp,
+			bool                         a_tressFx,
+			const Physics::SolverConfig& a_cfg,
+			float                        a_dt,
+			float                        a_seconds,
+			float                        a_distance,
+			const Math::Transform&       a_headWorld,
+			const Physics::ColliderSet&  a_colliders)
+		{
+			GroupStep out;
+			if (!a_tressFx) {
+				a_grp.tressFx.Stop();
+			} else {
+				out.placed = a_grp.tressFx.Step({ a_cfg, Settings::IsEnableShortHair(), a_seconds, a_distance });
+			}
+			if (out.placed && out.placed->share >= 1.0f) {
+				out.guides = false;
+				a_grp.solverRests = true;
+				out.telemetry.activeChains = out.placed->hair->StrandCount();
+				out.telemetry.activeNodes = static_cast<std::uint32_t>(out.placed->hair->spots.size());
+				return out;
+			}
+			if (std::exchange(a_grp.solverRests, false)) {
+				// It has not moved since the strands took over.
+				a_grp.solver.ResetToRestPose(a_headWorld);
+				a_grp.wasSleeping = false;
+				ForgetUpload(a_grp);
+			}
+			out.telemetry = a_grp.solver.Step(a_dt, a_headWorld, a_colliders, a_cfg);
+			out.telemetry.isSleeping = out.telemetry.isSleeping && !out.placed;
+			return out;
+		}
+
+		// Whether hair that moved so little since it was last written can wait for the next frame.
+		bool CanWait(
+			SimulatedHairGroup&                           a_grp,
+			const GroupStep&                              a_step,
+			const std::vector<Physics::SegmentTransform>& a_segs,
+			const Physics::ColliderSet&                   a_colliders)
+		{
+			if (a_grp.skippedUploads >= kMaxSkippedUploads) {
+				return false;
+			}
+			const float strands = a_step.placed ? a_step.placed->change : 0.0f;
+			const float others = a_step.guides ? PoseChangeSinceUpload(a_grp, a_segs, a_colliders) : TorsoChangeSinceUpload(a_grp, a_colliders);
+			return (std::max)(strands, others) < kUploadSkipEpsilon && (!a_step.placed || !a_step.guides);
 		}
 
 		// Adds one player frame to the performance window; at the end of a window whose average is high, writes
@@ -1815,7 +1949,7 @@ namespace DynamicHairPhysics
 					              : std::format("'{}' {} verts ({} moving, {} rigid)", ps.name, ps.verts, ps.moving, ps.rigid);
 				}
 				logs::info(
-					"[Perf] Hair {:.2f} ms/frame over {} frames: player {:.2f} (solver {:.2f}, skinning {:.2f} = moving {:.2f}, rigid {:.2f}, relax {:.2f} on {}% of frames, upload {:.2f}), NPCs {:.2f} | uploads {}%, unchanged skipped {}% | {}",
+					"[Perf] Hair {:.2f} ms/frame over {} frames: player {:.2f} (solver {:.2f}, skinning {:.2f} = moving {:.2f}, rigid {:.2f}, relax {:.2f} on {}% of frames, upload {:.2f}), NPCs {:.2f}{} | uploads {}%, unchanged skipped {}% | {}",
 					avg,
 					g_perf.frames,
 					g_perf.totalMs / f,
@@ -1827,6 +1961,7 @@ namespace DynamicHairPhysics
 					static_cast<int>(100.0 * g_perf.relaxFrames / f),
 					g_perf.uploadMs / f,
 					g_perf.npcMs / f,
+					TressFx::IsActive() ? std::format(", and {:.2f} on the graphics card", TressFx::GraphicsTime()) : std::string{},
 					static_cast<int>(100.0 * g_perf.uploads / f),
 					static_cast<int>(100.0 * g_perf.skipped / f),
 					shapes.empty() ? std::string("no player hair written") : shapes);
@@ -1850,6 +1985,7 @@ namespace DynamicHairPhysics
 			const float                 dt = std::clamp(a_delta, 0.0f, 0.05f);
 			const Physics::SolverConfig solverCfg = BuildSolverConfig();
 			const bool                  multiBoneComp = Settings::IsEnableMultiBoneComp();
+			const bool                  tressFx = TressFx::IsActive();
 			const std::uint64_t         frame = g_frameCounter.load(std::memory_order_relaxed);
 			const auto                  start = std::chrono::steady_clock::now();
 			const RE::NiPoint3          playerPos = a_player->GetPosition();
@@ -1917,6 +2053,7 @@ namespace DynamicHairPhysics
 						continue;
 					}
 					// Game time since this NPC last ran (more than one frame when the budget skipped it).
+					const float sinceLast = (std::max)(rec.npcPendingDt, dt);
 					const float stepDt = std::clamp(rec.npcPendingDt, dt, 0.05f);
 					rec.npcPendingDt = 0.0f;
 
@@ -1932,8 +2069,8 @@ namespace DynamicHairPhysics
 					// Idle sway fades out between kNPCIdleFullDistance and kNPCIdleZeroDistance: nobody sees it
 					// there, and without it resting hair can go to sleep and cost nothing.
 					Physics::SolverConfig npcCfg = solverCfg;
+					const float           dist = (headObj->world.translate - playerPos).Length();
 					{
-						const float dist = (headObj->world.translate - playerPos).Length();
 						const float fade = 1.0f - std::clamp((dist - kNPCIdleFullDistance) / (kNPCIdleZeroDistance - kNPCIdleFullDistance), 0.0f, 1.0f);
 						npcCfg.idleMotion = solverCfg.idleMotion * fade;
 					}
@@ -1945,24 +2082,30 @@ namespace DynamicHairPhysics
 						if (grp.lastStepFrame == 0 || frame - grp.lastStepFrame > kNPCResetAfterFrames) {
 							grp.solver.ResetToRestPose(headWorld);
 							grp.wasSleeping = false;
-							grp.uploadedSegs.clear();
+							ForgetUpload(grp);
 						}
 						grp.lastStepFrame = frame;
-						const auto tel = grp.solver.Step(stepDt, headWorld, colliders, npcCfg);
+						const auto  step = StepGroup(grp, tressFx, npcCfg, stepDt, sinceLast, dist, headWorld, colliders);
+						const auto& tel = step.telemetry;
 						if (tel.isSleeping && grp.wasSleeping && !tel.teleportSnapped) {
 							continue;
 						}
 						const bool settling = tel.isSleeping && !grp.wasSleeping;
 						grp.wasSleeping = tel.isSleeping;
-						grp.solver.ComputeSegmentTransforms(segTransforms, chainSegOffsets);
-						if (!tel.teleportSnapped && !settling && grp.skippedUploads < kMaxSkippedUploads &&
-						    PoseChangeSinceUpload(grp, segTransforms, colliders) < kUploadSkipEpsilon) {
+						if (step.guides) {
+							grp.solver.ComputeSegmentTransforms(segTransforms, chainSegOffsets);
+						}
+						if (!tel.teleportSnapped && !settling && CanWait(grp, step, segTransforms, colliders)) {
 							++grp.skippedUploads;
 							continue;
 						}
 
-						const auto applyOne = [&](RE::BSTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset, const RE::BSTriShape* a_mirrorFrom) -> bool {
+						const auto applyOne = [&](RE::BSTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset, const RE::BSTriShape* a_mirrorFrom, std::size_t a_mesh) -> bool {
 							if (!a_shape) {
+								return false;
+							}
+							const auto placed = step.Of(a_mesh, a_asset);
+							if (!placed && !step.guides) {
 								return false;
 							}
 							MeshUpdater::ApplyResult ar;
@@ -1981,7 +2124,8 @@ namespace DynamicHairPhysics
 									colliders,
 									solverCfg.enableCollisions,
 									multiBoneComp,
-									solverCfg.collisionMargin);
+									solverCfg.collisionMargin,
+									placed ? &*placed : nullptr);
 							}
 							if (ar.pointerMismatch || ar.missingBackup) {
 								needsRefresh = true;
@@ -2027,6 +2171,7 @@ namespace DynamicHairPhysics
 
 			const Physics::SolverConfig solverCfg = BuildSolverConfig();
 			const bool                  multiBoneComp = Settings::IsEnableMultiBoneComp();
+			const bool                  tressFx = TressFx::IsActive();
 
 			const auto simStart = std::chrono::steady_clock::now();
 			double     solverMs = 0.0;
@@ -2070,16 +2215,25 @@ namespace DynamicHairPhysics
 					std::vector<Physics::SegmentTransform> segTransforms;
 					std::vector<std::uint32_t>             chainSegOffsets;
 					bool                                   allSleeping = true;
+					// In first person no one sees the hair, and the graphics card has better things to do.
+					const bool unseen = tressFx && MeshUpdater::GetActorVisibility(playerID, g_frameCounter.load(std::memory_order_relaxed), kNPCVisibleWindowFrames) == MeshUpdater::ActorVisibility::kHidden;
 
 					for (auto& grp : rec.simGroups) {
 						if (!grp.primaryShape || !grp.primaryAsset || !grp.solver.IsInitialized()) {
 							continue;
 						}
+						if (unseen && grp.solverRests) {
+							continue;
+						}
 						const auto tSolve0 = std::chrono::steady_clock::now();
-						const auto tel = grp.solver.Step(dt, headWorld, colliders, solverCfg);
-						const auto tSolve1 = std::chrono::steady_clock::now();
+						const auto  step = StepGroup(grp, tressFx, solverCfg, dt, std::clamp(a_delta, dt, 0.25f), 0.0f, headWorld, colliders);
+						const auto& tel = step.telemetry;
+						const auto  tSolve1 = std::chrono::steady_clock::now();
 						solverMs += std::chrono::duration<double, std::milli>(tSolve1 - tSolve0).count();
 
+						++metrics.hairGroups;
+						metrics.tressFxGroups += step.placed ? 1u : 0u;
+						metrics.tressFxStrands += step.placed ? step.placed->hair->StrandCount() : 0u;
 						metrics.activeChains += tel.activeChains;
 						metrics.activeNodes += tel.activeNodes;
 						metrics.activeColliders = (std::max)(metrics.activeColliders, tel.activeColliders);
@@ -2096,15 +2250,16 @@ namespace DynamicHairPhysics
 						if (companionBlocked) {
 							// Not uploading: the next upload after the hand-back must happen even if asleep.
 							grp.wasSleeping = false;
-							grp.uploadedSegs.clear();
+							ForgetUpload(grp);
 							continue;
 						}
 						bool uploadThisFrame = !tel.isSleeping || !grp.wasSleeping || tel.teleportSnapped;
 						if (uploadThisFrame) {
-							grp.solver.ComputeSegmentTransforms(segTransforms, chainSegOffsets);
+							if (step.guides) {
+								grp.solver.ComputeSegmentTransforms(segTransforms, chainSegOffsets);
+							}
 							const bool settling = tel.isSleeping && !grp.wasSleeping;
-							if (!tel.teleportSnapped && !settling && grp.skippedUploads < kMaxSkippedUploads &&
-							    PoseChangeSinceUpload(grp, segTransforms, colliders) < kUploadSkipEpsilon) {
+							if (!tel.teleportSnapped && !settling && CanWait(grp, step, segTransforms, colliders)) {
 								++grp.skippedUploads;
 								++g_perf.skipped;
 								uploadThisFrame = false;
@@ -2113,8 +2268,12 @@ namespace DynamicHairPhysics
 						if (uploadThisFrame) {
 							const auto tSkin0 = std::chrono::steady_clock::now();
 
-							const auto applyOne = [&](RE::BSTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset, const RE::BSTriShape* a_mirrorFrom) -> bool {
+							const auto applyOne = [&](RE::BSTriShape* a_shape, const Analysis::AnalyzedHairAsset& a_asset, const RE::BSTriShape* a_mirrorFrom, std::size_t a_mesh) -> bool {
 								if (!a_shape) {
+									return false;
+								}
+								const auto placed = step.Of(a_mesh, a_asset);
+								if (!placed && !step.guides) {
 									return false;
 								}
 								MeshUpdater::ApplyResult ar;
@@ -2133,7 +2292,8 @@ namespace DynamicHairPhysics
 										colliders,
 										solverCfg.enableCollisions,
 										multiBoneComp,
-										solverCfg.collisionMargin);
+										solverCfg.collisionMargin,
+										placed ? &*placed : nullptr);
 								}
 								if (ar.pointerMismatch || ar.missingBackup) {
 									needsRefresh = true;
@@ -2227,6 +2387,7 @@ namespace DynamicHairPhysics
 		void RunHairFrame(RE::PlayerCharacter* a_this, float a_delta)
 		{
 			if (!a_this || !Settings::IsEnabled()) {
+				TressFx::RunFrame(true);  // lets go of what is left from before
 				return;
 			}
 			// No time passed in while the world runs: take the engine's frame time (0 while the world is paused).
@@ -2235,9 +2396,15 @@ namespace DynamicHairPhysics
 			}
 
 			g_frameCounter.fetch_add(1, std::memory_order_relaxed);
+			if (const bool strands = StrandHairCompat::DrawsHairOf(a_this); g_playerHasStrands.exchange(strands, std::memory_order_acq_rel) != strands) {
+				SchedulePlayerRefresh(strands ? "StrandHair:Strands" : "StrandHair:Mesh", false);
+			}
 			CompanionPostUpdate(a_this);
 			StepPlayerPhysics(a_this, a_delta);
+			// Everyone's strands at once: that costs the graphics card little more than one head's.
+			const bool paused = IsSimulationPaused(a_delta);
 			if (!Settings::IsEnableNPCs()) {
+				TressFx::RunFrame(paused);
 				return;
 			}
 
@@ -2313,6 +2480,7 @@ namespace DynamicHairPhysics
 
 			// 4. NPC hair physics
 			StepNPCPhysics(a_this, a_delta);
+			TressFx::RunFrame(paused);
 		}
 
 		std::int64_t SteadyTicksNow() noexcept
@@ -2638,6 +2806,11 @@ namespace DynamicHairPhysics
 		}
 	}
 
+	bool SimulationManager::PlayerHasStrands() noexcept
+	{
+		return g_playerHasStrands.load(std::memory_order_acquire);
+	}
+
 	void SimulationManager::RequestFullRefresh(bool a_analysisSettingsChanged)
 	{
 		if (auto* taskInterface = SKSE::GetTaskInterface()) {
@@ -2703,7 +2876,10 @@ namespace DynamicHairPhysics
 					}
 					for (auto& grp : it->second.simGroups) {
 						grp.solver.ResetToRestPose(headWorld);
+						grp.solverRests = false;
+						grp.tressFx.Restart();
 						grp.wasSleeping = false;
+						ForgetUpload(grp);
 					}
 				}
 			});

@@ -41,6 +41,7 @@ namespace DynamicHairPhysics::Settings
 		constexpr float kMaxShortHairThreshold = 60.0f;
 
 		// [Physics]
+		constexpr PhysicsMode  kDefaultPhysicsMode = PhysicsMode::kSmpLike;
 		constexpr float        kDefaultGravity = 380.0f;
 		constexpr float        kMinGravity = 0.0f;
 		constexpr float        kMaxGravity = 1200.0f;
@@ -68,6 +69,9 @@ namespace DynamicHairPhysics::Settings
 		constexpr float        kDefaultBundleStiffness = 0.50f;
 		constexpr float        kMinBundleStiffness = 0.0f;
 		constexpr float        kMaxBundleStiffness = 1.0f;
+		constexpr std::int32_t kDefaultTressFxStrands = 1000;
+		constexpr std::int32_t kMinTressFxStrands = 100;
+		constexpr std::int32_t kMaxTressFxStrands = 5000;
 		constexpr float        kDefaultBackHairDistance = 1.0f;
 		constexpr float        kMinBackHairDistance = 0.0f;
 		constexpr float        kMaxBackHairDistance = 1.0f;
@@ -107,6 +111,7 @@ namespace DynamicHairPhysics::Settings
 		std::atomic<bool>  g_enableShortHair{ kDefaultEnableShortHair };
 		std::atomic<float> g_shortHairThreshold{ kDefaultShortHairThreshold };
 
+		std::atomic<PhysicsMode>  g_physicsMode{ kDefaultPhysicsMode };
 		std::atomic<float>        g_gravity{ kDefaultGravity };
 		std::atomic<float>        g_inertiaScale{ kDefaultInertiaScale };
 		std::atomic<float>        g_damping{ kDefaultDamping };
@@ -116,6 +121,7 @@ namespace DynamicHairPhysics::Settings
 		std::atomic<float>        g_bangMotion{ kDefaultBangMotion };
 		std::atomic<float>        g_idleMotion{ kDefaultIdleMotion };
 		std::atomic<float>        g_bundleStiffness{ kDefaultBundleStiffness };
+		std::atomic<std::int32_t> g_tressFxStrands{ kDefaultTressFxStrands };
 		std::atomic<float>        g_backHairDistance{ kDefaultBackHairDistance };
 		std::atomic<float>        g_collisionMargin{ kDefaultCollisionMargin };
 		std::atomic<std::int32_t> g_solverSubsteps{ kDefaultSolverSubsteps };
@@ -276,6 +282,8 @@ namespace DynamicHairPhysics::Settings
 			return tokens;
 		}
 
+		const char* PhysicsModeName(PhysicsMode a_mode) { return a_mode == PhysicsMode::kTressFx ? "TressFX" : "SMP"; }
+
 		std::string JoinCommaList(const std::vector<std::string>& a_tokens)
 		{
 			std::string out;
@@ -307,6 +315,7 @@ namespace DynamicHairPhysics::Settings
 		float                    shortHairThreshold = kDefaultShortHairThreshold;
 		std::vector<std::string> excludeTokens;
 
+		PhysicsMode  physicsMode = kDefaultPhysicsMode;
 		float        gravity = kDefaultGravity;
 		float        inertiaScale = kDefaultInertiaScale;
 		float        damping = kDefaultDamping;
@@ -316,6 +325,7 @@ namespace DynamicHairPhysics::Settings
 		float        bangMotion = kDefaultBangMotion;
 		float        idleMotion = kDefaultIdleMotion;
 		float        bundleStiffness = kDefaultBundleStiffness;
+		std::int32_t tressFxStrands = kDefaultTressFxStrands;
 		float        backHairDistance = kDefaultBackHairDistance;
 		float        collisionMargin = kDefaultCollisionMargin;
 		std::int32_t solverSubsteps = kDefaultSolverSubsteps;
@@ -342,6 +352,7 @@ namespace DynamicHairPhysics::Settings
 			g_minHangLength.store(minHangLength, std::memory_order_release);
 			g_enableShortHair.store(enableShortHair, std::memory_order_release);
 			g_shortHairThreshold.store(shortHairThreshold, std::memory_order_release);
+			g_physicsMode.store(physicsMode, std::memory_order_release);
 			g_gravity.store(gravity, std::memory_order_release);
 			g_inertiaScale.store(inertiaScale, std::memory_order_release);
 			g_damping.store(damping, std::memory_order_release);
@@ -351,6 +362,7 @@ namespace DynamicHairPhysics::Settings
 			g_bangMotion.store(bangMotion, std::memory_order_release);
 			g_idleMotion.store(idleMotion, std::memory_order_release);
 			g_bundleStiffness.store(bundleStiffness, std::memory_order_release);
+			g_tressFxStrands.store(tressFxStrands, std::memory_order_release);
 			g_backHairDistance.store(backHairDistance, std::memory_order_release);
 			g_collisionMargin.store(collisionMargin, std::memory_order_release);
 			g_solverSubsteps.store(solverSubsteps, std::memory_order_release);
@@ -443,7 +455,15 @@ namespace DynamicHairPhysics::Settings
 					excludeTokens = ParseCommaList(val);
 				}
 			} else if (currentSection == "physics") {
-				if (key == "fgravity") {
+				if (key == "sphysicsmode") {
+					if (const auto mode = ToLowerAscii(val); mode == "tressfx") {
+						physicsMode = PhysicsMode::kTressFx;
+					} else if (mode == "smp") {
+						physicsMode = PhysicsMode::kSmpLike;
+					} else {
+						logs::warn("INI line {}: sPhysicsMode is '{}'; it takes SMP or TressFX. Keeping SMP", lineNum, val);
+					}
+				} else if (key == "fgravity") {
 					ParseClampedFloatSetting(val, "fGravity", lineNum, kMinGravity, kMaxGravity, gravity);
 				} else if (key == "finertiascale") {
 					ParseClampedFloatSetting(val, "fInertiaScale", lineNum, kMinInertiaScale, kMaxInertiaScale, inertiaScale);
@@ -461,6 +481,8 @@ namespace DynamicHairPhysics::Settings
 					ParseClampedFloatSetting(val, "fIdleMotion", lineNum, kMinIdleMotion, kMaxIdleMotion, idleMotion);
 				} else if (key == "fbundlestiffness") {
 					ParseClampedFloatSetting(val, "fBundleStiffness", lineNum, kMinBundleStiffness, kMaxBundleStiffness, bundleStiffness);
+				} else if (key == "itressfxstrands") {
+					ParseClampedIntSetting(val, "iTressFxStrands", lineNum, kMinTressFxStrands, kMaxTressFxStrands, tressFxStrands);
 				} else if (key == "fbackhairdistance") {
 					ParseClampedFloatSetting(val, "fBackHairDistance", lineNum, kMinBackHairDistance, kMaxBackHairDistance, backHairDistance);
 				} else if (key == "fcollisionmargin") {
@@ -500,6 +522,7 @@ namespace DynamicHairPhysics::Settings
 		g_enableShortHair.store(enableShortHair, std::memory_order_release);
 		g_shortHairThreshold.store(shortHairThreshold, std::memory_order_release);
 
+		g_physicsMode.store(physicsMode, std::memory_order_release);
 		g_gravity.store(gravity, std::memory_order_release);
 		g_inertiaScale.store(inertiaScale, std::memory_order_release);
 		g_damping.store(damping, std::memory_order_release);
@@ -509,6 +532,7 @@ namespace DynamicHairPhysics::Settings
 		g_bangMotion.store(bangMotion, std::memory_order_release);
 		g_idleMotion.store(idleMotion, std::memory_order_release);
 		g_bundleStiffness.store(bundleStiffness, std::memory_order_release);
+		g_tressFxStrands.store(tressFxStrands, std::memory_order_release);
 		g_backHairDistance.store(backHairDistance, std::memory_order_release);
 		g_collisionMargin.store(collisionMargin, std::memory_order_release);
 		g_solverSubsteps.store(solverSubsteps, std::memory_order_release);
@@ -528,7 +552,7 @@ namespace DynamicHairPhysics::Settings
 		}
 
 		logs::info(
-			"Loaded settings from '{}' (bEnabled={}, bEnablePlayer={}, bEnableNPCs={}, bFollowersOnly={}, bEnableFemaleNPCs={}, bEnableMaleNPCs={}, fMaxNPCDistance={:.0f}, iMaxSimulatedActors={}, fMinHangLength={:.1f}, bEnableShortHair={}, fShortHairThreshold={:.1f}, fShortHairMotion={:.2f}, fBangMotion={:.2f}, fIdleMotion={:.2f}, fBackHairDistance={:.2f}, fCollisionMargin={:.2f}, excludeTokens={}, bRespectDHH={}, bDebugLogging={})",
+			"Loaded settings from '{}' (bEnabled={}, bEnablePlayer={}, bEnableNPCs={}, bFollowersOnly={}, bEnableFemaleNPCs={}, bEnableMaleNPCs={}, fMaxNPCDistance={:.0f}, iMaxSimulatedActors={}, fMinHangLength={:.1f}, bEnableShortHair={}, fShortHairThreshold={:.1f}, fShortHairMotion={:.2f}, fBangMotion={:.2f}, fIdleMotion={:.2f}, fBackHairDistance={:.2f}, fCollisionMargin={:.2f}, excludeTokens={}, bRespectDHH={}, bDebugLogging={}, sPhysicsMode={}, iTressFxStrands={})",
 			kIniPath,
 			enabled,
 			enablePlayer,
@@ -548,7 +572,9 @@ namespace DynamicHairPhysics::Settings
 			collisionMargin,
 			excludeCount,
 			respectDHH,
-			debugLogging);
+			debugLogging,
+			PhysicsModeName(physicsMode),
+			tressFxStrands);
 	}
 
 	bool Save()
@@ -588,6 +614,9 @@ namespace DynamicHairPhysics::Settings
 		out << "sExcludeHairTokens = " << GetExcludeHairTokensString() << "\n\n";
 
 		out << "[Physics]\n";
+		out << "; SMP or TressFX; TressFX needs the mod StrandHair - TressFX Hair Engine\n";
+		out << "sPhysicsMode = " << PhysicsModeName(GetPhysicsMode()) << "\n";
+		out << "iTressFxStrands = " << GetTressFxStrands() << "\n";
 		out << "fGravity = " << GetGravity() << "\n";
 		out << "fInertiaScale = " << GetInertiaScale() << "\n";
 		out << "fDamping = " << GetDamping() << "\n";
@@ -634,6 +663,7 @@ namespace DynamicHairPhysics::Settings
 			g_excludeHairTokens.clear();
 		}
 
+		g_physicsMode.store(kDefaultPhysicsMode, std::memory_order_release);
 		g_gravity.store(kDefaultGravity, std::memory_order_release);
 		g_inertiaScale.store(kDefaultInertiaScale, std::memory_order_release);
 		g_damping.store(kDefaultDamping, std::memory_order_release);
@@ -643,6 +673,7 @@ namespace DynamicHairPhysics::Settings
 		g_bangMotion.store(kDefaultBangMotion, std::memory_order_release);
 		g_idleMotion.store(kDefaultIdleMotion, std::memory_order_release);
 		g_bundleStiffness.store(kDefaultBundleStiffness, std::memory_order_release);
+		g_tressFxStrands.store(kDefaultTressFxStrands, std::memory_order_release);
 		g_backHairDistance.store(kDefaultBackHairDistance, std::memory_order_release);
 		g_collisionMargin.store(kDefaultCollisionMargin, std::memory_order_release);
 		g_solverSubsteps.store(kDefaultSolverSubsteps, std::memory_order_release);
@@ -745,6 +776,9 @@ namespace DynamicHairPhysics::Settings
 	float GetShortHairMotion() noexcept { return g_shortHairMotion.load(std::memory_order_acquire); }
 	void  SetShortHairMotion(float a_value) noexcept { g_shortHairMotion.store(std::clamp(a_value, kMinShortHairMotion, kMaxShortHairMotion), std::memory_order_release); }
 
+	PhysicsMode GetPhysicsMode() noexcept { return g_physicsMode.load(std::memory_order_acquire); }
+	void        SetPhysicsMode(PhysicsMode a_mode) noexcept { g_physicsMode.store(a_mode, std::memory_order_release); }
+
 	float GetBangMotion() noexcept { return g_bangMotion.load(std::memory_order_acquire); }
 	void  SetBangMotion(float a_value) noexcept { g_bangMotion.store(std::clamp(a_value, kMinBangMotion, kMaxBangMotion), std::memory_order_release); }
 
@@ -753,6 +787,9 @@ namespace DynamicHairPhysics::Settings
 
 	float GetBundleStiffness() noexcept { return g_bundleStiffness.load(std::memory_order_acquire); }
 	void  SetBundleStiffness(float a_value) noexcept { g_bundleStiffness.store(std::clamp(a_value, kMinBundleStiffness, kMaxBundleStiffness), std::memory_order_release); }
+
+	std::int32_t GetTressFxStrands() noexcept { return g_tressFxStrands.load(std::memory_order_acquire); }
+	void         SetTressFxStrands(std::int32_t a_value) noexcept { g_tressFxStrands.store(std::clamp(a_value, kMinTressFxStrands, kMaxTressFxStrands), std::memory_order_release); }
 
 	float GetBackHairDistance() noexcept { return g_backHairDistance.load(std::memory_order_acquire); }
 	void  SetBackHairDistance(float a_value) noexcept { g_backHairDistance.store(std::clamp(a_value, kMinBackHairDistance, kMaxBackHairDistance), std::memory_order_release); }

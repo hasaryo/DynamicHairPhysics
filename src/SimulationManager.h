@@ -39,6 +39,9 @@ namespace DynamicHairPhysics
 		double        solverTimeMs{ 0.0 };
 		double        skinningTimeMs{ 0.0 };
 		double        totalSimTimeMs{ 0.0 };
+		std::uint32_t hairGroups{ 0 };
+		std::uint32_t tressFxGroups{ 0 };  // of them, those the "AMD TressFX" mode moves
+		std::uint32_t tressFxStrands{ 0 };
 		std::uint32_t activeChains{ 0 };
 		std::uint32_t activeNodes{ 0 };
 		std::uint32_t activeVertices{ 0 };
@@ -120,6 +123,9 @@ namespace DynamicHairPhysics
 		// a_analysisSettingsChanged: settings that feed the hair analysis changed, so cached analyses made with the old
 		// values are dropped (each value is cached separately, so they would otherwise pile up).
 		static void               RequestFullRefresh(bool a_analysisSettingsChanged = false);
+
+		// StrandHair draws the player's hair, so DHP leaves it alone (updated each frame).
+		[[nodiscard]] static bool PlayerHasStrands() noexcept;
 		static void               WakePlayerPhysics();
 		static void               WakeAndResetPlayerPhysics();
 		static void               OnInteropPoseUpdated(RE::FormID a_actorID);

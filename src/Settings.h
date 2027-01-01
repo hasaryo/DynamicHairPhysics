@@ -33,6 +33,16 @@ namespace DynamicHairPhysics::Settings
 	[[nodiscard]] bool         IsDebugLogging() noexcept;
 	void                       SetDebugLogging(bool a_enabled) noexcept;
 
+	// [Physics] What moves the hair: this mod's own solver and its guides, or TressFX strands on the graphics card. This is what was
+	// chosen; TressFx::IsActive() tells whether it can be done.
+	enum class PhysicsMode : std::int32_t
+	{
+		kSmpLike = 0,
+		kTressFx = 1
+	};
+	[[nodiscard]] PhysicsMode GetPhysicsMode() noexcept;
+	void                      SetPhysicsMode(PhysicsMode a_mode) noexcept;
+
 	// [HairAnalysis]
 	[[nodiscard]] float       GetMinHangLength() noexcept;
 	void                      SetMinHangLength(float a_value) noexcept;
@@ -63,6 +73,9 @@ namespace DynamicHairPhysics::Settings
 	void                       SetIdleMotion(float a_value) noexcept;
 	[[nodiscard]] float        GetBundleStiffness() noexcept;
 	void                       SetBundleStiffness(float a_value) noexcept;
+	// Strands a hair gets in the "AMD TressFX" mode, at most.
+	[[nodiscard]] std::int32_t GetTressFxStrands() noexcept;
+	void                       SetTressFxStrands(std::int32_t a_value) noexcept;
 	[[nodiscard]] float        GetBackHairDistance() noexcept;
 	void                       SetBackHairDistance(float a_value) noexcept;
 	[[nodiscard]] float        GetCollisionMargin() noexcept;

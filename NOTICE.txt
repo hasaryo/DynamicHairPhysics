@@ -18,6 +18,39 @@ Third-party code and credits
   KS Hairdos SMP and are not covered by SMP Hair Auto's GPL grant) are
   included in this mod.
 
+- StrandHair - TressFX Hair Engine 1.0.0, Copyright (C) 2026 hasaryo
+  https://github.com/hasaryo/StrandHair
+  Licensed under the GNU General Public License v3.0 or later.
+  The "AMD TressFX" physics mode uses changed copies of its simulation and
+  collision code: most of src/strands, src/CharacterMesh.cpp and the shaders.
+  StrandHair itself is not included. The mode works only while it is
+  installed.
+
+- AMD TressFX 4.1, https://github.com/GPUOpen-Effects/TressFX
+  The hair simulation and the collision with signed distance fields
+  (shaders/tressfx) are changed copies of its shaders, as StrandHair has them.
+  This mod is not made or endorsed by AMD. The license of TressFX:
+
+  Copyright (c) 2020 Advanced Micro Devices, Inc. All rights reserved.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+  THE SOFTWARE.
+
 - CommonLibSSE-NG, https://github.com/alandtse/CommonLibSSE-NG
   Statically linked. Licensed under the MIT License.
 

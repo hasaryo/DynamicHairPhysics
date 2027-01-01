@@ -2,7 +2,10 @@
 
 #include "DhhCompatCore.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <memory>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -358,6 +361,88 @@ namespace
 		Require(r.pins[0] == 1.0f, "the sentinel is held even when its push is small");
 		Require(Near(r.pins[1], SmoothStep01(0.1f / kFullPinDisplacement), 1e-4f), "smaller pushes hold proportionally");
 		Require(r.fullyPinnedVerts == 1, "only the sentinel is fully held");
+	}
+
+	// DHH 1.4.0 puts its whole fit back when the first, middle or last vertex is more than 0.001 off it.
+	void Test_Dhh_WatchedVerticesAreHeldWithoutSpikes()
+	{
+		const auto h = MakeHelmetDome();
+		// A sheet of hair far below the helmet, 0.5 units between vertices, and one vertex DHH pushed: its sentinel.
+		constexpr int     kColumns = 21;
+		constexpr int     kRows = 61;
+		std::vector<Vec3> rest;
+		for (int r = 0; r < kRows; ++r) {
+			for (int c = 0; c < kColumns; ++c) {
+				rest.push_back({ static_cast<float>(c - kColumns / 2) * 0.5f, -9.0f, -15.0f - static_cast<float>(r) * 0.5f });
+			}
+		}
+		const std::size_t sentinel = 5;
+		std::vector<Vec3> fitted = rest;
+		fitted[sentinel].y += 0.4f;
+		const std::size_t n = rest.size();
+
+		DhhSettings settings;
+		const auto  older = ComputeHeadgearPins(h.bvh, h.rim, h.aabb, MakePinParams(settings, {}, false, false), rest, fitted);
+		Require(older.pins[0] == 0.0f && older.pins[n / 2] == 0.0f && older.pins[n - 1] == 0.0f, "before 1.4.0 DHH watches only its sentinel");
+
+		settings.watchesFixedVertices = true;
+		const auto params = MakePinParams(settings, {}, false, false);
+		auto       r = ComputeHeadgearPins(h.bvh, h.rim, h.aabb, params, rest, fitted);
+		Require(WatchedVertices(n) == std::array<std::size_t, 3>{ 0, n / 2, n - 1 }, "the vertices DHH checks");
+		Require(r.sentinelIndex == sentinel && r.pins[sentinel] == 1.0f, "its sentinel stays held");
+		std::size_t freeVerts = 0;
+		for (std::size_t v = 0; v < n; ++v) {
+			float nearest = 1000.0f;
+			for (const auto w : WatchedVertices(n)) {
+				Require(r.pins[w] == 1.0f, "a watched vertex is held fully");
+				nearest = (std::min)(nearest, (fitted[v] - fitted[w]).Length());
+			}
+			Require(nearest < kWatchedFadeRadius || v == sentinel || r.pins[v] == 0.0f, "hair away from them swings freely");
+			freeVerts += r.pins[v] == 0.0f ? 1 : 0;
+			const bool isEdge = v % kColumns + 1 < kColumns && v != sentinel && v + 1 != sentinel;
+			Require(!isEdge || std::abs(r.pins[v] - r.pins[v + 1]) < 0.25f, "the hold fades from vertex to vertex");
+		}
+		Require(freeVerts > n / 2, "most of the hair stays free");
+
+		// DHP's own smoothing of the fit must not move them either.
+		const auto               before = fitted;
+		std::vector<MeshEdgeRef> edges;
+		for (std::uint32_t v = 0; v + 1 < static_cast<std::uint32_t>(kColumns); ++v) {
+			edges.push_back({ v, v + 1, 0.1f });
+		}
+		(void)RefineHeadgearFit({}, {}, params, rest, edges, false, {}, {}, fitted, r);
+		Require((fitted[1] - before[1]).Length() > 0.0f, "the test needs hair beside a watched vertex to be smoothed");
+		for (const auto w : WatchedVertices(n)) {
+			Require(fitted[w].x == before[w].x && fitted[w].y == before[w].y && fitted[w].z == before[w].z, "a watched vertex keeps DHH's exact position");
+		}
+		Require(ComputeHeadgearPins(h.bvh, h.rim, h.aabb, params, {}, {}).pins.empty(), "a hair without vertices is no trouble");
+	}
+
+	// What a big armor's collar pushes through the helmet from inside goes back to where DHH would have put it.
+	void Test_Dhh_HelmetKeepsLooseHairInside()
+	{
+		const auto       h = MakeHelmetDome();
+		const float      tHit = CrownHitT(h);
+		const HelmetWall wall{ std::make_shared<const TriangleBVH>(h.bvh), {}, 0.45f };
+
+		Require(Near(wall.Room(CrownDir() * (tHit - 2.0f)), 2.0f, 1e-3f), "the room left inside is the way to the helmet");
+		Require(wall.Room(CrownDir() * (tHit + 1.0f)) < 0.0f, "hair outside is not inside");
+		Require(wall.Room({ 0.0f, -8.0f, -20.0f }) < 0.0f, "hair below the helmet is not inside either");
+
+		Vec3 through = CrownDir() * (tHit + 3.0f);
+		wall.Keep(through);
+		Require((through - CrownDir() * (tHit - 0.45f)).Length() < 1e-3f, "hair pushed through goes back inside, as far as DHH puts it");
+		Vec3 near = CrownDir() * (tHit - 0.2f);
+		wall.Keep(near);
+		Require((near - CrownDir() * (tHit - 0.45f)).Length() < 1e-3f, "hair keeps its distance from the helmet");
+		for (const Vec3 untouched : { CrownDir() * (tHit - 1.0f), Vec3{ 0.0f, -8.0f, -20.0f }, Vec3{} }) {
+			Vec3 at = untouched;
+			wall.Keep(at);
+			Require(at.x == untouched.x && at.y == untouched.y && at.z == untouched.z, "hair with room, and hair below the helmet, stays where it is");
+		}
+		Vec3 bare = through;
+		HelmetWall{}.Keep(bare);
+		Require(bare.x == through.x && HelmetWall{}.Room(through) < 0.0f, "no helmet holds nothing");
 	}
 
 	void Test_Dhh_UnknownRestLocksFeatherBand()
@@ -744,6 +829,8 @@ int RunDhhCompatTests()
 		{ "Dhh_PinParamsFollowDhhSettings", Test_Dhh_PinParamsFollowDhhSettings },
 		{ "Dhh_PinsHoldDhhFitAndFreeTheRest", Test_Dhh_PinsHoldDhhFitAndFreeTheRest },
 		{ "Dhh_SentinelAlwaysPinned", Test_Dhh_SentinelAlwaysPinned },
+		{ "Dhh_WatchedVerticesAreHeldWithoutSpikes", Test_Dhh_WatchedVerticesAreHeldWithoutSpikes },
+		{ "Dhh_HelmetKeepsLooseHairInside", Test_Dhh_HelmetKeepsLooseHairInside },
 		{ "Dhh_UnknownRestLocksFeatherBand", Test_Dhh_UnknownRestLocksFeatherBand },
 		{ "Dhh_SurfaceSlackEscalation", Test_Dhh_SurfaceSlackEscalation },
 		{ "Dhh_HoodModeTrimAndFalloff", Test_Dhh_HoodModeTrimAndFalloff },

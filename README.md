@@ -27,10 +27,12 @@ Universal SKSE plugin (CommonLibSSE-NG) that adds native, real-time hair physics
 - Live skeleton collision bone caching (`Head`, `Neck`, `Spine2`, `Spine1`, `L/R Clavicle`, `L/R UpperArm`, `L/R Forearm`) and live `kFace` head ellipsoid fitting.
 - Clean `DynamicHelmetHair` interoperability contract (`HeadgearInterop`) with safe fallback for legacy builds.
 - In-game SKSE Menu Framework (SMF) settings & live Phase 1 inspection panel.
+- Two physics modes: "SMP like" (default) is the built-in solver. "AMD TressFX" finds strands along every lock of the same hair and moves them with TressFX physics on the graphics card. That mode works only while the mod StrandHair - TressFX Hair Engine is installed. `iTressFxStrands` (100 to 5000, default 1000) sets how many strands a hair gets at most.
+- For mods that keep hair out of armor: `DynamicHairPhysics.dll` exports `bool DynamicHairPhysics_IsHandlingActor(RE::Actor*)`, which is true while the "AMD TressFX" mode keeps that actor's hair out of armor itself.
 
 ## Building
 
-Requires [XMake](https://xmake.io) 3.0.0+ and an MSVC C++23 toolchain. Reuses CommonLibSSE-NG from `lib/commonlibsse-ng` or `../../HairHelmetFix/lib/commonlibsse-ng`.
+Requires [XMake](https://xmake.io) 3.0.0+, an MSVC C++23 toolchain and the Windows SDK (its `fxc.exe` compiles the shaders). Reuses CommonLibSSE-NG from `lib/commonlibsse-ng` or `../../HairHelmetFix/lib/commonlibsse-ng`.
 
 ```bat
 xmake f -m release -o build/ng --skyrim_se=y --skyrim_ae=y --skyrim_vr=y -y
@@ -49,6 +51,8 @@ With `bDebugLogging = true` in `DynamicHairPhysics.ini` (off by default; turn it
 Dynamic Hair Physics is licensed under the [GNU General Public License v3.0 or later](LICENSE.txt), with the CommonLibSSE-NG Modding Exception ([EXCEPTIONS.md](EXCEPTIONS.md)).
 
 - **[SMP Hair Auto](https://github.com/traugdor/SMP-Hair-Auto)**, Copyright (C) 2026 traugdor, GPL-3.0-or-later. The hair segmentation and rigging logic in `src/HairAnalyzer.cpp` contains code and constants ported from SMP Hair Auto. Those portions remain under GPL-3.0-or-later. Dynamic Hair Physics is a separate SKSE plugin, not a version of SMP Hair Auto, and is not made or endorsed by its author. No SMP Hair Auto BodySlide collision assets are included.
+- **[StrandHair - TressFX Hair Engine](https://github.com/hasaryo/StrandHair)**, Copyright (C) 2026 hasaryo, GPL-3.0-or-later. The "AMD TressFX" physics mode uses changed copies of its simulation and collision code (most of `src/strands`, `src/CharacterMesh.cpp` and `shaders`).
+- **[AMD TressFX 4.1](https://github.com/GPUOpen-Effects/TressFX)**, Copyright (c) 2020 Advanced Micro Devices, Inc., MIT License. `shaders/tressfx` holds changed copies of its shaders, as StrandHair has them. This mod is not made or endorsed by AMD.
 - **[CommonLibSSE-NG](https://github.com/alandtse/CommonLibSSE-NG)** by alandtse and contributors, MIT License. Statically linked.
 - **SKSE Menu Framework** API header (`src/SKSEMenuFramework.h`), used only for the optional in-game menu. SKSE Menu Framework itself is not included.
 

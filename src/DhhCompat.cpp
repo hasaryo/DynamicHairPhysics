@@ -19,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <sstream>
 #include <string_view>
@@ -239,8 +240,42 @@ namespace DynamicHairPhysics::DhhCompat
 			return false;
 		}
 
-		// DHH ComputeHeadgear3DFingerprint
-		std::uint64_t ComputeHeadgear3DFingerprint(RE::Actor* a_actor, const RE::TESObjectARMO* a_headgear)
+		// The mesh a piece of headgear draws, as DHH 1.4.0 tells it (ComputeHeadgear3DFingerprint, meshHash): Weapon and
+		// Armor Destruction dents and breaks a worn helmet by giving the same geometry another skin partition.
+		void MixHeadgearMesh(RE::NiAVObject* a_clone, const std::function<void(std::uint64_t)>& a_mix)
+		{
+			RE::BSVisit::TraverseScenegraphGeometries(a_clone, [&](RE::BSGeometry* a_geom) {
+				const auto* skinInst = a_geom ? a_geom->GetGeometryRuntimeData().skinInstance.get() : nullptr;
+				const auto* skinPart = skinInst ? skinInst->skinPartition.get() : nullptr;
+				const auto* parts = skinPart ? skinPart->partitions.data() : nullptr;
+				if (!parts) {
+					return RE::BSVisit::BSVisitControl::kContinue;
+				}
+				a_mix(reinterpret_cast<std::uintptr_t>(skinPart));
+				a_mix(skinPart->vertexCount);
+				const std::uint32_t numParts = (std::min)(skinPart->numPartitions, 256u);
+				if (auto* td = numParts > 0 ? parts[0].buffData : nullptr; td && td->rawVertexData && skinPart->vertexCount > 0) {
+					auto                vertexDesc = td->vertexDesc;
+					const std::uint32_t stride = vertexDesc.GetSize();
+					const std::uint32_t lastVertex = skinPart->vertexCount - 1;
+					if (std::array<std::uint32_t, 3> position{}; stride >= sizeof(position)) {
+						for (const std::uint32_t v : { 0u, lastVertex / 2, lastVertex }) {
+							std::memcpy(position.data(), td->rawVertexData + static_cast<std::size_t>(v) * stride, sizeof(position));
+							for (const auto word : position) {
+								a_mix(word);
+							}
+						}
+					}
+				}
+				for (std::uint32_t p = 0; p < numParts; ++p) {
+					a_mix(parts[p].triangles);
+				}
+				return RE::BSVisit::BSVisitControl::kContinue;
+			});
+		}
+
+		// DHH ComputeHeadgear3DFingerprint. a_withMesh: DHH 1.4.0 and later also fit again when the mesh changes.
+		std::uint64_t ComputeHeadgear3DFingerprint(RE::Actor* a_actor, const RE::TESObjectARMO* a_headgear, bool a_withMesh)
 		{
 			std::uint64_t hash = 0xcbf29ce484222325ULL;
 			if (!a_actor || !a_headgear) {
@@ -254,6 +289,7 @@ namespace DynamicHairPhysics::DhhCompat
 				hash ^= a_val;
 				hash *= 0x100000001b3ULL;
 			};
+			const RE::NiAVObject* lastClone = nullptr;  // headgear in several slots can share one clone
 			for (std::uint32_t i = 0; i < RE::BIPED_OBJECTS::kEditorTotal; ++i) {
 				const auto& bipObj = biped->objects[i];
 				if (bipObj.item != a_headgear) {
@@ -265,6 +301,10 @@ namespace DynamicHairPhysics::DhhCompat
 				mix(reinterpret_cast<std::uintptr_t>(bipObj.addon));
 				mix(reinterpret_cast<std::uintptr_t>(clone));
 				mix(static_cast<std::uint64_t>(visible));
+				if (a_withMesh && visible && clone != lastClone) {  // hidden headgear keeps its fit until it shows again
+					lastClone = clone;
+					MixHeadgearMesh(clone, mix);
+				}
 			}
 			return hash;
 		}
@@ -521,7 +561,8 @@ namespace DynamicHairPhysics::DhhCompat
 			}
 		}
 
-		// DHH ExtractHelmetTrianglesInHeadSpace
+		// DHH ExtractHelmetTrianglesInHeadSpace. Like DHH 1.4.0 it leaves out see-through effect layers, such as the shadow
+		// behind the eye holes of the male Iron Helmet: they do not hold hair in. Headgear made of nothing else is used.
 		std::vector<Core::Triangle> ExtractHelmetTriangles(
 			RE::Actor*               a_actor,
 			const RE::TESObjectARMO* a_headgear,
@@ -530,6 +571,9 @@ namespace DynamicHairPhysics::DhhCompat
 			Core::Aabb&              a_outAabb)
 		{
 			std::vector<Core::Triangle> tris;
+			std::vector<Core::Triangle> effectTris;
+			Core::Aabb                  effectAabb;
+			const bool                  splitEffects = GetSettings().watchesFixedVertices;
 			if (!a_actor || !a_headgear) {
 				return tris;
 			}
@@ -557,9 +601,21 @@ namespace DynamicHairPhysics::DhhCompat
 					if (!FindHeadBoneSkinToBone(a_geom, a_liveNodes, skinToHeadBone)) {
 						return RE::BSVisit::BSVisitControl::kContinue;
 					}
-					ExtractShapeTriangles(a_geom, skinToHeadBone, a_filterBodySlotTriangles, seenTriShapes, tris, a_outAabb);
+					const bool isEffect = splitEffects &&
+					                      netimmerse_cast<RE::BSEffectShaderProperty*>(a_geom->GetGeometryRuntimeData().shaderProperty.get()) != nullptr;
+					ExtractShapeTriangles(
+						a_geom,
+						skinToHeadBone,
+						a_filterBodySlotTriangles,
+						seenTriShapes,
+						isEffect ? effectTris : tris,
+						isEffect ? effectAabb : a_outAabb);
 					return RE::BSVisit::BSVisitControl::kContinue;
 				});
+			}
+			if (tris.empty() && !effectTris.empty()) {
+				a_outAabb = effectAabb;
+				return effectTris;
 			}
 			return tris;
 		}
@@ -662,8 +718,11 @@ namespace DynamicHairPhysics::DhhCompat
 		}
 
 		Core::DhhSettings base;
-		std::string       text;
-		const bool        hasMain = ReadWholeFile(kDhhIniPath, text);
+		// This export came with 1.4.0, together with the closer watch on the hair (HairBaseTracking.h).
+		const HMODULE dhh = ::GetModuleHandleW(L"DynamicHelmetHair.dll");
+		base.watchesFixedVertices = dhh && ::GetProcAddress(dhh, "DHH_IsHandlingActor") != nullptr;
+		std::string text;
+		const bool  hasMain = ReadWholeFile(kDhhIniPath, text);
 		if (hasMain) {
 			Core::ParseDhhIni(text, base);
 		}
@@ -686,7 +745,7 @@ namespace DynamicHairPhysics::DhhCompat
 		g_settingsRevision.fetch_add(1, std::memory_order_acq_rel);
 
 		logs::info(
-			"[DhhCompat] Dynamic Helmet Hair detected; companion mode mirrors its settings (ini={}, bEnabled={}, fPushMargin={:.2f}, fRimFeatherHeight={:.2f}, iHoodHairMode={}, fHoodDrapeThresholdZ={:.1f}, forceHide={}, forceShow={}, wigTokens={})",
+			"[DhhCompat] Dynamic Helmet Hair detected; companion mode mirrors its settings (ini={}, bEnabled={}, fPushMargin={:.2f}, fRimFeatherHeight={:.2f}, iHoodHairMode={}, fHoodDrapeThresholdZ={:.1f}, forceHide={}, forceShow={}, wigTokens={}, closeWatch={})",
 			hasMain ? "found" : "defaults",
 			merged.enabled,
 			merged.pushMargin,
@@ -695,7 +754,8 @@ namespace DynamicHairPhysics::DhhCompat
 			merged.hoodDrapeThresholdZ,
 			merged.forceHideTokens.size(),
 			merged.forceShowTokens.size(),
-			merged.wigKeywordTokens.size());
+			merged.wigKeywordTokens.size(),
+			merged.watchesFixedVertices);
 	}
 
 	bool IsInstalled() noexcept
@@ -851,7 +911,7 @@ namespace DynamicHairPhysics::DhhCompat
 		}
 
 		if (view.activeHeadgear) {
-			view.headgear3DFingerprint = ComputeHeadgear3DFingerprint(a_actor, view.activeHeadgear);
+			view.headgear3DFingerprint = ComputeHeadgear3DFingerprint(a_actor, view.activeHeadgear, GetSettings().watchesFixedVertices);
 		}
 
 		std::uint64_t hash = 0xcbf29ce484222325ULL;

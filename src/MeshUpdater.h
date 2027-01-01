@@ -1,13 +1,16 @@
 #pragma once
 
+#include "DhhCompatCore.h"
 #include "HairAnalyzer.h"
 #include "MathTypes.h"
 #include "PhysicsSolver.h"
 #include "StaticHairMesh.h"
+#include "StrandTracer.h"
 
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -67,6 +70,15 @@ namespace DynamicHairPhysics::MeshUpdater
 		const void*                                                               rigidZoneAsset{ nullptr };
 		std::size_t                                                               rigidZoneActiveCount{ 0 };
 		bool                                                                      rigidZoneWritten{ false };
+		// The "AMD TressFX" mode: which vertices strands move (1), and what the last write was made of.
+		enum class StrandWrite : std::uint8_t
+		{
+			kNone,
+			kPartly,  // blended with what the guides make of them
+			kOnly     // the guides move nothing
+		};
+		std::vector<std::uint8_t>                                                 onStrands, workOnStrands;
+		StrandWrite                                                               strandWrite{ StrandWrite::kNone };
 
 		// Phase 4 DynamicHelmetHair interop fitted pose + interior pin mask
 		bool                    interopActive{ false };
@@ -76,6 +88,18 @@ namespace DynamicHairPhysics::MeshUpdater
 		std::vector<Math::Vec3> rawDhhFittedSkinPositions; // DHH's untouched buffer (for re-apply detection & re-refinement)
 		std::vector<float>      headgearPinWeights;
 		std::vector<float>      fittedSkullSignedDist;
+		DhhCompat::Core::HelmetWall helmetWall;
+		std::vector<float>          helmetRoom;  // of each vertex, as fitted: how far it can move and still be inside. Negative: it is not
+		std::uint32_t           fitSerial{ 0 };  // which fit this is: no two are ever the same
+		// Whether this mesh is fitted the way the mesh it repeats is, and the fits of both that was found out for.
+		struct SameFit
+		{
+			const void*   source{ nullptr };
+			std::uint32_t sourceFit{ 0 };
+			std::uint32_t fit{ 0 };
+			bool          same{ false };
+		};
+		SameFit                 sameFit;
 		std::uint32_t           interopPinnedVerts{ 0 };
 		std::uint32_t           interopSimulatedVerts{ 0 };
 
@@ -181,15 +205,34 @@ namespace DynamicHairPhysics::MeshUpdater
 		const std::vector<Math::Vec3>& a_fittedSkinPositions,
 		const std::vector<float>&      a_headgearPinWeights,
 		bool                           a_isHoodMode,
-		const std::vector<Math::Vec3>* a_rawDhhSkinPositions = nullptr);
+		const std::vector<Math::Vec3>* a_rawDhhSkinPositions = nullptr,
+		DhhCompat::Core::HelmetWall    a_helmet = {});
 
 	void ClearInteropOverride(RE::FormID a_actorID);
+
+	// What SetInteropOverride() was given last. False when there is no fit on the shape.
+	[[nodiscard]] bool TryGetFit(
+		RE::FormID                   a_actorID,
+		const RE::BSTriShape*        a_shape,
+		std::vector<Math::Vec3>&     a_outHeadPositions,
+		std::vector<float>&          a_outPinWeights);
 
 	void CalibrateActorBodyRest(
 		RE::FormID                  a_actorID,
 		const Physics::ColliderSet& a_neutralRestColliders,
 		bool                        a_forceRecalibrate = false);
 
+	// Vertices that hang on strands, which were moved elsewhere (the "AMD TressFX" physics mode).
+	struct PlacedVertices
+	{
+		std::span<const Strands::TracedHair::Moved> vertices;    // of this mesh, and which of places each is at
+		std::span<const Strands::Vec4>              places;      // in head-bone space
+		std::size_t                                 of{ 0 };     // how many vertices the mesh had when the strands were found
+		float                                       share{ 1 };  // 0..1: how far they have taken over from the guides
+	};
+
+	// a_placed: at a share of 1 the guides are not needed, and a_segTransforms can be anything. The headgear's hold on a vertex
+	// counts for strands as it does for guides: what it holds fully stays exactly where Dynamic Helmet Hair put it.
 	ApplyResult ApplySimulatedPose(
 		RE::FormID                                    a_actorID,
 		RE::BSTriShape*                               a_shape,
@@ -200,12 +243,14 @@ namespace DynamicHairPhysics::MeshUpdater
 		const Physics::ColliderSet&                   a_colliders,
 		bool                                          a_enableCollisions,
 		bool                                          a_enableMultiBoneComp,
-		float                                         a_collisionMargin = 0.40f);
+		float                                         a_collisionMargin = 0.40f,
+		const PlacedVertices*                         a_placed = nullptr);
 
 	// A mesh that repeats a_source vertex for vertex (AnalyzedHairAsset::indexDuplicate) takes the motion just
 	// written to it instead of skinning and colliding every vertex again: each vertex moves by its source vertex's
-	// offset. Sets mirrorUnsupported when the shapes do not line up (or a DHH fit is held): call
-	// ApplySimulatedPose then.
+	// offset. Under a DHH fit it does that from the fitted pose, and what the headgear holds fully stays exactly where
+	// DHH put it. Sets mirrorUnsupported when the shapes do not line up or are not fitted alike: call ApplySimulatedPose
+	// then.
 	ApplyResult MirrorSimulatedPose(
 		RE::FormID                         a_actorID,
 		const RE::BSTriShape*              a_source,

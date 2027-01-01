@@ -219,8 +219,26 @@ namespace DynamicHairPhysics::Physics
 
 	struct EdgeRelaxScratch
 	{
-		// Vertex -> incident edges (CSR), built once per edge list, so a relax only visits the edges around the
-		// collided vertices instead of every edge of the mesh.
+		// The mesh's edges, sorted into pieces that share no vertex (separate locks and cards; small ones are put
+		// together), each in mesh order. No piece can affect another, so they are relaxed across cores. A piece's
+		// edges start at a multiple of 64, so that the bits below of two pieces are never in the same word.
+		struct Piece
+		{
+			std::uint32_t firstEdge{ 0 };
+			std::uint32_t endEdge{ 0 };
+			// Reused from one relax to the next.
+			std::vector<std::uint32_t> pushed;
+			std::vector<std::uint32_t> ringVerts;
+			std::vector<std::uint32_t> activeVerts;
+			std::vector<std::uint32_t> nudged;     // ring vertices with an arc nudge in the current pass
+			std::vector<std::uint32_t> passMoved;  // the vertices moved in it, which are put back outside the colliders
+			std::vector<std::uint32_t> movedVerts;
+		};
+		std::vector<Piece>              pieces;
+		std::vector<Analysis::MeshEdge> edges;
+		std::vector<std::uint32_t>      pieceOf;  // of each vertex
+		std::vector<std::uint32_t>      busy;     // the pieces that have a pushed vertex
+		// Vertex -> incident edges (CSR). All of this is built once per edge list.
 		const void*                adjEdgesKey{ nullptr };
 		std::size_t                adjEdgeCount{ 0 };
 		std::size_t                adjVertCount{ 0 };
@@ -230,24 +248,17 @@ namespace DynamicHairPhysics::Physics
 		// Generation marks: a vertex is in the current relax when its mark equals markStamp (no clearing).
 		std::vector<std::uint32_t> vertMark;
 		std::uint32_t              markStamp{ 0 };
-		std::vector<std::uint32_t> seeds;
-		std::vector<std::uint32_t> ringVerts;
 		std::vector<std::uint8_t>  movedFlag;
 		// One bit per edge: the edges this relax works on, and those to measure in this pass and the next.
 		std::vector<std::uint64_t> activeBits;
 		std::vector<std::uint64_t> curBits;
 		std::vector<std::uint64_t> nextBits;
-		std::vector<std::uint32_t> activeVerts;
-		std::vector<std::uint32_t> movedVerts;
 		std::vector<float>         restZt;
 		std::vector<float>         arcNudge;
 		std::vector<Math::Vec3>    arcDir;
-		std::vector<std::uint32_t> nudged;  // ring vertices with an arc nudge in the current pass
-		// The vertices moved in the current pass (marked with its stamp), which are put back outside the colliders.
-		std::vector<std::uint32_t> passMark;
-		std::vector<std::uint32_t> passMoved;
-		std::vector<std::uint8_t>  reprojChanged;
+		std::vector<std::uint32_t> passMark;  // the pass that last moved each vertex
 		std::uint32_t              passStamp{ 0 };
+		std::vector<std::uint32_t> movedVerts;
 	};
 
 	using ReprojectVertexFn = void (*)(void* a_ctx, std::uint32_t a_vertIdx, Math::Vec3& a_ioHeadPos);
@@ -256,7 +267,8 @@ namespace DynamicHairPhysics::Physics
 	// Early-outs at near-zero cost when no active edge exceeds stretch threshold; locks zero-mobility
 	// vertices (scalp, DHH-pinned, sentinel) and re-projects moved vertices outside colliders each pass.
 	// Works within three rings of the pushed vertices that have an over-stretched edge, and runs up to
-	// a_maxPasses passes, stopping early once a pass takes less than a tenth off the remaining stretch.
+	// a_maxPasses passes, stopping early once a pass takes less than a tenth off the remaining stretch. Separate pieces
+	// of the mesh are relaxed at the same time and stop on their own, so a_reprojectFn is called from several threads.
 	bool RelaxCollisionEdgeStretch(
 		std::vector<Math::Vec3>&                 a_ioHeadPos,
 		const std::vector<Math::Vec3>&           a_restHeadPos,
@@ -302,6 +314,8 @@ namespace DynamicHairPhysics::Physics
 		// How far back hair hangs from the back: 1 = where it was modeled relative to the head, 0 = settled on the
 		// live back. Collision clearance applies on top either way.
 		float         backHairDistance{ 1.0f };
+		// Strands the "AMD TressFX" mode finds in a hair, at most. The solver itself has no use for it.
+		std::uint32_t strands{ 1000 };
 		std::uint32_t maxSubsteps{ 4 };
 		std::uint32_t solverIterations{ 4 };
 		float         sleepThreshold{ 0.35f };

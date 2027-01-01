@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace
@@ -2511,6 +2512,64 @@ namespace
 		}
 	}
 
+	// The relax works on separate locks at the same time: each has to come out as it does on its own.
+	void Test_Physics_RelaxKeepsSeparateLocksApart()
+	{
+		const DenseDrape  d = MakeDenseDrape();  // two sheets that share no vertex
+		const std::size_t n = d.rest.size();
+		const std::size_t half = n / 2;
+		struct Ctx
+		{
+			const DenseDrape* d;
+			std::size_t       first;
+		};
+		const auto reproj = [](void* a_raw, std::uint32_t a_v, Vec3& a_ioP) {
+			const auto*       c = static_cast<const Ctx*>(a_raw);
+			const std::size_t v = c->first + a_v;
+			(void)ClampDrapeToBody(c->d->col, c->d->weight[v], c->d->side[v], kDrapeMargin, a_ioP);
+		};
+		std::array<std::vector<MeshEdge>, 2> edges;
+		for (const auto& e : d.edges) {
+			const std::size_t s = e.u < half ? 0 : 1;
+			Require((e.v < half ? 0u : 1u) == s, "The two sheets must not be connected");
+			const auto first = static_cast<std::uint32_t>(s * half);
+			edges[s].push_back({ e.u - first, e.v - first, e.restLen });
+		}
+
+		EdgeRelaxScratch                together;
+		std::array<EdgeRelaxScratch, 2> alone;
+		std::vector<Vec3>               pushed;
+		std::vector<std::uint8_t>       collided(n);
+		std::size_t                     moved = 0;
+		for (int f = 0; f < 40; ++f) {
+			DenseDrapePose(d, static_cast<float>(f) / 20.0f, pushed);
+			for (std::size_t i = 0; i < n; ++i) {
+				collided[i] = ClampDrapeToBody(d.col, d.weight[i], d.side[i], kDrapeMargin, pushed[i]) ? 1 : 0;
+			}
+			auto both = pushed;
+			Ctx  ctx{ &d, 0 };
+			(void)RelaxCollisionEdgeStretch(
+				both, d.rest, d.weight, d.side, d.edges, collided, d.col.torsoOrigin, d.col.torsoFwd, d.col.torsoRight, d.col.torsoUp, reproj, &ctx, together);
+			std::size_t movedAlone = 0;
+			for (std::size_t s = 0; s < 2; ++s) {
+				const auto part = [&](const auto& a_all) { return std::remove_cvref_t<decltype(a_all)>(a_all.begin() + s * half, a_all.begin() + (s + 1) * half); };
+				auto       one = part(pushed);
+				Ctx        own{ &d, s * half };
+				(void)RelaxCollisionEdgeStretch(
+					one, part(d.rest), part(d.weight), part(d.side), edges[s], part(collided), d.col.torsoOrigin, d.col.torsoFwd, d.col.torsoRight, d.col.torsoUp, reproj, &own, alone[s]);
+				movedAlone += alone[s].movedVerts.size();
+				for (std::size_t i = 0; i < half; ++i) {
+					const Vec3& a = one[i];
+					const Vec3& b = both[s * half + i];
+					Require(a.x == b.x && a.y == b.y && a.z == b.z, "A lock relaxed next to another one must come out as it does alone");
+				}
+			}
+			Require(together.movedVerts.size() == movedAlone, "Every moved vertex must be reported once");
+			moved += movedAlone;
+		}
+		Require(moved > 0, "The sheets must tear for this to mean anything");
+	}
+
 	void Test_Physics_DenseDrapedSheetRelaxBenchmark()
 	{
 		const DenseDrape d = MakeDenseDrape();
@@ -3182,6 +3241,7 @@ int RunPhysicsSolverTests()
 		{ "Physics_RestDrapeInBindFrameNoFrontFloatOrBackClip", Test_Physics_RestDrapeInBindFrameNoFrontFloatOrBackClip },
 		{ "Physics_SmoothCapsuleProjectionNoCliffOrSideStep", Test_Physics_SmoothCapsuleProjectionNoCliffOrSideStep },
 		{ "Physics_CollisionEdgeRelaxationEliminatesShoulderRip", Test_Physics_CollisionEdgeRelaxationEliminatesShoulderRip },
+		{ "Physics_RelaxKeepsSeparateLocksApart", Test_Physics_RelaxKeepsSeparateLocksApart },
 		{ "Physics_DenseDrapedSheetRelaxBenchmark", Test_Physics_DenseDrapedSheetRelaxBenchmark },
 		{ "Physics_HelmetShellDoesNotPushInteriorNodesOutward", Test_Physics_HelmetShellDoesNotPushInteriorNodesOutward },
 		{ "Physics_FinalizeTorsoGridRejectsPauldronHornsAndPreservesCollars", Test_Physics_FinalizeTorsoGridRejectsPauldronHornsAndPreservesCollars },

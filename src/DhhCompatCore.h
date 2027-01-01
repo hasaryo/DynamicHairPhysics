@@ -8,8 +8,8 @@
 //
 // Everything here is ported from Dynamic Helmet Hair 1.3.4 (src/Settings.cpp, src/HairSolver.cpp,
 // Copyright (C) 2026 hasaryo, GPL-3.0-or-later) and must stay in step with it.
-// Compared with 1.3.8: nothing mirrored here has changed. Its experimental iCircletMode (off by default), which fits
-// hair to circlets, is not mirrored yet.
+// Compared with 1.4.0: it watches three more vertices of each hair (WatchedVertices) and fits again when the mesh of the
+// worn helmet changes. Its experimental iCircletMode (off by default), which fits hair to circlets, is not mirrored yet.
 
 #include "MathTypes.h"
 
@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -44,6 +45,8 @@ namespace DynamicHairPhysics::DhhCompat::Core
 		float        hoodCutBackOffsetY{ -1.5f };
 		float        hoodCutBackOffsetZ{ -1.5f };
 		float        hoodCutFarBackOffsetY{ -6.0f };
+
+		bool watchesFixedVertices{ false };  // not a setting: DHH 1.4.0 and later (see WatchedVertices)
 
 		std::vector<std::string> forceHideTokens;  // lower-case
 		std::vector<std::string> forceShowTokens;  // lower-case
@@ -125,6 +128,20 @@ namespace DynamicHairPhysics::DhhCompat::Core
 		std::vector<Node>     _nodes;
 	};
 
+	// The inner side of the helmet hair is worn under. The physics push hair around inside it, and a big armor's collar
+	// pushes hair at the nape right through its back, so what DHH left inside is kept inside.
+	struct HelmetWall
+	{
+		std::shared_ptr<const TriangleBVH> helmet;
+		Vec3                               origin{};         // of DHH's rays
+		float                              margin{ 0.45f };  // how far inside DHH puts hair
+
+		// How far a_pos is from the helmet along DHH's ray. Negative when it is outside, or when there is no helmet that way.
+		[[nodiscard]] float Room(const Vec3& a_pos) const noexcept;
+		// Moves a_ioPos back inside as DHH would.
+		void Keep(Vec3& a_ioPos) const noexcept;
+	};
+
 	struct RimProfile
 	{
 		static constexpr std::size_t kBins = 180;
@@ -179,6 +196,16 @@ namespace DynamicHairPhysics::DhhCompat::Core
 	// ---------------------------------------------------------------------------------------------
 	// Headgear pins
 	// ---------------------------------------------------------------------------------------------
+
+	// DHH 1.4.0 and later put their whole fit back whenever the first, middle or last vertex of a hair is more than a
+	// thousandth of a unit off it, as well as the sentinel (HairBaseTracking.h, CheckedVertices).
+	[[nodiscard]] std::array<std::size_t, 3> WatchedVertices(std::size_t a_vertexCount) noexcept;
+
+	// Hair this close to a watched vertex is held with it, and up to the second distance less and less: a single held
+	// vertex in moving hair would show as a spike.
+	inline constexpr float kWatchedHoldRadius = 0.75f;
+	inline constexpr float kWatchedFadeRadius = 5.0f;
+
 	struct PinParams
 	{
 		Vec3  origin{};
@@ -192,6 +219,7 @@ namespace DynamicHairPhysics::DhhCompat::Core
 		// How far past (distance + margin) a helmet hit still counts as "at the surface". DHH puts a pushed
 		// vertex exactly at (hit - margin); the companion raises this when DHH keeps re-applying its fit.
 		float surfaceSlack{ 0.05f };
+		bool  holdWatched{ false };  // DHH watches WatchedVertices too
 	};
 
 	[[nodiscard]] PinParams MakePinParams(

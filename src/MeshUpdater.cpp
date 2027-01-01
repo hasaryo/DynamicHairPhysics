@@ -45,6 +45,7 @@ namespace DynamicHairPhysics::MeshUpdater
 		std::unordered_map<RE::FormID, std::shared_ptr<ActorSignals>> g_actorSignals;  // guarded by g_meshMutex
 		std::atomic<std::uint64_t>                                 g_totalVisibleCallbacks{ 0 };
 		std::atomic<std::uint64_t>                                 g_totalOverwriteGuards{ 0 };
+		std::uint32_t                                              g_lastFitSerial{ 0 };  // guarded by g_meshMutex
 
 		const char* SafeStr(const char* a_str)
 		{
@@ -171,6 +172,80 @@ namespace DynamicHairPhysics::MeshUpdater
 			return false;
 		}
 
+		// Stock DHH only writes hair it holds a fit on (fit, re-apply); its restores come with a head-slot change,
+		// which hands over on its own. Without an adopted fit a rewrite is not DHH's, so it is overwritten.
+		[[nodiscard]] bool RewrittenByOthersLocked(RE::BSTriShape* a_shape, const DynamicHairBackup& a_backup, ActorSignals& a_signals, ApplyResult& a_res)
+		{
+			if (a_backup.staticMesh || !a_backup.interopActive || a_backup.baselineVec4.size() != a_backup.vertexCount) {
+				return false;
+			}
+			auto& dynData = PositionDataOf(a_shape, a_backup);
+			RE::BSSpinLockGuard locker(dynData.lock);
+			const auto*         floats = static_cast<const float*>(dynData.dynamicData);
+			if (HasLiveData(a_shape, a_backup) && !DataMatchesBaselineXyzLocked(floats, a_backup)) {
+				if (DataMatchesPristineLocked(floats, a_backup)) {
+					// The game put the hair's own pose back; DHH re-fits it at render. Keep writing.
+				} else if (DataMatchesFittedLocked(floats, a_backup)) {
+					// DHH re-applied the fit DHP adopted: harmless, but counted so the pins can be tightened.
+					a_res.dhhReapplied = true;
+					a_signals.dhhReapplies.fetch_add(1, std::memory_order_acq_rel);
+				} else if (!a_signals.foreignTolerated.load(std::memory_order_acquire)) {
+					// Someone (normally DHH re-fitting) rewrote the hair: never overwrite that, hand over instead.
+					static std::atomic<std::uint32_t> s_logged{ 0 };
+					if (s_logged.fetch_add(1, std::memory_order_relaxed) < 6) {
+						std::uint32_t moved = 0;
+						float         maxDelta = 0.0f;
+						for (std::uint32_t i = 0; i < a_backup.vertexCount; ++i) {
+							const auto& b = a_backup.baselineVec4[i];
+							const float dx = floats[i * 4 + 0] - b[0];
+							const float dy = floats[i * 4 + 1] - b[1];
+							const float dz = floats[i * 4 + 2] - b[2];
+							const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+							if (d > 1e-4f) {
+								++moved;
+								maxDelta = (std::max)(maxDelta, d);
+							}
+						}
+						logs::info(
+							"[MeshUpdater] '{}' was rewritten by another writer: {}/{} verts moved (max {:.3f})",
+							a_backup.shapeName,
+							moved,
+							a_backup.vertexCount,
+							maxDelta);
+					}
+					a_res.foreignWrite = true;
+					a_signals.foreignPending.store(true, std::memory_order_release);
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// Both meshes are the same hair, vertex for vertex. DHH fits them alike as well unless they lie a little apart.
+		[[nodiscard]] bool FittedAlikeLocked(const DynamicHairBackup& a_source, DynamicHairBackup& a_backup)
+		{
+			auto& known = a_backup.sameFit;
+			if (known.source == &a_source && known.sourceFit == a_source.fitSerial && known.fit == a_backup.fitSerial) {
+				return known.same;
+			}
+			known = { &a_source, a_source.fitSerial, a_backup.fitSerial, false };
+			const std::size_t n = a_backup.vertexCount;
+			if (a_source.fittedSkinPositions.size() != n || a_backup.fittedSkinPositions.size() != n ||
+			    a_source.headgearPinWeights.size() != n || a_backup.headgearPinWeights.size() != n) {
+				return false;
+			}
+			constexpr float kTol = 0.05f;
+			for (std::size_t v = 0; v < n; ++v) {
+				const Math::Vec3 theirs = a_source.fittedSkinPositions[v] - a_source.originalPositions[v];
+				const Math::Vec3 ours = a_backup.fittedSkinPositions[v] - a_backup.originalPositions[v];
+				if (!((ours - theirs).LengthSq() <= kTol * kTol) || !(std::abs(a_backup.headgearPinWeights[v] - a_source.headgearPinWeights[v]) <= kTol)) {
+					return false;
+				}
+			}
+			known.same = true;
+			return true;
+		}
+
 		// What the hair holds now is what DHP takes over: the next foreign write is measured against it.
 		void AdoptCurrentDataLocked(RE::BSTriShape* a_shape, DynamicHairBackup& a_backup)
 		{
@@ -265,15 +340,57 @@ namespace DynamicHairPhysics::MeshUpdater
 			a_backup.rigidZoneActiveCount = a_asset.activeVertexIndices.size();
 			a_backup.rigidZoneVerts.clear();
 			std::vector<std::uint8_t> active(a_backup.vertexCount, 0);
-			for (const std::uint32_t v : a_asset.activeVertexIndices) {
-				if (v < a_backup.vertexCount) {
-					active[v] = 1;
+			if (a_backup.strandWrite == DynamicHairBackup::StrandWrite::kOnly) {
+				active = a_backup.onStrands;
+			} else {
+				for (const std::uint32_t v : a_asset.activeVertexIndices) {
+					if (v < a_backup.vertexCount) {
+						active[v] = 1;
+					}
 				}
 			}
 			for (std::uint32_t v = 0; v < a_backup.vertexCount && v < a_backup.restHeadPositions.size(); ++v) {
 				// Below the jaw (the Neck sits at z=-7.3; collar lift reaches z_t=+4 plus the 1.5 fade).
 				if (!active[v] && a_backup.restHeadPositions[v].z < -1.5f) {
 					a_backup.rigidZoneVerts.push_back(v);
+				}
+			}
+		}
+
+		// Before every write: the vertices that strands move are not the ones the guides move, so when one takes over from the other,
+		// everything goes back to where it is without physics first.
+		void PrepareStrandsLocked(DynamicHairBackup& a_backup, const PlacedVertices* a_placed, bool a_only, bool a_fitted)
+		{
+			using Write = DynamicHairBackup::StrandWrite;
+			const auto before = std::exchange(a_backup.strandWrite, !a_placed ? Write::kNone : a_only ? Write::kOnly : Write::kPartly);
+			if (a_backup.strandWrite == Write::kNone && before == Write::kNone) {
+				return;
+			}
+			const auto& rest = a_fitted ? a_backup.fittedSkinPositions : a_backup.originalPositions;
+			const auto  putBack = [&](std::uint32_t a_v) {
+				auto& latest = a_backup.latestVec4[a_v];
+				latest[0] = rest[a_v].x;
+				latest[1] = rest[a_v].y;
+				latest[2] = rest[a_v].z;
+			};
+			auto& marks = a_backup.workOnStrands;
+			marks.assign(a_placed ? a_backup.vertexCount : 0, 0);
+			if (a_placed) {
+				for (const auto& moved : a_placed->vertices) {
+					marks[moved.vertex] = 1;
+				}
+			}
+			const bool others = marks != a_backup.onStrands;
+			a_backup.onStrands.swap(marks);
+			if (others || a_backup.strandWrite != before) {
+				for (std::uint32_t v = 0; v < a_backup.vertexCount; ++v) {
+					putBack(v);
+				}
+				a_backup.rigidZoneAsset = nullptr;
+				a_backup.rigidZoneWritten = false;
+			} else if (a_backup.strandWrite == Write::kPartly) {
+				for (const auto& moved : a_placed->vertices) {
+					putBack(moved.vertex);
 				}
 			}
 		}
@@ -451,6 +568,7 @@ namespace DynamicHairPhysics::MeshUpdater
 						for (std::uint32_t i = 0; i < vertCount && i < backup.latestVec4.size(); ++i) {
 							backup.latestVec4[i] = { floats[i * 4 + 0], floats[i * 4 + 1], floats[i * 4 + 2], floats[i * 4 + 3] };
 						}
+						backup.strandWrite = DynamicHairBackup::StrandWrite::kNone;
 					}
 					backup.isModified = false;
 					backup.hasActiveSimulation = false;
@@ -880,7 +998,8 @@ namespace DynamicHairPhysics::MeshUpdater
 		const std::vector<Math::Vec3>& a_fittedSkinPositions,
 		const std::vector<float>&      a_headgearPinWeights,
 		bool                           a_isHoodMode,
-		const std::vector<Math::Vec3>* a_rawDhhSkinPositions)
+		const std::vector<Math::Vec3>* a_rawDhhSkinPositions,
+		DhhCompat::Core::HelmetWall    a_helmet)
 	{
 		if (a_actorID == 0 || !a_shape) {
 			return false;
@@ -902,6 +1021,7 @@ namespace DynamicHairPhysics::MeshUpdater
 
 		backup.interopActive = true;
 		backup.interopIsHoodMode = a_isHoodMode;
+		backup.fitSerial = ++g_lastFitSerial;
 		backup.fittedHeadPositions = a_fittedHeadPositions;
 		if (a_fittedSkinPositions.size() == backup.vertexCount) {
 			backup.fittedSkinPositions = a_fittedSkinPositions;
@@ -917,7 +1037,37 @@ namespace DynamicHairPhysics::MeshUpdater
 			backup.rawDhhFittedSkinPositions = backup.fittedSkinPositions;
 		}
 		backup.headgearPinWeights = a_headgearPinWeights;
+		backup.helmetWall = std::move(a_helmet);
+		backup.helmetRoom.assign(backup.vertexCount, -1.0f);
+		if (backup.helmetWall.helmet) {
+			(void)ParallelVertexLoop(backup.vertexCount, [&](std::size_t a_v, VertexLoopResult&) {
+				if (a_headgearPinWeights[a_v] < 0.999f) {
+					backup.helmetRoom[a_v] = backup.helmetWall.Room(a_fittedHeadPositions[a_v]);
+				}
+			});
+		}
 		backup.fittedSkullSignedDist.clear();
+		backup.strandWrite = DynamicHairBackup::StrandWrite::kNone;  // what no strand moves goes to the new fit with the next write
+		return true;
+	}
+
+	bool TryGetFit(
+		RE::FormID                   a_actorID,
+		const RE::BSTriShape*        a_shape,
+		std::vector<Math::Vec3>&     a_outHeadPositions,
+		std::vector<float>&          a_outPinWeights)
+	{
+		std::shared_lock lock(g_meshMutex);
+		const auto       aIt = g_actorStates.find(a_actorID);
+		if (aIt == g_actorStates.end()) {
+			return false;
+		}
+		const auto bIt = aIt->second.backups.find(a_shape);
+		if (bIt == aIt->second.backups.end() || !bIt->second.interopActive) {
+			return false;
+		}
+		a_outHeadPositions = bIt->second.fittedHeadPositions;
+		a_outPinWeights = bIt->second.headgearPinWeights;
 		return true;
 	}
 
@@ -941,6 +1091,8 @@ namespace DynamicHairPhysics::MeshUpdater
 			backup.fittedSkinPositions.clear();
 			backup.rawDhhFittedSkinPositions.clear();
 			backup.headgearPinWeights.clear();
+			backup.helmetWall = {};
+			backup.helmetRoom.clear();
 			backup.fittedSkullSignedDist.clear();
 			backup.interopPinnedVerts = 0;
 			backup.interopSimulatedVerts = 0;
@@ -977,7 +1129,8 @@ namespace DynamicHairPhysics::MeshUpdater
 		const Physics::ColliderSet&                   a_colliders,
 		bool                                          a_enableCollisions,
 		bool                                          a_enableMultiBoneComp,
-		float                                         a_collisionMargin)
+		float                                         a_collisionMargin,
+		const PlacedVertices*                         a_placed)
 	{
 		ApplyResult res;
 		if (a_actorID == 0 || !a_shape || a_asset.bindings.empty()) {
@@ -996,6 +1149,9 @@ namespace DynamicHairPhysics::MeshUpdater
 			return res;
 		}
 		auto& backup = bIt->second;
+		if (a_placed && a_placed->of != backup.vertexCount) {
+			return res;
+		}
 		using PhaseClock = std::chrono::steady_clock;
 		const auto phaseMs = [](PhaseClock::time_point a_from) noexcept {
 			return std::chrono::duration<float, std::milli>(PhaseClock::now() - a_from).count();
@@ -1028,47 +1184,8 @@ namespace DynamicHairPhysics::MeshUpdater
 				return res;
 			}
 		}
-		// Stock DHH only writes hair it holds a fit on (fit, re-apply); its restores come with a head-slot change,
-		// which hands over on its own. Without an adopted fit a rewrite is not DHH's, so it is overwritten.
-		if (companionMode && !backup.staticMesh && backup.interopActive && backup.baselineVec4.size() == backup.vertexCount) {
-			RE::BSSpinLockGuard locker(dynData.lock);
-			const auto*         floats = static_cast<const float*>(dynData.dynamicData);
-			if (HasLiveData(a_shape, backup) && !DataMatchesBaselineXyzLocked(floats, backup)) {
-				if (DataMatchesPristineLocked(floats, backup)) {
-					// The game put the hair's own pose back; DHH re-fits it at render. Keep writing.
-				} else if (DataMatchesFittedLocked(floats, backup)) {
-					// DHH re-applied the fit DHP adopted: harmless, but counted so the pins can be tightened.
-					res.dhhReapplied = true;
-					signals->dhhReapplies.fetch_add(1, std::memory_order_acq_rel);
-				} else if (!signals->foreignTolerated.load(std::memory_order_acquire)) {
-					// Someone (normally DHH re-fitting) rewrote the hair: never overwrite that, hand over instead.
-					static std::atomic<std::uint32_t> s_logged{ 0 };
-					if (s_logged.fetch_add(1, std::memory_order_relaxed) < 6) {
-						std::uint32_t moved = 0;
-						float         maxDelta = 0.0f;
-						for (std::uint32_t i = 0; i < backup.vertexCount; ++i) {
-							const auto& b = backup.baselineVec4[i];
-							const float dx = floats[i * 4 + 0] - b[0];
-							const float dy = floats[i * 4 + 1] - b[1];
-							const float dz = floats[i * 4 + 2] - b[2];
-							const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
-							if (d > 1e-4f) {
-								++moved;
-								maxDelta = (std::max)(maxDelta, d);
-							}
-						}
-						logs::info(
-							"[MeshUpdater] '{}' was rewritten by another writer: {}/{} verts moved (max {:.3f})",
-							backup.shapeName,
-							moved,
-							backup.vertexCount,
-							maxDelta);
-					}
-					res.foreignWrite = true;
-					signals->foreignPending.store(true, std::memory_order_release);
-					return res;
-				}
-			}
+		if (companionMode && RewrittenByOthersLocked(a_shape, backup, *signals, res)) {
+			return res;
 		}
 
 		EnsureSkullDistancesLocked(backup, a_colliders);
@@ -1387,19 +1504,149 @@ namespace DynamicHairPhysics::MeshUpdater
 			return backup.headToSkin.ApplyPoint(a_headTarget);
 		};
 
+		const bool fitted = backup.interopActive &&
+		                    backup.fittedHeadPositions.size() == backup.vertexCount &&
+		                    backup.fittedSkinPositions.size() == backup.vertexCount &&
+		                    backup.headgearPinWeights.size() == backup.vertexCount;
+		// After everything else that moves a vertex: what is under the helmet does not show, what comes through it does.
+		const auto keepInHelmet = [&](std::uint32_t a_v, Math::Vec3& a_headTarget) noexcept {
+			if (a_v < backup.helmetRoom.size() && backup.helmetRoom[a_v] >= 0.0f) {
+				backup.helmetWall.Keep(a_headTarget);
+			}
+		};
+		// Nothing but strands moves this hair, once they have taken over from the guides.
+		const bool strandsOnly = a_placed && a_placed->share >= 1.0f;
+		PrepareStrandsLocked(backup, a_placed, strandsOnly, fitted);
+		// Where a vertex on a strand goes, in skin space. The headgear holds it as far as it holds hair on the guides.
+		const auto strandTarget = [&](const Strands::TracedHair::Moved& a_moved) noexcept -> Math::Vec3 {
+			const auto& at = a_placed->places[a_moved.place];
+			Math::Vec3  target{ at.x, at.y, at.z };
+			if (!fitted) {
+				return headTargetToSkin(a_moved.vertex, target);
+			}
+			keepInHelmet(a_moved.vertex, target);
+			const Math::Vec3 pDyn = headTargetToSkin(a_moved.vertex, target);
+			const float      pin = std::clamp(backup.headgearPinWeights[a_moved.vertex], 0.0f, 1.0f);
+			const Math::Vec3 held = backup.fittedSkinPositions[a_moved.vertex];
+			return pin >= 0.999f ? held : pDyn + (held - pDyn) * pin;
+		};
+
 		PhaseClock::time_point tRelax0{};
 		const bool canRelax =
-			a_enableCollisions && (anyBodyCapsule || hasTorsoSurface) && backup.hasBodyCache && !a_asset.meshEdges.empty();
+			!strandsOnly && a_enableCollisions && (anyBodyCapsule || hasTorsoSurface) && backup.hasBodyCache && !a_asset.meshEdges.empty();
 		bool anyBodyHit = false;
 		if (canRelax) {
 			backup.workMob.assign(backup.vertexCount, 0.0f);
 			backup.workTouched.assign(backup.vertexCount, 0);
 		}
 
-		if (backup.interopActive &&
-		    backup.fittedHeadPositions.size() == backup.vertexCount &&
-		    backup.fittedSkinPositions.size() == backup.vertexCount &&
-		    backup.headgearPinWeights.size() == backup.vertexCount) {
+		// Rigid vertices below the jaw ride their authored skinning; nothing else moves them, so push the ones
+		// the body or armor swallowed back out (and give the rest their own pose back). Dense hair has
+		// thousands of them: they are independent, like the moving vertices, and run across cores too.
+		const auto keepRigidOut = [&] {
+			if (a_enableCollisions && (anyBodyCapsule || hasTorsoSurface) && backup.hasBodyCache) {
+				RefreshRigidBodyZoneLocked(backup, a_asset);
+				const auto             tRigid0 = PhaseClock::now();
+				const auto&            rigidVerts = backup.rigidZoneVerts;
+				const VertexLoopResult rigidPart = ParallelVertexLoop(rigidVerts.size(), [&](std::size_t a_i, VertexLoopResult& a_r) {
+					const std::uint32_t v = rigidVerts[a_i];
+					Math::Vec3 pDyn = backup.originalPositions[v];
+					if (useMultiBone && v < backup.skinWeights.size() && backup.skinWeights[v].hasNonHead) {
+						const auto& sw = backup.skinWeights[v];
+						Math::Mat3  L = Math::Mat3::Zero();
+						Math::Vec3  t{};
+						for (std::uint8_t k = 0; k < sw.count; ++k) {
+							L += boneLin[sw.boneIdx[k]] * sw.weight[k];
+							t += boneTrans[sw.boneIdx[k]] * sw.weight[k];
+						}
+						const Math::Vec3 pBase = L.MulVec(backup.originalPositions[v]) + t;
+						Math::Vec3       pTarget = pBase;
+						const bool       hitBody = clampBodyAndSkullTarget(v, pTarget, 1.0f, backup.restSkullSignedDist, true);
+						if (canRelax) {
+							backup.workHeadPos[v] = pTarget;
+							backup.workMob[v] = computeZoneMask(v, pTarget) * computeEffMob(v, 1.0f, true);
+							if (hitBody) {
+								backup.workTouched[v] = 1;
+								a_r.anyBodyHit = true;
+							}
+						}
+						if ((pTarget - pBase).LengthSq() > 1e-8f) {
+							Math::Mat3 invL{};
+							pDyn = L.TryInvert(invL, 0.05f) ? invL.MulVec(pTarget - t) : backup.headToSkin.ApplyPoint(pTarget);
+						}
+					} else {
+						Math::Vec3 pTarget = backup.restHeadPositions[v];
+						const bool hitBody = clampBodyAndSkullTarget(v, pTarget, 1.0f, backup.restSkullSignedDist, true);
+						if (canRelax) {
+							backup.workHeadPos[v] = pTarget;
+							backup.workMob[v] = computeZoneMask(v, pTarget) * computeEffMob(v, 1.0f, true);
+							if (hitBody) {
+								backup.workTouched[v] = 1;
+								a_r.anyBodyHit = true;
+							}
+						}
+						if ((pTarget - backup.restHeadPositions[v]).LengthSq() > 1e-8f) {
+							pDyn = backup.headToSkin.ApplyPoint(pTarget);
+						}
+					}
+					if (!pDyn.IsFinite()) {
+						pDyn = backup.originalPositions[v];
+					}
+					backup.latestVec4[v][0] = pDyn.x;
+					backup.latestVec4[v][1] = pDyn.y;
+					backup.latestVec4[v][2] = pDyn.z;
+
+					a_r.Track((pDyn - backup.originalPositions[v]).LengthSq(), v);
+				});
+				anyBodyHit = anyBodyHit || rigidPart.anyBodyHit;
+				if (rigidPart.maxDispSq > maxDispSq) {
+					maxDispSq = rigidPart.maxDispSq;
+					maxIdx = rigidPart.maxIdx;
+				}
+				res.rigidVerts = static_cast<std::uint32_t>(rigidVerts.size());
+				res.rigidMs = phaseMs(tRigid0);
+				backup.rigidZoneWritten = true;
+			} else if (backup.rigidZoneWritten) {
+				// Collisions went away: hand the rigid vertices their authored pose back.
+				for (const std::uint32_t v : backup.rigidZoneVerts) {
+					if (v < backup.latestVec4.size() && v < backup.originalPositions.size()) {
+						backup.latestVec4[v][0] = backup.originalPositions[v].x;
+						backup.latestVec4[v][1] = backup.originalPositions[v].y;
+						backup.latestVec4[v][2] = backup.originalPositions[v].z;
+					}
+				}
+				backup.rigidZoneWritten = false;
+			}
+		};
+
+		if (strandsOnly) {
+			const auto             tActive0 = PhaseClock::now();
+			const VertexLoopResult part = ParallelVertexLoop(a_placed->vertices.size(), [&](std::size_t a_i, VertexLoopResult& a_r) {
+				const auto&      moved = a_placed->vertices[a_i];
+				const Math::Vec3 pDyn = strandTarget(moved);
+				if (!pDyn.IsFinite()) {
+					return;
+				}
+				++(fitted && backup.headgearPinWeights[moved.vertex] >= 0.999f ? a_r.pinned : a_r.simulated);
+				auto& latest = backup.latestVec4[moved.vertex];
+				latest[0] = pDyn.x;
+				latest[1] = pDyn.y;
+				latest[2] = pDyn.z;
+				a_r.Track((pDyn - backup.originalPositions[moved.vertex]).LengthSq(), moved.vertex);
+			});
+			maxDispSq = part.maxDispSq;
+			maxIdx = part.maxIdx;
+			res.activeVertsWritten = part.simulated;
+			res.activeMs = phaseMs(tActive0);
+			if (fitted) {
+				backup.interopPinnedVerts = backup.vertexCount - part.simulated;
+				backup.interopSimulatedVerts = part.simulated;
+				res.interopPinnedVerts = backup.interopPinnedVerts;
+				res.interopSimulatedVerts = part.simulated;
+			} else {
+				keepRigidOut();
+			}
+		} else if (fitted) {
 			if (canRelax) {
 				backup.workHeadPos = backup.fittedHeadPositions;
 			}
@@ -1433,6 +1680,7 @@ namespace DynamicHairPhysics::MeshUpdater
 						const Math::Vec3 pHeadBase = L.MulVec(backup.fittedSkinPositions[v]) + t;
 						pHeadTarget = pHeadBase * effectivePin + pSim * (1.0f - effectivePin);
 						const bool hitBody = clampBodyAndSkullTarget(v, pHeadTarget, effectivePin, backup.fittedSkullSignedDist, false);
+						keepInHelmet(v, pHeadTarget);
 						if (canRelax) {
 							backup.workHeadPos[v] = pHeadTarget;
 							backup.workMob[v] = computeZoneMask(v, pHeadTarget) * (1.0f - effectivePin);
@@ -1451,6 +1699,7 @@ namespace DynamicHairPhysics::MeshUpdater
 					} else {
 						pHeadTarget = pRestHead * effectivePin + pSim * (1.0f - effectivePin);
 						const bool hitBody = clampBodyAndSkullTarget(v, pHeadTarget, effectivePin, backup.fittedSkullSignedDist, false);
+						keepInHelmet(v, pHeadTarget);
 						if (canRelax) {
 							backup.workHeadPos[v] = pHeadTarget;
 							backup.workMob[v] = computeZoneMask(v, pHeadTarget) * (1.0f - effectivePin);
@@ -1488,14 +1737,16 @@ namespace DynamicHairPhysics::MeshUpdater
 					decltype(clampBodyAndSkullTarget)* clampFn;
 					const Analysis::AnalyzedHairAsset* asset;
 					const DynamicHairBackup*           backup;
+					decltype(keepInHelmet)*            keepFn;
 				};
-				ReprojCtx ctx{ &clampBodyAndSkullTarget, &a_asset, &backup };
+				ReprojCtx ctx{ &clampBodyAndSkullTarget, &a_asset, &backup, &keepInHelmet };
 				auto      reprojThunk = [](void* a_raw, std::uint32_t a_v, Math::Vec3& a_ioPos) {
                     const auto* c = static_cast<const ReprojCtx*>(a_raw);
                     const float effPin = (std::max)(
                         std::clamp(c->asset->bindings[a_v].pinWeight, 0.0f, 1.0f),
                         std::clamp(c->backup->headgearPinWeights[a_v], 0.0f, 1.0f));
                     (*c->clampFn)(a_v, a_ioPos, effPin, c->backup->fittedSkullSignedDist, false, false);
+                    (*c->keepFn)(a_v, a_ioPos);
                 };
 				if (Physics::RelaxCollisionEdgeStretch(
 						backup.workHeadPos,
@@ -1609,82 +1860,7 @@ namespace DynamicHairPhysics::MeshUpdater
 			res.activeVertsWritten = static_cast<std::uint32_t>(a_asset.activeVertexIndices.size());
 			res.activeMs = phaseMs(tActive0);
 
-			// Rigid vertices below the jaw ride their authored skinning; nothing else moves them, so push the ones
-			// the body or armor swallowed back out (and give the rest their own pose back). Dense hair has
-			// thousands of them: they are independent, like the moving vertices, and run across cores too.
-			if (a_enableCollisions && (anyBodyCapsule || hasTorsoSurface) && backup.hasBodyCache) {
-				RefreshRigidBodyZoneLocked(backup, a_asset);
-				const auto             tRigid0 = PhaseClock::now();
-				const auto&            rigidVerts = backup.rigidZoneVerts;
-				const VertexLoopResult rigidPart = ParallelVertexLoop(rigidVerts.size(), [&](std::size_t a_i, VertexLoopResult& a_r) {
-					const std::uint32_t v = rigidVerts[a_i];
-					Math::Vec3 pDyn = backup.originalPositions[v];
-					if (useMultiBone && v < backup.skinWeights.size() && backup.skinWeights[v].hasNonHead) {
-						const auto& sw = backup.skinWeights[v];
-						Math::Mat3  L = Math::Mat3::Zero();
-						Math::Vec3  t{};
-						for (std::uint8_t k = 0; k < sw.count; ++k) {
-							L += boneLin[sw.boneIdx[k]] * sw.weight[k];
-							t += boneTrans[sw.boneIdx[k]] * sw.weight[k];
-						}
-						const Math::Vec3 pBase = L.MulVec(backup.originalPositions[v]) + t;
-						Math::Vec3       pTarget = pBase;
-						const bool       hitBody = clampBodyAndSkullTarget(v, pTarget, 1.0f, backup.restSkullSignedDist, true);
-						if (canRelax) {
-							backup.workHeadPos[v] = pTarget;
-							backup.workMob[v] = computeZoneMask(v, pTarget) * computeEffMob(v, 1.0f, true);
-							if (hitBody) {
-								backup.workTouched[v] = 1;
-								a_r.anyBodyHit = true;
-							}
-						}
-						if ((pTarget - pBase).LengthSq() > 1e-8f) {
-							Math::Mat3 invL{};
-							pDyn = L.TryInvert(invL, 0.05f) ? invL.MulVec(pTarget - t) : backup.headToSkin.ApplyPoint(pTarget);
-						}
-					} else {
-						Math::Vec3 pTarget = backup.restHeadPositions[v];
-						const bool hitBody = clampBodyAndSkullTarget(v, pTarget, 1.0f, backup.restSkullSignedDist, true);
-						if (canRelax) {
-							backup.workHeadPos[v] = pTarget;
-							backup.workMob[v] = computeZoneMask(v, pTarget) * computeEffMob(v, 1.0f, true);
-							if (hitBody) {
-								backup.workTouched[v] = 1;
-								a_r.anyBodyHit = true;
-							}
-						}
-						if ((pTarget - backup.restHeadPositions[v]).LengthSq() > 1e-8f) {
-							pDyn = backup.headToSkin.ApplyPoint(pTarget);
-						}
-					}
-					if (!pDyn.IsFinite()) {
-						pDyn = backup.originalPositions[v];
-					}
-					backup.latestVec4[v][0] = pDyn.x;
-					backup.latestVec4[v][1] = pDyn.y;
-					backup.latestVec4[v][2] = pDyn.z;
-
-					a_r.Track((pDyn - backup.originalPositions[v]).LengthSq(), v);
-				});
-				anyBodyHit = anyBodyHit || rigidPart.anyBodyHit;
-				if (rigidPart.maxDispSq > maxDispSq) {
-					maxDispSq = rigidPart.maxDispSq;
-					maxIdx = rigidPart.maxIdx;
-				}
-				res.rigidVerts = static_cast<std::uint32_t>(rigidVerts.size());
-				res.rigidMs = phaseMs(tRigid0);
-				backup.rigidZoneWritten = true;
-			} else if (backup.rigidZoneWritten) {
-				// Collisions went away: hand the rigid vertices their authored pose back.
-				for (const std::uint32_t v : backup.rigidZoneVerts) {
-					if (v < backup.latestVec4.size() && v < backup.originalPositions.size()) {
-						backup.latestVec4[v][0] = backup.originalPositions[v].x;
-						backup.latestVec4[v][1] = backup.originalPositions[v].y;
-						backup.latestVec4[v][2] = backup.originalPositions[v].z;
-					}
-				}
-				backup.rigidZoneWritten = false;
-			}
+			keepRigidOut();
 
 			tRelax0 = PhaseClock::now();
 			if (canRelax && anyBodyHit) {
@@ -1735,6 +1911,25 @@ namespace DynamicHairPhysics::MeshUpdater
 
 		if (tRelax0 != PhaseClock::time_point{}) {
 			res.relaxMs = phaseMs(tRelax0);
+		}
+		if (a_placed && !strandsOnly) {
+			const VertexLoopResult part = ParallelVertexLoop(a_placed->vertices.size(), [&](std::size_t a_i, VertexLoopResult& a_r) {
+				const auto&      moved = a_placed->vertices[a_i];
+				auto&            latest = backup.latestVec4[moved.vertex];
+				const Math::Vec3 from{ latest[0], latest[1], latest[2] };
+				const Math::Vec3 pDyn = from + (strandTarget(moved) - from) * a_placed->share;
+				if (!pDyn.IsFinite()) {
+					return;
+				}
+				latest[0] = pDyn.x;
+				latest[1] = pDyn.y;
+				latest[2] = pDyn.z;
+				a_r.Track((pDyn - backup.originalPositions[moved.vertex]).LengthSq(), moved.vertex);
+			});
+			if (part.maxDispSq > maxDispSq) {
+				maxDispSq = part.maxDispSq;
+				maxIdx = part.maxIdx;
+			}
 		}
 		const auto tUpload0 = PhaseClock::now();
 		PadBoundsIfNeededLocked(a_shape, backup, a_asset.regime);
@@ -1806,8 +2001,10 @@ namespace DynamicHairPhysics::MeshUpdater
 			refusal = "different bone weights";
 		} else if (!SameTransform(src.skinToHead, dst.skinToHead)) {
 			refusal = "different skin transform";
-		} else if (!src.isModified || src.interopActive || dst.interopActive) {
-			return res;  // transient (helmet fit, first frame): no note
+		} else if (!src.isModified || src.interopActive != dst.interopActive) {
+			return res;  // transient (first frame): no note
+		} else if (src.interopActive && !FittedAlikeLocked(src, dst)) {
+			refusal = "fitted differently under headgear";
 		}
 		if (refusal) {
 			// Once per shape: whether a dense hairline copies its primary or costs a full second solve.
@@ -1846,18 +2043,26 @@ namespace DynamicHairPhysics::MeshUpdater
 			}
 		}
 
+		if (companionMode && RewrittenByOthersLocked(a_shape, dst, *signals, res)) {
+			return res;
+		}
+
+		const bool             fitted = dst.interopActive;
+		const auto&            from = fitted ? src.fittedSkinPositions : src.originalPositions;
+		const auto&            to = fitted ? dst.fittedSkinPositions : dst.originalPositions;
 		const VertexLoopResult part = ParallelVertexLoop(n, [&](std::size_t a_i, VertexLoopResult& a_r) {
 			const auto& s = src.latestVec4[a_i];
-			const auto& so = src.originalPositions[a_i];
-			const auto& o = dst.originalPositions[a_i];
-			const float dx = s[0] - so.x;
-			const float dy = s[1] - so.y;
-			const float dz = s[2] - so.z;
+			const auto& so = from[a_i];
+			const auto& o = to[a_i];
+			const bool  held = fitted && dst.headgearPinWeights[a_i] >= 0.999f;
+			const float dx = held ? 0.0f : s[0] - so.x;
+			const float dy = held ? 0.0f : s[1] - so.y;
+			const float dz = held ? 0.0f : s[2] - so.z;
 			auto&       d = dst.latestVec4[a_i];
 			d[0] = o.x + dx;
 			d[1] = o.y + dy;
 			d[2] = o.z + dz;
-			a_r.Track(dx * dx + dy * dy + dz * dz, static_cast<std::uint32_t>(a_i));
+			a_r.Track((Math::Vec3{ d[0], d[1], d[2] } - dst.originalPositions[a_i]).LengthSq(), static_cast<std::uint32_t>(a_i));
 		});
 
 		PadBoundsIfNeededLocked(a_shape, dst, a_asset.regime);
@@ -1881,6 +2086,7 @@ namespace DynamicHairPhysics::MeshUpdater
 			}
 		}
 
+		dst.strandWrite = DynamicHairBackup::StrandWrite::kNone;
 		dst.sentinelIndex = part.maxIdx;
 		dst.isModified = true;
 		dst.everWritten = true;
@@ -1888,7 +2094,9 @@ namespace DynamicHairPhysics::MeshUpdater
 
 		res.wrote = true;
 		res.mirrored = true;
-		res.activeVertsWritten = static_cast<std::uint32_t>(a_asset.activeVertexIndices.size());
+		dst.interopPinnedVerts = res.interopPinnedVerts = fitted ? src.interopPinnedVerts : 0;
+		dst.interopSimulatedVerts = res.interopSimulatedVerts = fitted ? src.interopSimulatedVerts : 0;
+		res.activeVertsWritten = fitted ? src.interopSimulatedVerts : static_cast<std::uint32_t>(a_asset.activeVertexIndices.size());
 		res.maxVertexDisp = std::sqrt(part.maxDispSq);
 		return res;
 	}

@@ -4,6 +4,8 @@
 #include "HeadgearInterop.h"
 #include "Settings.h"
 #include "SimulationManager.h"
+#include "StrandHairCompat.h"
+#include "TressFxMode.h"
 
 #ifndef _SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING
 #define _SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING
@@ -150,6 +152,56 @@ namespace DynamicHairPhysics::SMFMenu
 			ImGuiMCP::SeparatorText("Physics (Solver Parameters)");
 
 			bool physicsChanged = false;
+
+			{
+				using TressFx::Availability;
+				constexpr const char* kModes[]{ "SMP like", "AMD TressFX" };
+				const auto            availability = TressFx::GetAvailability();
+				const bool            chosen = Settings::GetPhysicsMode() == Settings::PhysicsMode::kTressFx;
+				int                   mode = chosen && availability == Availability::kAvailable ? 1 : 0;
+				ImGuiMCP::BeginDisabled(availability != Availability::kAvailable);
+				if (ImGuiMCP::Combo("Physics Mode", &mode, kModes, 2)) {
+					Settings::SetPhysicsMode(mode == 1 ? Settings::PhysicsMode::kTressFx : Settings::PhysicsMode::kSmpLike);
+					physicsChanged = true;
+					SimulationManager::RequestFullRefresh();  // the hair is read again, for strands to be found in it
+				}
+				ImGuiMCP::EndDisabled();
+
+				constexpr ImGuiMCP::ImVec4 kYellow{ 1.0f, 0.85f, 0.3f, 1.0f };
+				switch (availability) {
+				case Availability::kNoStrandHair:
+					ImGuiMCP::TextColored(kYellow, "AMD TressFX needs the mod StrandHair - TressFX Hair Engine, which is not installed.");
+					break;
+				case Availability::kNoGraphics:
+					ImGuiMCP::TextColored(kYellow, "AMD TressFX does not work on this graphics card (see DynamicHairPhysics.log).");
+					break;
+				case Availability::kAvailable:
+					if (chosen) {
+						const auto live = SimulationManager::GetPlayerDiagnosticSnapshot().livePhysics;
+						if (live.hairGroups > 0 && live.tressFxGroups < live.hairGroups) {
+							ImGuiMCP::TextColored(kYellow, "SMP like physics moves your hair until its TressFX strands are ready.");
+						} else if (live.hairGroups > 0) {
+							ImGuiMCP::TextColored(ImGuiMCP::ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "%u TressFX strands move your hair.", live.tressFxStrands);
+						}
+						if (const double took = TressFx::GraphicsTime(); took > 0) {
+							ImGuiMCP::SameLine();
+							ImGuiMCP::TextDisabled("%.2f ms a frame on the graphics card", took);
+						}
+					}
+					break;
+				}
+				if (chosen && availability == Availability::kAvailable) {
+					int strands = Settings::GetTressFxStrands();
+					if (ImGuiMCP::SliderInt("TressFX Strands", &strands, 100, 5000)) {
+						Settings::SetTressFxStrands(strands);
+						physicsChanged = true;
+					}
+					HelpText("The most strands a hair gets. More of them split it into finer wisps. Hair with few polygons has room for fewer, and above about 1500 there is hardly a difference to see, only a longer wait and more work for the graphics card.");
+				}
+				HelpText("SMP like: this mod's own physics, on the processor.");
+				HelpText("AMD TressFX: strands along every lock of the same hair, moved by TressFX physics on the graphics card. The player and the 8 nearest NPCs get them.");
+				HelpText("Back Hair Distance, the solver settings and Sleep Threshold do nothing to hair that AMD TressFX moves.");
+			}
 
 			float gravity = Settings::GetGravity();
 			if (ImGuiMCP::SliderFloat("Gravity", &gravity, 0.0f, 1200.0f, "%.0f")) {
@@ -322,6 +374,13 @@ namespace DynamicHairPhysics::SMFMenu
 						static_cast<unsigned long long>(dc.foreignWrites),
 						static_cast<unsigned long long>(dc.dhhReapplies));
 				}
+			}
+
+			if (StrandHairCompat::IsInstalled()) {
+				ImGuiMCP::TextColored(
+					ImGuiMCP::ImVec4(0.4f, 1.0f, 0.4f, 1.0f),
+					"StrandHair: installed, its strand hairs are left alone%s",
+					SimulationManager::PlayerHasStrands() ? " (yours is one)" : "");
 			}
 
 			bool pauseUnhandled = Settings::IsPauseUnderUnhandledHeadgear();

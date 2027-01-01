@@ -1028,6 +1028,7 @@ namespace
 int RunPhysicsSolverTests();
 int RunDhhCompatTests();
 int RunStaticHairTests();
+int RunStrandTests();
 
 int main()
 {
@@ -1087,5 +1088,6 @@ int main()
 	const int physFailed = RunPhysicsSolverTests();
 	const int dhhFailed = RunDhhCompatTests();
 	const int staticFailed = RunStaticHairTests();
-	return (failed == 0 && physFailed == 0 && dhhFailed == 0 && staticFailed == 0) ? 0 : 1;
+	const int strandFailed = RunStrandTests();
+	return (failed == 0 && physFailed == 0 && dhhFailed == 0 && staticFailed == 0 && strandFailed == 0) ? 0 : 1;
 }

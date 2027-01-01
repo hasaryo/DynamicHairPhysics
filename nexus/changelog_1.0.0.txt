@@ -1,0 +1,19 @@
+Version 1.0.0 (changes since 0.4.0)
+
+New
+- New physics mode, AMD TressFX. It finds strands along every lock of your hairstyle and moves them with TressFX physics on the graphics card. The hair keeps its own mesh and textures, and is kept out of the actual shape of the body and armor. It works for the player and the 8 nearest NPCs; other NPCs stay on the normal physics.
+  Requires StrandHair - TressFX Hair Engine to be installed. Choose it under Physics Mode in the menu, or with sPhysicsMode in the INI. The default is still SMP like, the physics from earlier versions.
+- TressFX Strands slider (iTressFxStrands, 100 to 5000, default 1000): more strands split the hair into finer wisps.
+- Bangs now move. They swing in front of the face without sinking into it. Bang Motion (fBangMotion) sets how far; 0 holds them in place as before.
+- Short haircuts that used to be fully static now move at the bangs and loose ends. Buzzcuts stay static.
+- Back Hair Distance (fBackHairDistance): lower it if you see an empty gap between long hair and the back. The default keeps the old look.
+
+Changed
+- Huge performance upgrade for dense modded hair, most of all under helmets with Dynamic Helmet Hair: a heavy HG hairstyle under a helmet went from about 38 ms to about 6 ms per frame in testing. It is also faster without a helmet.
+- Max NPC Distance can now go down to 20 units (it was 256 in the menu), to save frame time.
+- Hair that StrandHair draws as TressFX strands is left alone, like SMP hair.
+
+Fixed
+- Dynamic Helmet Hair 1.4.0: hair physics no longer stops under helmets.
+- Dynamic Helmet Hair 1.4.0: dented or broken helmets and helmets with see-through effect layers are now read the same way Dynamic Helmet Hair reads them.
+- Dynamic Helmet Hair: big armor collars no longer push loose hair through the back of helmets.

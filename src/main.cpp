@@ -2,6 +2,9 @@
 #include "SMFMenu.h"
 #include "Settings.h"
 #include "SimulationManager.h"
+#include "TressFxMode.h"
+
+#include <mutex>
 
 namespace
 {
@@ -64,6 +67,16 @@ namespace
 			break;
 		}
 	}
+}
+
+// For mods that keep hair out of armor: whether this one already does that for the actor's hair, as it does in the "AMD TressFX" physics
+// mode. It is false for hair that the SMP like physics moves. Any thread; the answer changes as the player changes settings, so ask
+// again each frame. Keep the name and signature.
+extern "C" __declspec(dllexport) bool DynamicHairPhysics_IsHandlingActor(RE::Actor* a_actor)
+{
+	static std::once_flag asked;
+	std::call_once(asked, [] { logs::info("Another mod asks whose hair is kept out of armor here"); });
+	return a_actor && DynamicHairPhysics::TressFx::KeepsOutOfArmor(a_actor->GetFormID());
 }
 
 SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)

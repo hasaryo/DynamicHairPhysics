@@ -6,6 +6,8 @@
 #include <execution>
 #include <limits>
 #include <memory>
+#include <numeric>
+#include <utility>
 
 namespace DynamicHairPhysics::Physics
 {
@@ -1138,6 +1140,95 @@ namespace DynamicHairPhysics::Physics
 		return true;
 	}
 
+	namespace
+	{
+		// Sorts the edges of a mesh into pieces that share no vertex (EdgeRelaxScratch::Piece).
+		void SortEdgesIntoPieces(const std::vector<Analysis::MeshEdge>& a_edges, std::size_t a_verts, EdgeRelaxScratch& a_scratch)
+		{
+			constexpr std::uint32_t kNone = 0xFFFFFFFFu;
+			constexpr std::size_t   kSmallest = 256;  // edges: fewer are not worth handing to another core
+			auto&                   S = a_scratch;
+
+			std::vector<std::uint32_t> root(a_verts);
+			std::iota(root.begin(), root.end(), 0u);
+			const auto find = [&](std::uint32_t a_v) {
+				while (root[a_v] != a_v) {
+					a_v = root[a_v] = root[root[a_v]];
+				}
+				return a_v;
+			};
+			const auto valid = [&](const Analysis::MeshEdge& a_e) { return a_e.u < a_verts && a_e.v < a_verts; };
+			for (const auto& e : a_edges) {
+				if (valid(e)) {
+					const auto a = find(e.u), b = find(e.v);
+					root[(std::max)(a, b)] = (std::min)(a, b);
+				}
+			}
+
+			std::vector<std::uint32_t> count(a_verts, 0);  // edges, at the root of what they connect
+			for (const auto& e : a_edges) {
+				if (valid(e)) {
+					++count[find(e.u)];
+				}
+			}
+			S.pieces.clear();
+			S.pieceOf.assign(a_verts, kNone);
+			std::vector<std::uint32_t> sizes;
+			for (std::uint32_t v = 0; v < a_verts; ++v) {
+				const auto r = find(v);  // never after v
+				if (r == v && count[v] > 0) {
+					if (sizes.empty() || sizes.back() >= kSmallest) {
+						sizes.push_back(0);
+					}
+					sizes.back() += count[v];
+					S.pieceOf[v] = static_cast<std::uint32_t>(sizes.size() - 1);
+				}
+				S.pieceOf[v] = S.pieceOf[r];
+			}
+			std::uint32_t at = 0;
+			for (const auto size : sizes) {
+				auto& piece = S.pieces.emplace_back();
+				piece.firstEdge = piece.endEdge = at;
+				at = (at + size + 63u) & ~63u;
+			}
+			S.edges.assign(at, {});
+			for (const auto& e : a_edges) {
+				if (valid(e)) {
+					S.edges[S.pieces[S.pieceOf[e.u]].endEdge++] = e;
+				}
+			}
+
+			S.adjStart.assign(a_verts + 1, 0);
+			const auto each = [&](auto&& a_do) {
+				for (const auto& piece : S.pieces) {
+					for (std::uint32_t ei = piece.firstEdge; ei < piece.endEdge; ++ei) {
+						a_do(S.edges[ei].u, ei);
+						if (S.edges[ei].v != S.edges[ei].u) {
+							a_do(S.edges[ei].v, ei);
+						}
+					}
+				}
+			};
+			each([&](std::uint32_t a_v, std::uint32_t) { ++S.adjStart[a_v + 1]; });
+			std::partial_sum(S.adjStart.begin(), S.adjStart.end(), S.adjStart.begin());
+			S.adjList.resize(S.adjStart[a_verts]);
+			std::vector<std::uint32_t> fill(S.adjStart.begin(), S.adjStart.end() - 1);
+			each([&](std::uint32_t a_v, std::uint32_t a_ei) { S.adjList[fill[a_v]++] = a_ei; });
+
+			S.vertMark.assign(a_verts, 0);
+			S.markStamp = 0;
+			S.passMark.assign(a_verts, 0);
+			S.passStamp = 0;
+			S.movedFlag.assign(a_verts, 0);
+			S.restZt.assign(a_verts, 0.0f);
+			S.arcNudge.assign(a_verts, 0.0f);
+			S.arcDir.assign(a_verts, Math::Vec3{});
+			S.activeBits.assign(at / 64, 0);
+			S.curBits.assign(at / 64, 0);
+			S.nextBits.assign(at / 64, 0);
+		}
+	}
+
 	bool RelaxCollisionEdgeStretch(
 		std::vector<Math::Vec3>&               a_ioHeadPos,
 		const std::vector<Math::Vec3>&         a_restHeadPos,
@@ -1164,13 +1255,14 @@ namespace DynamicHairPhysics::Physics
 		const std::size_t edgeCount = a_edges.size();
 		auto&             S = a_scratch;
 
-		// Vertex -> incident edge lists, rebuilt only when the edge list changes.
+		// Sorted into pieces only when the edge list changes.
 		const auto edgeSignature = [&]() noexcept {
-			std::uint64_t h = 1469598103934665603ull;
+			std::uint64_t     h = 1469598103934665603ull;
 			const std::size_t probes[3] = { 0, edgeCount / 2, edgeCount - 1 };
 			for (const std::size_t p : probes) {
 				h = (h ^ a_edges[p].u) * 1099511628211ull;
 				h = (h ^ a_edges[p].v) * 1099511628211ull;
+				h = (h ^ std::bit_cast<std::uint32_t>(a_edges[p].restLen)) * 1099511628211ull;
 			}
 			return h;
 		};
@@ -1180,428 +1272,359 @@ namespace DynamicHairPhysics::Physics
 			S.adjEdgeCount = edgeCount;
 			S.adjVertCount = n;
 			S.adjSignature = sig;
-			S.adjStart.assign(n + 1, 0);
-			for (const auto& e : a_edges) {
-				if (e.u < n && e.v < n) {
-					++S.adjStart[e.u + 1];
-					if (e.v != e.u) {
-						++S.adjStart[e.v + 1];
-					}
-				}
-			}
-			for (std::size_t i = 0; i < n; ++i) {
-				S.adjStart[i + 1] += S.adjStart[i];
-			}
-			S.adjList.resize(S.adjStart[n]);
-			std::vector<std::uint32_t> fill(S.adjStart.begin(), S.adjStart.end() - 1);
-			for (std::uint32_t ei = 0; ei < static_cast<std::uint32_t>(edgeCount); ++ei) {
-				const auto& e = a_edges[ei];
-				if (e.u < n && e.v < n) {
-					S.adjList[fill[e.u]++] = ei;
-					if (e.v != e.u) {
-						S.adjList[fill[e.v]++] = ei;
-					}
-				}
-			}
-			S.vertMark.assign(n, 0);
-			S.markStamp = 0;
-		}
-		if (S.vertMark.size() != n) {
-			S.vertMark.assign(n, 0);
-			S.markStamp = 0;
+			SortEdgesIntoPieces(a_edges, n, S);
 		}
 		if (++S.markStamp == 0) {
 			std::fill(S.vertMark.begin(), S.vertMark.end(), 0u);
 			S.markStamp = 1;
 		}
+		if (S.passStamp > 0xFFFF0000u) {
+			std::fill(S.passMark.begin(), S.passMark.end(), 0u);
+			S.passStamp = 0;
+		}
 		const std::uint32_t stamp = S.markStamp;
+		const std::uint32_t passBase = S.passStamp + 1;
+		S.passStamp += static_cast<std::uint32_t>(a_maxPasses) + 1;
 
-		S.seeds.clear();
+		S.movedVerts.clear();
+		for (const std::uint32_t p : S.busy) {
+			if (p < S.pieces.size()) {
+				S.pieces[p].pushed.clear();
+			}
+		}
+		S.busy.clear();
+		std::size_t pushedCount = 0;
 		for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(n); ++i) {
-			if (a_collidedFlags[i]) {
-				S.seeds.push_back(i);
+			if (a_collidedFlags[i] && S.pieceOf[i] < S.pieces.size()) {
+				auto& pushed = S.pieces[S.pieceOf[i]].pushed;
+				if (pushed.empty()) {
+					S.busy.push_back(S.pieceOf[i]);
+				}
+				pushed.push_back(i);
+				++pushedCount;
 			}
 		}
 
-		// A collision push stretches the edges at the pushed vertices before any other, so the relax grows from the
-		// pushed vertices that have an over-stretched edge. On dense hair most of a contact patch is pushed out
-		// evenly and keeps its edge lengths; growing rings from all of it would make the relax walk the whole patch
-		// for a few torn spots. When no pushed vertex has an over-stretched edge there is nothing to relax.
-		// Each seed kept is marked as part of this relax.
-		if (S.seeds.size() * 8 > n) {
-			// Much of the mesh was pushed: one walk down the edge list measures each edge once, in memory order.
-			S.seeds.clear();
-			for (const auto& e : a_edges) {
-				if (e.u >= n || e.v >= n) {
-					continue;
-				}
-				const bool pushedU = a_collidedFlags[e.u] != 0;
-				const bool pushedV = a_collidedFlags[e.v] != 0;
-				if (!pushedU && !pushedV) {
-					continue;
-				}
-				const float thresh = e.restLen * 1.25f;
-				if ((a_ioHeadPos[e.v] - a_ioHeadPos[e.u]).LengthSq() <= thresh * thresh) {
-					continue;
-				}
-				if (pushedU && S.vertMark[e.u] != stamp) {
-					S.vertMark[e.u] = stamp;
-					S.seeds.push_back(e.u);
-				}
-				if (pushedV && S.vertMark[e.v] != stamp) {
-					S.vertMark[e.v] = stamp;
-					S.seeds.push_back(e.v);
-				}
-			}
-		} else {
-			std::size_t kept = 0;
-			for (const std::uint32_t s : S.seeds) {
+		const bool hasSide = (a_sideStrength.size() == n);
+		const auto relaxPiece = [&](std::uint32_t a_piece) {
+			auto&             P = S.pieces[a_piece];
+			const std::size_t firstWord = P.firstEdge / 64;
+			const std::size_t endWord = (static_cast<std::size_t>(P.endEdge) + 63) / 64;
+			P.movedVerts.clear();
+			P.ringVerts.clear();
+
+			// A collision push stretches the edges at the pushed vertices before any other, so the relax grows from the
+			// pushed vertices that have an over-stretched edge. On dense hair most of a contact patch is pushed out
+			// evenly and keeps its edge lengths; growing rings from all of it would make the relax walk the whole patch
+			// for a few torn spots. When no pushed vertex has an over-stretched edge there is nothing to relax.
+			// Each one kept is marked as part of this relax.
+			for (const std::uint32_t s : P.pushed) {
 				for (std::uint32_t k = S.adjStart[s]; k < S.adjStart[s + 1]; ++k) {
-					const auto& e = a_edges[S.adjList[k]];
-					const float curSq = (a_ioHeadPos[e.v] - a_ioHeadPos[e.u]).LengthSq();
+					const auto& e = S.edges[S.adjList[k]];
 					const float thresh = e.restLen * 1.25f;
-					if (curSq > thresh * thresh) {
+					if ((a_ioHeadPos[e.v] - a_ioHeadPos[e.u]).LengthSq() > thresh * thresh) {
 						S.vertMark[s] = stamp;
-						S.seeds[kept++] = s;
+						P.ringVerts.push_back(s);
 						break;
 					}
 				}
 			}
-			S.seeds.resize(kept);
-		}
-		if (S.seeds.empty()) {
-			S.movedVerts.clear();
-			return false;
-		}
+			if (P.ringVerts.empty()) {
+				return;
+			}
 
-		// Three rings of neighbours around those vertices (breadth-first: only the new ring expands).
-		S.ringVerts.assign(S.seeds.begin(), S.seeds.end());
-		std::size_t frontierBegin = 0;
-		for (int ring = 0; ring < 3; ++ring) {
-			const std::size_t frontierEnd = S.ringVerts.size();
-			for (std::size_t k = frontierBegin; k < frontierEnd; ++k) {
-				const std::uint32_t v = S.ringVerts[k];
+			// Three rings of neighbours around those vertices (breadth-first: only the new ring expands).
+			std::size_t frontierBegin = 0;
+			for (int ring = 0; ring < 3; ++ring) {
+				const std::size_t frontierEnd = P.ringVerts.size();
+				for (std::size_t k = frontierBegin; k < frontierEnd; ++k) {
+					const std::uint32_t v = P.ringVerts[k];
+					for (std::uint32_t a = S.adjStart[v]; a < S.adjStart[v + 1]; ++a) {
+						const auto& e = S.edges[S.adjList[a]];
+						if (S.vertMark[e.u] != stamp) {
+							S.vertMark[e.u] = stamp;
+							P.ringVerts.push_back(e.u);
+						}
+						if (S.vertMark[e.v] != stamp) {
+							S.vertMark[e.v] = stamp;
+							P.ringVerts.push_back(e.v);
+						}
+					}
+				}
+				frontierBegin = frontierEnd;
+			}
+
+			// Edges touching the rings with at least one movable end, as a bitset over the edge list: walking its set
+			// bits visits them in mesh order (the passes below are order-dependent, like a full sweep of the list).
+			for (std::size_t w = firstWord; w < endWord; ++w) {
+				S.activeBits[w] = S.curBits[w] = S.nextBits[w] = 0;
+			}
+			for (const std::uint32_t v : P.ringVerts) {
 				for (std::uint32_t a = S.adjStart[v]; a < S.adjStart[v + 1]; ++a) {
-					const auto& e = a_edges[S.adjList[a]];
-					if (S.vertMark[e.u] != stamp) {
-						S.vertMark[e.u] = stamp;
-						S.ringVerts.push_back(e.u);
+					const std::uint32_t ei = S.adjList[a];
+					const std::uint64_t bit = 1ull << (ei & 63u);
+					if (S.activeBits[ei >> 6] & bit) {
+						continue;
 					}
-					if (S.vertMark[e.v] != stamp) {
-						S.vertMark[e.v] = stamp;
-						S.ringVerts.push_back(e.v);
+					const auto& e = S.edges[ei];
+					if (a_mobility[e.u] <= 1e-4f && a_mobility[e.v] <= 1e-4f) {
+						continue;
+					}
+					S.activeBits[ei >> 6] |= bit;
+				}
+			}
+
+			bool anyStretched = false;
+			for (std::size_t w = firstWord; w < endWord && !anyStretched; ++w) {
+				for (std::uint64_t bits = S.activeBits[w]; bits != 0; bits &= bits - 1) {
+					const auto& e = S.edges[(w << 6) + static_cast<std::size_t>(std::countr_zero(bits))];
+					const float curSq = (a_ioHeadPos[e.v] - a_ioHeadPos[e.u]).LengthSq();
+					const float thresh = e.restLen * 1.30f;
+					if (curSq > thresh * thresh) {
+						anyStretched = true;
+						break;
 					}
 				}
 			}
-			frontierBegin = frontierEnd;
-		}
 
-		// Edges touching the rings with at least one movable end, as a bitset over the edge list: walking its set
-		// bits visits them in mesh order (the passes below are order-dependent, like a full sweep of the list).
-		const std::size_t words = (edgeCount + 63) / 64;
-		S.activeBits.assign(words, 0);
-		bool anyActive = false;
-		for (const std::uint32_t v : S.ringVerts) {
-			for (std::uint32_t a = S.adjStart[v]; a < S.adjStart[v + 1]; ++a) {
-				const std::uint32_t ei = S.adjList[a];
-				const std::uint64_t bit = 1ull << (ei & 63u);
-				if (S.activeBits[ei >> 6] & bit) {
-					continue;
-				}
-				const auto& e = a_edges[ei];
-				if (a_mobility[e.u] <= 1e-4f && a_mobility[e.v] <= 1e-4f) {
-					continue;
-				}
-				S.activeBits[ei >> 6] |= bit;
-				anyActive = true;
+			if (!anyStretched) {
+				return;
 			}
-		}
 
-		bool anyStretched = false;
-		for (std::size_t w = 0; w < words && !anyStretched; ++w) {
-			for (std::uint64_t bits = S.activeBits[w]; bits != 0; bits &= bits - 1) {
-				const auto& e = a_edges[(w << 6) + static_cast<std::size_t>(std::countr_zero(bits))];
-				const float curSq = (a_ioHeadPos[e.v] - a_ioHeadPos[e.u]).LengthSq();
-				const float thresh = e.restLen * 1.30f;
-				if (curSq > thresh * thresh) {
-					anyStretched = true;
-					break;
-				}
-			}
-		}
-
-		S.movedVerts.clear();
-		if (!anyStretched || !anyActive) {
-			return false;
-		}
-
-		// Movable ring vertices in ascending order (a scan of the marks when the rings cover much of the mesh).
-		S.activeVerts.clear();
-		if (S.ringVerts.size() * 8 > n) {
-			for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(n); ++i) {
-				if (S.vertMark[i] == stamp && a_mobility[i] > 1e-4f) {
-					S.activeVerts.push_back(i);
-				}
-			}
-		} else {
-			for (const std::uint32_t v : S.ringVerts) {
+			P.activeVerts.clear();
+			for (const std::uint32_t v : P.ringVerts) {
 				if (a_mobility[v] > 1e-4f) {
-					S.activeVerts.push_back(v);
+					P.activeVerts.push_back(v);
 				}
 			}
-			std::sort(S.activeVerts.begin(), S.activeVerts.end());
-		}
-
-		// Per-vertex scratch is sized once; only the entries this relax can touch are reset.
-		if (S.movedFlag.size() != n) {
-			S.movedFlag.assign(n, 0);
-		}
-		if (S.restZt.size() != n) {
-			S.restZt.resize(n, 0.0f);
-		}
-		if (S.arcNudge.size() != n) {
-			S.arcNudge.assign(n, 0.0f);
-		}
-		if (S.arcDir.size() != n) {
-			S.arcDir.assign(n, Math::Vec3{});
-		}
-		for (std::size_t w = 0; w < words; ++w) {
-			for (std::uint64_t bits = S.activeBits[w]; bits != 0; bits &= bits - 1) {
-				const auto& e = a_edges[(w << 6) + static_cast<std::size_t>(std::countr_zero(bits))];
-				S.movedFlag[e.u] = 0;
-				S.movedFlag[e.v] = 0;
-				S.arcNudge[e.u] = 0.0f;
-				S.arcNudge[e.v] = 0.0f;
+			// Only the entries this relax can touch are reset.
+			for (std::size_t w = firstWord; w < endWord; ++w) {
+				for (std::uint64_t bits = S.activeBits[w]; bits != 0; bits &= bits - 1) {
+					const auto& e = S.edges[(w << 6) + static_cast<std::size_t>(std::countr_zero(bits))];
+					S.movedFlag[e.u] = 0;
+					S.movedFlag[e.v] = 0;
+					S.arcNudge[e.u] = 0.0f;
+					S.arcNudge[e.v] = 0.0f;
+				}
 			}
-		}
-		for (const std::uint32_t i : S.activeVerts) {
-			S.movedFlag[i] = 0;
-			S.arcNudge[i] = 0.0f;
-			S.restZt[i] = (a_restHeadPos[i] - a_torsoOrigin).Dot(a_torsoUp);
-		}
-
-		// Pass bookkeeping. Pass 0 measures every active edge. A later pass measures an edge only when it was still
-		// stretched last time, or when one of its vertices moved after it was measured: any other edge has the
-		// length it had then, which was within bounds, so skipping it changes nothing.
-		if (S.passMark.size() != n || S.passStamp > 0xFFFF0000u) {
-			S.passMark.assign(n, 0);
-			S.passStamp = 0;
-		}
-		if (S.reprojChanged.size() != n) {
-			S.reprojChanged.assign(n, 0);
-		}
-		S.curBits.assign(words, 0);
-		S.nextBits.assign(words, 0);
-		const std::uint32_t passBase = S.passStamp + 1;
-		S.passStamp += static_cast<std::uint32_t>(a_maxPasses) + 1;
-		constexpr std::uint32_t kEndOfPass = 0xFFFFFFFFu;
-
-		const bool hasSide = (a_sideStrength.size() == n);
-		float      prevExcess = 0.0f;
-
-		for (int pass = 0; pass < a_maxPasses; ++pass) {
-			bool                passStretched = false;
-			bool                anyArcNudge = false;
-			const std::uint32_t curStamp = passBase + static_cast<std::uint32_t>(pass);
-			// A vertex moved while edge a_at was handled: its edges later in this sweep are measured in this pass
-			// (pass 0 measures them all anyway), the ones already behind, and all of them when the move comes
-			// after the sweep, in the next pass.
-			const auto touchVertex = [&](std::uint32_t a_v, std::uint32_t a_at) noexcept {
-				for (std::uint32_t a = S.adjStart[a_v]; a < S.adjStart[a_v + 1]; ++a) {
-					const std::uint32_t j = S.adjList[a];
-					const std::uint64_t bit = 1ull << (j & 63u);
-					if (a_at != kEndOfPass && j > a_at) {
-						if (pass > 0) {
-							S.curBits[j >> 6] |= bit;
-						}
-					} else {
-						S.nextBits[j >> 6] |= bit;
-					}
-				}
-			};
-			// Only ring vertices are put back and reported (an edge's far end outside the rings moves, but is
-			// neither re-projected nor written).
-			const auto markPassMoved = [&](std::uint32_t a_v) {
-				if (S.vertMark[a_v] == stamp && S.passMark[a_v] != curStamp) {
-					S.passMark[a_v] = curStamp;
-					S.passMoved.push_back(a_v);
-				}
-			};
-			S.passMoved.clear();
-			for (const std::uint32_t v : S.nudged) {
-				S.arcNudge[v] = 0.0f;
+			for (const std::uint32_t i : P.activeVerts) {
+				S.movedFlag[i] = 0;
+				S.arcNudge[i] = 0.0f;
+				S.restZt[i] = (a_restHeadPos[i] - a_torsoOrigin).Dot(a_torsoUp);
 			}
-			S.nudged.clear();
 
-			const auto relaxEdge = [&](std::uint32_t ei) {
-				const auto&      e = a_edges[ei];
-				const Math::Vec3 pu = a_ioHeadPos[e.u];
-				const Math::Vec3 pw = a_ioHeadPos[e.v];
-				const Math::Vec3 d = pw - pu;
-				const float      ln = d.Length();
-				const float      maxL = e.restLen * 1.25f;
-				if (ln <= maxL || ln <= 1e-5f) {
-					return;
-				}
-				passStretched = true;
-				S.nextBits[ei >> 6] |= 1ull << (ei & 63u);  // a correction only takes 85% of the excess
+			// Pass bookkeeping. Pass 0 measures every active edge. A later pass measures an edge only when it was still
+			// stretched last time, or when one of its vertices moved after it was measured: any other edge has the
+			// length it had then, which was within bounds, so skipping it changes nothing.
+			P.nudged.clear();
+			constexpr std::uint32_t kEndOfPass = 0xFFFFFFFFu;
 
-				const float sAvg = hasSide ? (0.5f * (a_sideStrength[e.u] + a_sideStrength[e.v])) : 0.0f;
-				const float dz = a_scratch.restZt[e.u] - a_scratch.restZt[e.v];
-				float       bias = std::clamp(dz * 0.35f, -0.40f, 0.40f);
+			float prevExcess = 0.0f;
 
-				// Break antipodal shoulder/pauldron saddle deadlocks toward the allowed coronal side & outward lateral
-				const bool severeAntipodal = (ln > e.restLen * 2.0f) && ((ln - e.restLen) > 1.8f);
-				if (std::abs(bias) < 0.15f || severeAntipodal) {
-					const float fu = (pu - a_torsoOrigin).Dot(a_torsoFwd) * sAvg;
-					const float fw = (pw - a_torsoOrigin).Dot(a_torsoFwd) * sAvg;
-					const float lu = std::abs((pu - a_torsoOrigin).Dot(a_torsoRight));
-					const float lw = std::abs((pw - a_torsoOrigin).Dot(a_torsoRight));
-					const float scoreDiff = (fu - fw) * 0.50f + (lu - lw) * 0.25f;
-					const float corBias = std::clamp(scoreDiff * 0.18f, -0.38f, 0.38f);
-					bias = severeAntipodal ? corBias : (bias * 0.4f + corBias * 0.6f);
-				}
-
-				const float wu = a_mobility[e.u] * (0.50f - bias);
-				const float ww = a_mobility[e.v] * (0.50f + bias);
-				const float wSum = wu + ww;
-				if (wSum <= 1e-4f) {
-					return;
-				}
-
-				const float      corr = (ln - maxL) * 0.85f / (ln * wSum);
-				const Math::Vec3 du = d * (corr * wu);
-				const Math::Vec3 dw = d * (corr * ww);
-				a_ioHeadPos[e.u] += du;
-				a_ioHeadPos[e.v] -= dw;
-				touchVertex(e.u, ei);
-				touchVertex(e.v, ei);
-
-				if (severeAntipodal && pass + 1 < a_maxPasses) {
-					// Record a single capped per-vertex arc lift (MAX, never summed across incident edges!)
-					// so antipodally-split vertices slide smoothly onto the same hemisphere without overshooting.
-					const Math::Vec3 restMid = (a_restHeadPos[e.u] + a_restHeadPos[e.v]) * 0.5f;
-					const float      latSign = ((restMid - a_torsoOrigin).Dot(a_torsoRight) >= 0.0f) ? 1.0f : -1.0f;
-					const Math::Vec3 arcRaw = a_torsoFwd * (sAvg * 0.85f) + a_torsoRight * (latSign * 0.55f) + a_torsoUp * 0.25f;
-					const Math::Vec3 arcDir = (arcRaw.LengthSq() > 1e-6f) ? arcRaw.Normalized() : a_torsoUp;
-					const float      nudge = (std::min)(2.8f, (ln - maxL) * 0.30f);
-					const auto recordNudge = [&](std::uint32_t a_v) {
-						if (a_mobility[a_v] > 1e-4f && nudge > a_scratch.arcNudge[a_v]) {
-							if (a_scratch.arcNudge[a_v] == 0.0f && S.vertMark[a_v] == stamp) {
-								S.nudged.push_back(a_v);
+			for (int pass = 0; pass < a_maxPasses; ++pass) {
+				bool                passStretched = false;
+				bool                anyArcNudge = false;
+				const std::uint32_t curStamp = passBase + static_cast<std::uint32_t>(pass);
+				// A vertex moved while edge a_at was handled: its edges later in this sweep are measured in this pass
+				// (pass 0 measures them all anyway), the ones already behind, and all of them when the move comes
+				// after the sweep, in the next pass.
+				const auto touchVertex = [&](std::uint32_t a_v, std::uint32_t a_at) noexcept {
+					for (std::uint32_t a = S.adjStart[a_v]; a < S.adjStart[a_v + 1]; ++a) {
+						const std::uint32_t j = S.adjList[a];
+						const std::uint64_t bit = 1ull << (j & 63u);
+						if (a_at != kEndOfPass && j > a_at) {
+							if (pass > 0) {
+								S.curBits[j >> 6] |= bit;
 							}
-							a_scratch.arcNudge[a_v] = nudge;
-							a_scratch.arcDir[a_v] = arcDir;
-							anyArcNudge = true;
+						} else {
+							S.nextBits[j >> 6] |= bit;
 						}
-					};
-					recordNudge(e.u);
-					recordNudge(e.v);
-				}
-
-				if (wu > 1e-4f) {
-					a_scratch.movedFlag[e.u] = 1;
-					markPassMoved(e.u);
-				}
-				if (ww > 1e-4f) {
-					a_scratch.movedFlag[e.v] = 1;
-					markPassMoved(e.v);
-				}
-			};
-
-			if (pass == 0) {
-				for (std::size_t w = 0; w < words; ++w) {
-					for (std::uint64_t bits = S.activeBits[w]; bits != 0; bits &= bits - 1) {
-						relaxEdge(static_cast<std::uint32_t>((w << 6) + static_cast<std::size_t>(std::countr_zero(bits))));
 					}
-				}
-			} else {
-				// Edges flagged for this pass, in order; one handled here can flag a later one in the same word.
-				for (std::size_t w = 0; w < words; ++w) {
-					std::uint64_t bits = S.curBits[w] & S.activeBits[w];
-					while (bits != 0) {
-						const int b = std::countr_zero(bits);
-						relaxEdge(static_cast<std::uint32_t>((w << 6) + static_cast<std::size_t>(b)));
-						const std::uint64_t above = (b == 63) ? 0ull : (~0ull << (b + 1));
-						bits = S.curBits[w] & S.activeBits[w] & above;
-					}
-				}
-			}
-
-			if (!passStretched) {
-				break;
-			}
-
-			if (anyArcNudge) {
-				for (const std::uint32_t v : S.nudged) {
-					const float nudge = a_scratch.arcNudge[v];
-					if (nudge > 1e-4f) {
-						a_ioHeadPos[v] += a_scratch.arcDir[v] * (nudge * a_mobility[v]);
-						a_scratch.movedFlag[v] = 1;
-						markPassMoved(v);
-						touchVertex(v, kEndOfPass);
-					}
-				}
-			}
-
-			// Put the vertices this pass moved back outside the colliders (one put back earlier and not moved since
-			// is still outside). Each only reads the colliders and writes its own position, so many run across cores.
-			if (a_reprojectFn && !S.passMoved.empty()) {
-				const auto reprojectOne = [&](std::uint32_t a_v) {
-					const Math::Vec3 before = a_ioHeadPos[a_v];
-					a_reprojectFn(a_reprojectCtx, a_v, a_ioHeadPos[a_v]);
-					const Math::Vec3& after = a_ioHeadPos[a_v];
-					S.reprojChanged[a_v] = (after.x != before.x || after.y != before.y || after.z != before.z) ? 1 : 0;
 				};
-				constexpr std::size_t kParallelReprojectFrom = 512;
-				if (S.passMoved.size() >= kParallelReprojectFrom) {
-					std::for_each(std::execution::par, S.passMoved.begin(), S.passMoved.end(), reprojectOne);
-				} else {
-					for (const std::uint32_t v : S.passMoved) {
-						reprojectOne(v);
+				// Only ring vertices are put back and reported (an edge's far end outside the rings moves, but is
+				// neither re-projected nor written).
+				const auto markPassMoved = [&](std::uint32_t a_v) {
+					if (S.vertMark[a_v] == stamp && S.passMark[a_v] != curStamp) {
+						S.passMark[a_v] = curStamp;
+						P.passMoved.push_back(a_v);
 					}
+				};
+				P.passMoved.clear();
+				for (const std::uint32_t v : P.nudged) {
+					S.arcNudge[v] = 0.0f;
 				}
-				for (const std::uint32_t v : S.passMoved) {
-					if (S.reprojChanged[v]) {
-						touchVertex(v, kEndOfPass);
-					}
-				}
-			}
+				P.nudged.clear();
 
-			// Stop once the relax and the re-projection have settled against each other. The edges the next pass
-			// would measure hold all the stretch left; when this pass took less than a tenth off it (an edge pulled
-			// in and the collider pushing it back out), more passes would only repeat that. A pass that lifted
-			// vertices along the arc always gets the next pass to smooth them in. Every pass ends re-projected, so
-			// stopping early never leaves a vertex inside a collider.
-			if (pass + 1 < a_maxPasses) {
-				float excess = 0.0f;
-				for (std::size_t w = 0; w < words; ++w) {
-					for (std::uint64_t bits = S.nextBits[w] & S.activeBits[w]; bits != 0; bits &= bits - 1) {
-						const auto& e = a_edges[(w << 6) + static_cast<std::size_t>(std::countr_zero(bits))];
-						const float maxL = e.restLen * 1.25f;
-						const float curSq = (a_ioHeadPos[e.v] - a_ioHeadPos[e.u]).LengthSq();
-						if (curSq > maxL * maxL) {
-							excess += std::sqrt(curSq) - maxL;
+				const auto relaxEdge = [&](std::uint32_t ei) {
+					const auto&      e = S.edges[ei];
+					const Math::Vec3 pu = a_ioHeadPos[e.u];
+					const Math::Vec3 pw = a_ioHeadPos[e.v];
+					const Math::Vec3 d = pw - pu;
+					const float      ln = d.Length();
+					const float      maxL = e.restLen * 1.25f;
+					if (ln <= maxL || ln <= 1e-5f) {
+						return;
+					}
+					passStretched = true;
+					S.nextBits[ei >> 6] |= 1ull << (ei & 63u);  // a correction only takes 85% of the excess
+
+					const float sAvg = hasSide ? (0.5f * (a_sideStrength[e.u] + a_sideStrength[e.v])) : 0.0f;
+					const float dz = S.restZt[e.u] - S.restZt[e.v];
+					float       bias = std::clamp(dz * 0.35f, -0.40f, 0.40f);
+
+					// Break antipodal shoulder/pauldron saddle deadlocks toward the allowed coronal side & outward lateral
+					const bool severeAntipodal = (ln > e.restLen * 2.0f) && ((ln - e.restLen) > 1.8f);
+					if (std::abs(bias) < 0.15f || severeAntipodal) {
+						const float fu = (pu - a_torsoOrigin).Dot(a_torsoFwd) * sAvg;
+						const float fw = (pw - a_torsoOrigin).Dot(a_torsoFwd) * sAvg;
+						const float lu = std::abs((pu - a_torsoOrigin).Dot(a_torsoRight));
+						const float lw = std::abs((pw - a_torsoOrigin).Dot(a_torsoRight));
+						const float scoreDiff = (fu - fw) * 0.50f + (lu - lw) * 0.25f;
+						const float corBias = std::clamp(scoreDiff * 0.18f, -0.38f, 0.38f);
+						bias = severeAntipodal ? corBias : (bias * 0.4f + corBias * 0.6f);
+					}
+
+					const float wu = a_mobility[e.u] * (0.50f - bias);
+					const float ww = a_mobility[e.v] * (0.50f + bias);
+					const float wSum = wu + ww;
+					if (wSum <= 1e-4f) {
+						return;
+					}
+
+					const float      corr = (ln - maxL) * 0.85f / (ln * wSum);
+					const Math::Vec3 du = d * (corr * wu);
+					const Math::Vec3 dw = d * (corr * ww);
+					a_ioHeadPos[e.u] += du;
+					a_ioHeadPos[e.v] -= dw;
+					touchVertex(e.u, ei);
+					touchVertex(e.v, ei);
+
+					if (severeAntipodal && pass + 1 < a_maxPasses) {
+						// Record a single capped per-vertex arc lift (MAX, never summed across incident edges!)
+						// so antipodally-split vertices slide smoothly onto the same hemisphere without overshooting.
+						const Math::Vec3 restMid = (a_restHeadPos[e.u] + a_restHeadPos[e.v]) * 0.5f;
+						const float      latSign = ((restMid - a_torsoOrigin).Dot(a_torsoRight) >= 0.0f) ? 1.0f : -1.0f;
+						const Math::Vec3 arcRaw = a_torsoFwd * (sAvg * 0.85f) + a_torsoRight * (latSign * 0.55f) + a_torsoUp * 0.25f;
+						const Math::Vec3 arcDir = (arcRaw.LengthSq() > 1e-6f) ? arcRaw.Normalized() : a_torsoUp;
+						const float      nudge = (std::min)(2.8f, (ln - maxL) * 0.30f);
+						const auto recordNudge = [&](std::uint32_t a_v) {
+							if (a_mobility[a_v] > 1e-4f && nudge > S.arcNudge[a_v]) {
+								if (S.arcNudge[a_v] == 0.0f && S.vertMark[a_v] == stamp) {
+									P.nudged.push_back(a_v);
+								}
+								S.arcNudge[a_v] = nudge;
+								S.arcDir[a_v] = arcDir;
+								anyArcNudge = true;
+							}
+						};
+						recordNudge(e.u);
+						recordNudge(e.v);
+					}
+
+					if (wu > 1e-4f) {
+						S.movedFlag[e.u] = 1;
+						markPassMoved(e.u);
+					}
+					if (ww > 1e-4f) {
+						S.movedFlag[e.v] = 1;
+						markPassMoved(e.v);
+					}
+				};
+
+				if (pass == 0) {
+					for (std::size_t w = firstWord; w < endWord; ++w) {
+						for (std::uint64_t bits = S.activeBits[w]; bits != 0; bits &= bits - 1) {
+							relaxEdge(static_cast<std::uint32_t>((w << 6) + static_cast<std::size_t>(std::countr_zero(bits))));
+						}
+					}
+				} else {
+					// Edges flagged for this pass, in order; one handled here can flag a later one in the same word.
+					for (std::size_t w = firstWord; w < endWord; ++w) {
+						std::uint64_t bits = S.curBits[w] & S.activeBits[w];
+						while (bits != 0) {
+							const int b = std::countr_zero(bits);
+							relaxEdge(static_cast<std::uint32_t>((w << 6) + static_cast<std::size_t>(b)));
+							const std::uint64_t above = (b == 63) ? 0ull : (~0ull << (b + 1));
+							bits = S.curBits[w] & S.activeBits[w] & above;
 						}
 					}
 				}
-				if (excess <= 0.0f || (!anyArcNudge && pass > 0 && excess > prevExcess * 0.9f)) {
+
+				if (!passStretched) {
 					break;
 				}
-				prevExcess = excess;
+
+				if (anyArcNudge) {
+					for (const std::uint32_t v : P.nudged) {
+						const float nudge = S.arcNudge[v];
+						if (nudge > 1e-4f) {
+							a_ioHeadPos[v] += S.arcDir[v] * (nudge * a_mobility[v]);
+							S.movedFlag[v] = 1;
+							markPassMoved(v);
+							touchVertex(v, kEndOfPass);
+						}
+					}
+				}
+
+				// Put the vertices this pass moved back outside the colliders (one put back earlier and not moved since
+				// is still outside).
+				if (a_reprojectFn) {
+					for (const std::uint32_t v : P.passMoved) {
+						const Math::Vec3 before = a_ioHeadPos[v];
+						a_reprojectFn(a_reprojectCtx, v, a_ioHeadPos[v]);
+						const Math::Vec3& after = a_ioHeadPos[v];
+						if (after.x != before.x || after.y != before.y || after.z != before.z) {
+							touchVertex(v, kEndOfPass);
+						}
+					}
+				}
+
+				// Stop once the relax and the re-projection have settled against each other. The edges the next pass
+				// would measure hold all the stretch left; when this pass took less than a tenth off it (an edge pulled
+				// in and the collider pushing it back out), more passes would only repeat that. A pass that lifted
+				// vertices along the arc always gets the next pass to smooth them in. Every pass ends re-projected, so
+				// stopping early never leaves a vertex inside a collider.
+				if (pass + 1 < a_maxPasses) {
+					float excess = 0.0f;
+					for (std::size_t w = firstWord; w < endWord; ++w) {
+						for (std::uint64_t bits = S.nextBits[w] & S.activeBits[w]; bits != 0; bits &= bits - 1) {
+							const auto& e = S.edges[(w << 6) + static_cast<std::size_t>(std::countr_zero(bits))];
+							const float maxL = e.restLen * 1.25f;
+							const float curSq = (a_ioHeadPos[e.v] - a_ioHeadPos[e.u]).LengthSq();
+							if (curSq > maxL * maxL) {
+								excess += std::sqrt(curSq) - maxL;
+							}
+						}
+					}
+					if (excess <= 0.0f || (!anyArcNudge && pass > 0 && excess > prevExcess * 0.9f)) {
+						break;
+					}
+					prevExcess = excess;
+				}
+
+				// The next pass measures what this one flagged.
+				for (std::size_t w = firstWord; w < endWord; ++w) {
+					S.curBits[w] = std::exchange(S.nextBits[w], 0ull);
+				}
 			}
 
-			// The next pass measures what this one flagged.
-			std::swap(S.curBits, S.nextBits);
-			std::fill(S.nextBits.begin(), S.nextBits.end(), 0ull);
-		}
-
-		for (const std::uint32_t v : a_scratch.activeVerts) {
-			if (a_scratch.movedFlag[v]) {
-				a_scratch.movedVerts.push_back(v);
+			for (const std::uint32_t v : P.activeVerts) {
+				if (S.movedFlag[v]) {
+					P.movedVerts.push_back(v);
+				}
 			}
+		};
+		// Handing the pieces to other cores costs about as much as relaxing a few dozen vertices.
+		constexpr std::size_t kParallelFrom = 128;
+		if (pushedCount >= kParallelFrom && S.busy.size() > 1) {
+			std::for_each(std::execution::par, S.busy.begin(), S.busy.end(), relaxPiece);
+		} else {
+			std::for_each(S.busy.begin(), S.busy.end(), relaxPiece);
 		}
-		return !a_scratch.movedVerts.empty();
+		for (const std::uint32_t p : S.busy) {
+			S.movedVerts.insert(S.movedVerts.end(), S.pieces[p].movedVerts.begin(), S.pieces[p].movedVerts.end());
+		}
+		return !S.movedVerts.empty();
 	}
 
 	bool ProjectPointToTorsoCoronalSide(

@@ -242,6 +242,30 @@ namespace DynamicHairPhysics::DhhCompat::Core
 		}
 	}
 
+	float HelmetWall::Room(const Vec3& a_pos) const noexcept
+	{
+		constexpr float kFarthest = 60.0f;
+		const Vec3      from{ origin.x, origin.y, (std::min)(origin.z, a_pos.z) };
+		const Vec3      ray = a_pos - from;
+		const float     length = ray.Length();
+		float           hit = 0.0f;
+		if (!helmet || !(length >= kMinRayDist) || !helmet->IntersectClosest(from, ray / length, kMinHitDist, kFarthest, hit)) {
+			return -1.0f;
+		}
+		return hit - length;
+	}
+
+	void HelmetWall::Keep(Vec3& a_ioPos) const noexcept
+	{
+		const Vec3  from{ origin.x, origin.y, (std::min)(origin.z, a_ioPos.z) };
+		const Vec3  ray = a_ioPos - from;
+		const float length = ray.Length();
+		float       hit = 0.0f;
+		if (helmet && length >= kMinRayDist && helmet->IntersectClosest(from, ray / length, kMinHitDist, length + margin, hit)) {
+			a_ioPos = from + ray * ((std::max)(hit - margin, kMinRadius) / length);
+		}
+	}
+
 	// ---------------------------------------------------------------------------------------------
 	// Settings
 	// ---------------------------------------------------------------------------------------------
@@ -901,8 +925,12 @@ namespace DynamicHairPhysics::DhhCompat::Core
 			}
 		}
 
-		auto isImmutable = [&](std::size_t a_i) noexcept -> bool {
+		const auto watched = WatchedVertices(n);
+		auto       isImmutable = [&](std::size_t a_i) noexcept -> bool {
 			if (a_ioPins.hasSentinel && a_i == static_cast<std::size_t>(a_ioPins.sentinelIndex)) {
+				return true;
+			}
+			if (a_params.holdWatched && std::find(watched.begin(), watched.end(), a_i) != watched.end()) {
 				return true;
 			}
 			if (restKnown && maxDisp > kDhhPlacedEpsilon && origDisp[a_i] >= maxDisp - 0.15f) {
@@ -1066,7 +1094,13 @@ namespace DynamicHairPhysics::DhhCompat::Core
 		p.cutBackY = a_origin.y + a_settings.hoodCutBackOffsetY;
 		p.cutBackZ = a_origin.z + a_settings.hoodCutBackOffsetZ;
 		p.cutFarBackY = a_origin.y + a_settings.hoodCutFarBackOffsetY;
+		p.holdWatched = a_settings.watchesFixedVertices;
 		return p;
+	}
+
+	std::array<std::size_t, 3> WatchedVertices(std::size_t a_vertexCount) noexcept
+	{
+		return { 0, a_vertexCount / 2, a_vertexCount > 0 ? a_vertexCount - 1 : 0 };
 	}
 
 	bool IsHoodTrimmed(const Vec3& a_head, const PinParams& a_params) noexcept
@@ -1187,6 +1221,23 @@ namespace DynamicHairPhysics::DhhCompat::Core
 			res.pins[maxDhhDispIdx] = 1.0f;
 			res.sentinelIndex = static_cast<std::uint32_t>(maxDhhDispIdx);
 			res.hasSentinel = true;
+		}
+
+		if (a_params.holdWatched && n > 0) {
+			for (const std::size_t w : WatchedVertices(n)) {
+				const bool alreadyHeld = res.pins[w] >= 1.0f;
+				res.pins[w] = 1.0f;
+				if (alreadyHeld || !a_fittedHead[w].IsFinite()) {
+					continue;  // under the helmet the hair around it is held as well
+				}
+				for (std::size_t v = 0; v < n; ++v) {
+					const float d = (a_fittedHead[v] - a_fittedHead[w]).Length();
+					if (d < kWatchedFadeRadius) {
+						const float fade = (d - kWatchedHoldRadius) / (kWatchedFadeRadius - kWatchedHoldRadius);
+						res.pins[v] = (std::max)(res.pins[v], 1.0f - SmoothStep01(fade));
+					}
+				}
+			}
 		}
 
 		for (const float p : res.pins) {
